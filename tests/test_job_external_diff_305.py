@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -171,3 +172,53 @@ class JobExternalDiffTests(unittest.TestCase):
         self.assertFalse(driver_ran, 'summary diff executed diff.external')
         self.assertEqual(len(self.prompts.read_text().splitlines()), 1)
         self.assert_main_untouched()
+
+    def test_suppression_mutation_fails_each_diff_path(self):
+        # Removing --no-ext-diff from one dedicated call must fail that path's assertions.
+        if os.environ.get('JOBDIFF_MUTATION_CHILD'):
+            return
+        cases = (
+            ('retry',
+             "diff_now = _git(worktree, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',",
+             'test_retry_prompt_keeps_raw_diff_without_external_driver',
+             'retry prompt lost raw added content'),
+            ('summary',
+             "diff_text = _git(worktree, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',",
+             'test_summary_keeps_raw_diff_without_external_driver',
+             'summary diff lost raw added content'),
+        )
+        for path_name, call, test_name, failure in cases:
+            with self.subTest(path=path_name):
+                code, output = _run_suppression_mutant(call, test_name)
+                self.assertNotEqual(code, 0, output[-1500:])
+                self.assertIn('FAIL:', output)
+                self.assertIn(failure, output)
+                self.assertIn('FAILED', output)
+
+
+def _run_suppression_mutant(call, test_name):
+    repo = Path(__file__).resolve().parents[1]
+    source = (repo / 'src' / 'llm_router' / 'job_dispatch.py').read_text()
+    flag = "'--no-ext-diff', "
+    if flag not in call or source.count(call) != 1:
+        raise AssertionError('dedicated diff call is missing or not unique')
+    updated = source.replace(call, call.replace(flag, '', 1), 1)
+    if source.count(flag) - updated.count(flag) != 1:
+        raise AssertionError('suppression flag was not removed from exactly one call')
+    compile(updated, 'job_dispatch.py', 'exec')
+    temp = tempfile.TemporaryDirectory(prefix='jobdiff-mutant-')
+    try:
+        dest = Path(temp.name) / 'src'
+        shutil.copytree(repo / 'src', dest, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        (dest / 'llm_router' / 'job_dispatch.py').write_text(updated)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_CONFIG_')}
+        env['PYTHONPATH'] = str(dest)
+        env['JOBDIFF_MUTATION_CHILD'] = '1'
+        proc = subprocess.run(
+            [sys.executable, '-m', 'unittest',
+             'test_job_external_diff_305.JobExternalDiffTests.' + test_name],
+            cwd=repo / 'tests', env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors='replace', timeout=180)
+        return proc.returncode, proc.stdout
+    finally:
+        temp.cleanup()
