@@ -131,6 +131,10 @@ def usage_report(policy=None, now=None, io=None, snapshots=None):
         burn = compute_burn_rate(history, worker, current_used=used, now=now_dt)
         workers_out.append({
             'worker': worker,
+            # Collectors report percentage units, not absolute billing-window tokens.
+            'used': used if type(used) in (int, float) else None,
+            'limit': 100.0 if type(used) in (int, float) else None,
+            'unit': 'percent' if type(used) in (int, float) else None,
             'used_percent': used,
             'remaining_percent': remaining,
             'freshness': srow.get('freshness') or sel.get('reasons', {}).get(worker) or 'unknown',
@@ -154,16 +158,19 @@ def render_usage_table(report):
         f"DLR Token Burn-Down ({report.get('updated_at')})",
         f"Next worker: {report.get('next_worker') or 'none'} ({report.get('next_worker_reason')})",
         '',
-        'WORKER        USED     REMAIN   STATUS              RESETS                     BURN/HR    DAYS LEFT',
-        '------------  -------  -------  ------------------  -------------------------  ---------  ---------',
+        'WORKER        USED       LIMIT      UNIT       USED%    REMAIN   STATUS              RESETS                     BURN/HR    DAYS LEFT',
+        '------------  ---------  ---------  ---------  -------  -------  ------------------  -------------------------  ---------  ---------',
     ]
     for row in report.get('workers') or ():
+        amount = f"{row['used']:g}" if type(row.get('used')) in (int, float) else 'unknown'
+        limit = f"{row['limit']:g}" if type(row.get('limit')) in (int, float) else 'unknown'
+        unit = row.get('unit') or 'unknown'
         used = f"{row['used_percent']:g}%" if type(row.get('used_percent')) in (int, float) else 'unknown'
         rem = f"{row['remaining_percent']:g}%" if type(row.get('remaining_percent')) in (int, float) else 'unknown'
         rate = f"{row['burn_rate_percent_per_hour']:g}%/h" if type(row.get('burn_rate_percent_per_hour')) in (int, float) else '-'
         days = f"{row['projected_days_until_empty']:g}d" if type(row.get('projected_days_until_empty')) in (int, float) else '-'
         lines.append(
-            f"{str(row.get('worker', '')):<12}  {used:<7}  {rem:<7}  "
+            f"{str(row.get('worker', '')):<12}  {amount:<9}  {limit:<9}  {unit:<9}  {used:<7}  {rem:<7}  "
             f"{str(row.get('freshness', 'unknown'))[:18]:<18}  {str(row.get('resets', '-'))[:25]:<25}  "
             f"{rate:<9}  {days}"
         )
