@@ -126,7 +126,3 @@ llm-router plan --snapshot usage-snapshot.json --explain     # fully offline rep
 tools disabled per capability, reserve floors, every captured window's remaining percentage and reset,
 banked resets, any pin with its reason, and the orchestrator preview (current, proposed,
 recommendation). It runs no worker and writes no decision log.
-
-With `--json` and `--role`, each scored worker includes a numeric `role_fit` under `scores`.
-A saved worker role pin is `worker_override.source` `role_pin` with that pin's reason, and only the pinned worker is scored.
-An orchestrator role pin is `orchestrator_preview.source` `role_pin` and still lists `role_fit` for every scored worker.
