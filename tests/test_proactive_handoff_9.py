@@ -250,9 +250,9 @@ class ProactiveHandoffTests(unittest.TestCase):
         self.policy['run_job']['max_retries'] = 0
         self.policy['run_job']['handoffs_dir'] = str(self.base / 'handoffs')
         marker = self.base / 'worker-started'
-        # The disposable worker lives for at most 0.2s even if monitoring is broken.
-        self.worker("import pathlib,time; open('out.txt','w').write('first\\n'); "
-                    "pathlib.Path(%r).touch(); time.sleep(0.2); "
+        # Stay alive until the real monitor signals the handoff, regardless of machine speed.
+        self.worker("import pathlib,signal; open('out.txt','w').write('first\\n'); "
+                    "pathlib.Path(%r).touch(); signal.pause(); "
                     "open('overran.txt','w').write('overran')" % str(marker))
         self.worker("open('out.txt','a').write('remainder\\n')", 'grok-build')
         calls, sample_ticks = [], []
@@ -263,12 +263,15 @@ class ProactiveHandoffTests(unittest.TestCase):
                 sample_ticks.append(tick[0])
             percent = 80 if name == 'codex' and len(sample_ticks) > 1 and marker.exists() else 20
             return test_cooldown.observation(reset, percent)
-        # Patch only the monitor's module clock; run_bounded retains its real timeout clock.
+        # Advance monitor time only after startup; freeze the runner's timeout clock.
         ticks = iter([0, 1, 3, *range(6, 300, 3)])
         def monotonic():
-            tick[0] = next(ticks)
+            if marker.exists():
+                tick[0] = next(ticks)
             return tick[0]
-        with mock.patch.object(job_dispatch, 'time', SimpleNamespace(monotonic=monotonic), create=True):
+        with mock.patch.object(job_dispatch, 'time', SimpleNamespace(monotonic=monotonic), create=True), \
+                mock.patch.object(task_dispatch, 'time', SimpleNamespace(
+                    monotonic=lambda: 0, sleep=task_dispatch.time.sleep)):
             result = self.job(meter=meter, now=now,
                               test_cmd='test -f out.txt && test ! -f overran.txt', keep=True)
         self.assertTrue(result['ok'], result)
