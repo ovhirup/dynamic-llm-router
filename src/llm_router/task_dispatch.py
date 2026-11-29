@@ -624,7 +624,8 @@ def run_task(*args, **kwargs):
 def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, select=None,
               runner=run_bounded, draft=developer_draft, policy=None, output_root=None,
               extra_prompt=None, stamp=None, meter=None, stackwich_cycle=1, _claude_pinned=False,
-              exclude=(), tried=(), _slots=None, handoff=None, task_class=None, role=None):
+              exclude=(), tried=(), _slots=None, handoff=None, task_class=None, role=None,
+              sign_in_check=None):
     """exclude: workers that already failed in this job (never re-run); tried: workers this job has
     already used, counted against MAX_WORKERS. handoff(record, next_worker) runs before every
     failover hop and returns the handoff text the next worker gets in its prompt.
@@ -694,6 +695,26 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         order, summary['reason'] = [worker], 'forced'
     else:
         order, summary['reason'] = hops, selection.get('reason')
+    already_checked = {}
+    def _sign_in_ok(name):
+        from . import preflight
+        if name in already_checked:
+            return already_checked[name]
+        result = (sign_in_check or preflight.check_worker)(policy, name)
+        if result is None or result.get('ok', True):
+            already_checked[name] = True
+            return True
+        summary.setdefault('skip_reasons', {})[name] = result.get('reason') or 'sign_in_failed'
+        message = result.get('message') or f'{name} sign-in check failed'
+        if message not in summary['warnings']:
+            summary['warnings'].append(message)
+        already_checked[name] = False
+        return False
+    if worker is not None:
+        if not _sign_in_ok(worker):
+            raise Refused(summary['warnings'][-1] if summary['warnings'] else f'{worker} sign-in check failed')
+    else:
+        order = [name for name in order if _sign_in_ok(name)]
     if not order and worker is None and (task_class is not None or role is not None) and LAST_RESORT in selection.get('eligible', []):
         return orchestrator_handoff(policy, summary, task_path, 'no_eligible_worker', selection)
     if not order:
@@ -738,6 +759,8 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         if state == 'local_busy':
             summary['warnings'].append(f'{name} skipped: local_busy (another local model job is running)')
             summary.setdefault('skip_reasons', {})[name] = 'local_busy'
+            continue
+        if not _sign_in_ok(name):
             continue
         # A failover from a Stackwich-required attempt keeps the requirement: only a Stackwich-capable worker.
         if (summary['attempts'] and summary['attempts'][-1]['stackwich']['status'] == 'required' and
@@ -1027,8 +1050,13 @@ def check_success(policy, worker, result, changed):
     return None
 
 
-def worker_environment(policy, worker=None):
-    """(env, block_log): PATH shims for every `never` CLI, configured env prefixes stripped."""
+def worker_environment(policy, worker=None, token_reader=None):
+    """(env, block_log): PATH shims for every `never` CLI, configured env prefixes stripped.
+
+    For Claude, a keychain item `claude-code-oauth-token` is injected into the child env as
+    CLAUDE_CODE_OAUTH_TOKEN after prefix stripping. It is never logged, never placed on argv,
+    and never written to disk. Missing item: leave env unchanged (normal /login).
+    """
     block_log = _router_path(policy, 'block_log', 'logs/blocked-workers.log')
     shim_dir = security.ensure_block_shims(_router_path(policy, 'shim_dir', 'state/shims'), block_log,
                                            policy.get('never') or [])
@@ -1043,4 +1071,7 @@ def worker_environment(policy, worker=None):
         base = {k: v for k, v in base.items() if any(fnmatch.fnmatchcase(k, p) for p in patterns)}
     base.update(opts.get('set', {}))
     env = security.worker_env(shim_dir, base=base, strip_prefixes=prefixes)
+    if worker == 'claude':
+        from . import preflight
+        env = preflight.apply_claude_oauth_token(env, reader=token_reader)
     return env, block_log

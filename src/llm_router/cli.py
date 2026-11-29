@@ -45,6 +45,12 @@ def build_parser():
     init_map_cmd.add_argument('path', nargs='?', default='.', help='target repository root (default: .)')
     init_map_cmd.add_argument('--force', action='store_true', help='overwrite existing map files')
     commands.add_parser('doctor', help='Validate config, binaries and observers (no worker is run)')
+    preflight_cmd = commands.add_parser(
+        'preflight', help="Check each worker's live sign-in before an overnight run")
+    preflight_cmd.add_argument('--json', action='store_true', dest='as_json',
+                               help='print machine-readable JSON (never includes tokens)')
+    preflight_cmd.add_argument('--worker', action='append', dest='workers',
+                               help='check only this worker (repeatable)')
 
     selection = commands.add_parser('select', help='Show which worker would be picked (reads meters)')
     selection.add_argument('--size', choices=('draft', 'full'), default='full')
@@ -575,6 +581,10 @@ def main(argv=None, *, policy=None):
     if args.command == 'doctor':
         report = doctor(policy)
         _print(report)
+        return 0 if report['ok'] else 1
+    if args.command == 'preflight':
+        from . import preflight
+        report = preflight.run_command(policy, workers=args.workers, as_json=args.as_json)
         return 0 if report['ok'] else 1
     if args.command == 'triggers':
         from . import triggers
