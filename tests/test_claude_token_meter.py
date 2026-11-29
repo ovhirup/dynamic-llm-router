@@ -47,7 +47,7 @@ class ClaudeTokenMeterTests(unittest.TestCase):
         self.assertEqual(len(second['turns']), 2)
         self.assertEqual(meter_file.stat().st_mode & 0o777, 0o600)
 
-    def test_meter_above_default_80_percent_hands_off_without_replacement(self):
+    def test_meter_at_or_above_80_percent_triggers_router_handoff_note(self):
         meter_file = self.base / 'claude_meter.json'
         self.policy.setdefault('quota', {})['claude_token_meter_file'] = str(meter_file)
         self.policy['run_job']['handoffs_dir'] = str(self.base / 'handoffs')
@@ -65,11 +65,10 @@ class ClaudeTokenMeterTests(unittest.TestCase):
             select=lambda *a, **k: {'eligible': ['claude'], 'meters': {}, 'reason': 'test'},
             now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc),
         )
-        # The old test pinned 85%; the done-check requires proactive handoff at 80%.
-        # With no replacement eligible, checkpointing cannot complete the job.
-        self.assertFalse(result['ok'], result)
-        self.assertEqual(result['status'], 'failed')
-        self.assertTrue(any('claude meter at 88%' in w and 'proactive handoff' in w
+        # The old 85% expectation was wrong: the done-check default is 80%.
+        # With no eligible replacement, Claude finishes and writes an end-of-run note.
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(any('claude meter at 88%' in w and '(>= 80%)' in w
                             for w in result['warnings']),
                         result['warnings'])
         self.assertTrue(any(h['switch_reason'] == 'meter_threshold 88%' for h in result['handoffs']),
