@@ -5,6 +5,12 @@ versions follow [SemVer](https://semver.org/) (0.x: minor versions may break con
 
 ## [Unreleased]
 
+- Add `llm-router preflight` (#330): a live sign-in check for each worker, including Claude's
+  personal-account check and a 48-hour warning from `claude auth status --text`. `run-job` /
+  `run-task` skip a worker that fails. When the macOS keychain item `claude-code-oauth-token`
+  exists, the Claude subprocess gets `CLAUDE_CODE_OAUTH_TOKEN` in its environment only; the
+  value is never logged, never on argv, and never written to disk. Related: #22.
+
 - Live feed small items (Related: #296): `pr_gate` reads of the gate and approvals files are size-capped and refuse symlinks, FIFOs and directories (treated as absent); the feed never follows a symlinked output directory or parent; private terms match through fullwidth forms and common Cyrillic/Greek look-alikes.
 - JobGit: router-side publish fsck, bounded stderr drain in streaming git I/O, and per-file byte caps only on paths changed from base (Related: #303).
 - Draft the demo rehearsal: a public sample repository, the command sequence, and an offline end-to-end test. The recording itself is still to be made.

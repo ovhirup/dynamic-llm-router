@@ -81,6 +81,7 @@ pipx install git+https://github.com/ovhirup/dynamic-llm-router   # or: pip insta
 llm-router setup      # wizard: pick workers/orchestrators, smoke-test each, save a backed-up setup profile
 llm-router init       # older interactive detection and worker ordering; Claude opt-in defaults No
 llm-router doctor     # validates config, finds binaries and observers; runs no worker
+llm-router preflight  # live sign-in check before an overnight run; exits non-zero if a worker failed
 llm-router paths      # where config and state live
 ```
 

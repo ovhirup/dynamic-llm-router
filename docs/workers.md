@@ -18,7 +18,7 @@ Default fallback order when the preferred worker is out of quota:
 | `nativ` / `aider-ollama` / `developer` | Local server health (`/v1/models` or `/api/tags`) + RAM guard | Unmetered (local) | 1 (shared across all local models) | 4th `mechanical`, 1st `draft` (never `review`) |
 | `grok-bot` | Manual/daily Settings -> Usage & Billing (`grok_bot.evidence`) | Week-curve paced, never banned | Serial fallback only (never in parallel pool) | 1st `review`, 2nd `draft`, last-resort fallback for all classes |
 
-## 2. Claude account safety rule
+## 2. Claude account safety rule and sign-in preflight
 
 Only the personal Claude Pro account is allowed; an employer account is never used for routed jobs.
 Before every Claude job (when `claude_account_check` is enabled), `claude_account.check()` inspects the
@@ -26,6 +26,34 @@ signed-in profile (`~/.claude.json`) against the configured personal allowlist (
 exact `allowed_emails` outside the repo). Any mismatch, employer domain, or unreadable profile marks
 `claude` ineligible for that job (`claude_account_<reason>`) and logs the reason. The check runs before
 every job and is never cached across sessions.
+
+That profile check is not enough on its own: the saved email can still look personal after the live
+Claude Code login has expired. Anthropic's ordinary `/login` has a fixed end date, and using Claude
+Code does not extend it. Before an overnight lane, run `llm-router preflight` and fix any
+failure with the owner before the run starts. The command:
+
+- checks each cloud worker's live sign-in with a cheap CLI call (Claude: `claude auth status --text`
+  plus `claude -p 'say ok' --max-turns 1`; Codex: `codex login status`; Cursor: `cursor-agent status`;
+  Grok Build: `grok -p 'say ok' --max-turns 1`, because that CLI has no status subcommand);
+- confirms Claude is the personal account;
+- fails if Claude's earlier `Sign-in ends` date is within 48 hours (UTC midnight of that date), or if
+  the status says the login may have ended;
+- prints the result in plain words and exits non-zero when any worker fails, so you can fix the
+  sign-in once before bed.
+
+`run-job` and `run-task` run the same check before assigning a worker and skip (or refuse, if you
+forced that worker) anyone who fails.
+
+### Durable Claude token
+
+`claude setup-token` issues a one-year OAuth token for headless use. Store it only in the macOS
+login keychain as a generic password, service `claude-code-oauth-token`, account = your Mac user.
+Never put it in `config.json`, `repos.json`, `.env`, or chat. When that keychain item exists, the
+Claude worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only,
+read with `security find-generic-password -s claude-code-oauth-token -w`. The value is never
+logged, never placed on argv, and never written to disk. If the item is absent, Claude uses the
+ordinary `/login`. The official `setup-token` token cannot be used with `--bare`, Remote Control,
+or claude.ai connectors.
 
 ## 3. Local models and 16 GB RAM notes (Apple Silicon M4)
 
