@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from helpers import load_policy
-from llm_router import claude_handoff, handoff
+from llm_router import claude_handoff, cooldown, handoff
 from llm_router import task_dispatch as td
 import test_job_dispatch  # never bind JobTests here: unittest would collect and re-run it
 from test_job_dispatch import git
@@ -94,8 +94,8 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(VALID['sections']['Switch reason'], 'checkpoint')  # caller's note not mutated
 
     def test_threshold(self):
-        self.assertTrue(handoff.threshold_crossed(self.policy, 85))
-        self.assertFalse(handoff.threshold_crossed(self.policy, 84.9))
+        self.assertTrue(handoff.threshold_crossed(self.policy, 80))
+        self.assertFalse(handoff.threshold_crossed(self.policy, 79.9))
         self.assertFalse(handoff.threshold_crossed(self.policy, None))
         self.policy['run_job']['handoff_threshold_percent'] = 60
         self.assertTrue(handoff.threshold_crossed(self.policy, 61))
@@ -187,11 +187,14 @@ class JobHandoffTests(unittest.TestCase):
 
     def test_meter_threshold_triggers_a_note(self):
         self.worker("open('out.txt','w').write('hi\\n')")
-        result = self.job(test_cmd='test -f out.txt', meter=lambda name: 91)
+        result = self.job(test_cmd='test -f out.txt', meter=lambda name: 91,
+                          select=lambda *args, **kwargs: {'eligible': ['codex'],
+                                  'meters': {'codex': 10}, 'reason': 'test'})
         self.assertTrue(result['ok'], result)
         [note] = self.notes(result)
         self.assertEqual((note['worker'], note['switch_reason']), ('codex', 'meter_threshold 91%'))
         self.assertEqual(note['sections']['Meter'], '91%')
+        self.assertNotIn('codex', cooldown.load())
         self.assertTrue(any('meter at 91%' in w for w in result['warnings']), result['warnings'])
 
     def test_below_threshold_writes_no_note_on_clean_success(self):

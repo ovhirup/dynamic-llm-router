@@ -1,5 +1,6 @@
 """Tests for Claude token meter via Claude Code mod hook (#102)."""
 import importlib
+from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import unittest
@@ -46,7 +47,7 @@ class ClaudeTokenMeterTests(unittest.TestCase):
         self.assertEqual(len(second['turns']), 2)
         self.assertEqual(meter_file.stat().st_mode & 0o777, 0o600)
 
-    def test_meter_at_or_above_85_percent_triggers_router_handoff_note(self):
+    def test_meter_at_or_above_80_percent_triggers_router_handoff_note(self):
         meter_file = self.base / 'claude_meter.json'
         self.policy.setdefault('quota', {})['claude_token_meter_file'] = str(meter_file)
         self.policy['run_job']['handoffs_dir'] = str(self.base / 'handoffs')
@@ -62,14 +63,21 @@ class ClaudeTokenMeterTests(unittest.TestCase):
         result = self.job(
             test_cmd='test -f out.txt',
             select=lambda *a, **k: {'eligible': ['claude'], 'meters': {}, 'reason': 'test'},
+            now=datetime(2026, 11, 28, 12, tzinfo=timezone.utc),
         )
+        # The old 85% expectation was wrong: the done-check default is 80%.
+        # With no eligible replacement, Claude finishes and writes an end-of-run note.
         self.assertTrue(result['ok'], result)
-        self.assertTrue(any('claude meter at 88% (>= 85%): handoff note written' in w for w in result['warnings']),
+        self.assertTrue(any('claude meter at 88%' in w and '(>= 80%)' in w
+                            for w in result['warnings']),
                         result['warnings'])
         self.assertTrue(any(h['switch_reason'] == 'meter_threshold 88%' for h in result['handoffs']),
                         result['handoffs'])
         note_path = Path(result['handoffs'][0]['path'])
         self.assertTrue(note_path.is_file())
+        note = handoff.parse(note_path.read_text())
+        self.assertEqual(handoff.validate_note(note, {'out.txt'}), [])
+        self.assertEqual(note['sections']['Meter'], '88%')
 
 
 if __name__ == '__main__':
