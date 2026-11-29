@@ -108,13 +108,13 @@ def validate_evidence(worker, record):
     for name, reading in windows.items():
         if type(name) is not str or not NAME.fullmatch(name) or type(reading) is not dict:
             raise SelectionError('bad window')
-        if not set(reading) <= {'percent_used', 'observed_at', 'expires_at', 'reset_at'}:
+        if not set(reading) <= {'percent_used', 'observed_at', 'expires_at', 'reset_at', 'read_at'}:
             raise SelectionError('bad window keys')
         if 'percent_used' in reading:
             used = reading['percent_used']
             if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
                 raise SelectionError('bad percent')
-        dates = {k: _timestamp(reading[k]) for k in ('observed_at', 'expires_at', 'reset_at')
+        dates = {k: _timestamp(reading[k]) for k in ('observed_at', 'expires_at', 'reset_at', 'read_at')
                  if k in reading and reading[k] is not None}
         if 'observed_at' in dates and 'expires_at' in dates and not dates['observed_at'] < dates['expires_at']:
             raise SelectionError('expiry before observation')
@@ -154,15 +154,19 @@ def peak(record):
 
 
 def _observation(policy, worker, io, now, cached_only):
-    """(observation, source) from a fresh/exhausted cache, else one live read (unless cached_only)."""
+    """(observation, source) from a fresh/exhausted cache, else one live read (unless cached_only).
+
+    A reading older than the worker's max age is not fresh, so selection refreshes it or
+    leaves it unused when cached_only is set.
+    """
     cached = io[worker]['load']()
     evidence = quota_service.evidence_of(cached)
-    if cached_only or quota_service.is_fresh(evidence, now) or quota_service.exhausted_until(evidence, now):
+    limit = quota_service.max_age_seconds(policy, worker)
+    cached_obs = cached if isinstance(cached, dict) else None
+    fresh = quota_service.is_fresh(evidence, now, max_age_seconds=limit, observation=cached_obs)
+    if cached_only or fresh or quota_service.exhausted_until(evidence, now):
         return cached, 'cache'
-    try:
-        observation = io[worker]['observe'](policy)
-    except Exception:
-        observation = None
+    observation = quota_service.observe_meter(policy, worker, io, now=now)
     if quota_service.evidence_of(observation) is not None:
         io[worker]['save'](observation)
     return observation, 'live'
@@ -279,7 +283,7 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
     never = set(policy.get('never') or [])
     unmetered = set(policy.get('unmetered_workers') or [])
     overrides = threshold_overrides or {}
-    eligible, meters, reasons, sources, versions, warnings = [], {}, {}, {}, {}, {}
+    eligible, meters, reasons, sources, versions, warnings, explain = [], {}, {}, {}, {}, {}, {}
     evidences = {}
     order = config.worker_order(policy, task_class)
     grok_budget, grok_verdict, grok_why = week_curve.gate(policy, now, grok_bot_evidence)
@@ -324,7 +328,8 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
         quota = config.quota_cfg(policy, worker)
         if quota is None or worker not in io:
             ok = worker in unmetered
-            reasons[worker] = 'unmetered' if ok else ('observer_disabled' if quota is not None else 'no_meter')
+            reasons[worker] = 'unmetered' if ok else (quota_service.unsupported_reason(policy, worker) or
+                                ('observer_disabled' if quota is not None else 'no_meter'))
             eligible += [worker] if ok else []
             continue
         consult = quota.get('consult', 'always')
@@ -339,6 +344,7 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
         if sources[worker] == 'live' and not clock_injected:
             now = datetime.now(timezone.utc)  # a live read is stamped after `now`; don't call it future-dated
         evidence = quota_service.evidence_of(observation)
+        held = evidence
         try:
             validate_evidence(worker, evidence)
         except (SelectionError, TypeError, ValueError, KeyError, AttributeError):
@@ -349,6 +355,14 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
             reason = evidence_reason(worker, evidence, now)
         except (SelectionError, TypeError, ValueError, KeyError, AttributeError):
             reason = 'quota_unknown'
+        obs = observation if isinstance(observation, dict) else None
+        limit = quota_service.max_age_seconds(policy, worker)
+        if reason == 'quota_available' and quota_service.over_max_age(held, now, limit, obs):
+            reason = 'quota_unknown'
+            evidences.pop(worker, None)
+        note = quota_service.age_phrase(held, now, policy, worker, obs)
+        if note:
+            explain[worker] = note
         if cache_only_fallback and reason not in ('quota_available', 'quota_exhausted'):
             reason = 'not_consulted'
         meters[worker] = peak(evidence) if reason in ('quota_available', 'quota_exhausted') else None
@@ -390,7 +404,7 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
             'allocation': allocation, 'usage_snapshot': snapshot, 'evidences': evidences,
             'hint': None if order else 'run llm-router init',
             'eligible': eligible, 'meters': meters, 'reasons': reasons, 'sources': sources,
-            'cli_versions': versions, 'version_warnings': warnings,
+            'cli_versions': versions, 'version_warnings': warnings, 'explain': explain,
             'never': sorted(never), 'ineligible': policy.get('ineligible') or {},
             'cooldowns': {name: until.isoformat() for name, until in cooled.items()},
             'grok_bot': dict(grok_budget, verdict=grok_verdict),

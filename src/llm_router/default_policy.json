@@ -18,6 +18,7 @@
       "enabled": true,
       "experimental": false,
       "freshness_seconds": 660,
+      "max_age_seconds": 1800,
       "usage_threshold_percent": 85,
       "required_windows": [
         "primary",
@@ -33,6 +34,7 @@
       "enabled": false,
       "experimental": true,
       "freshness_seconds": 1260,
+      "max_age_seconds": 1800,
       "usage_threshold_percent": 85,
       "expected_cli_version": null,
       "capture_timeout_seconds": 25,
@@ -46,6 +48,7 @@
       "enabled": false,
       "experimental": true,
       "freshness_seconds": 3960,
+      "max_age_seconds": 1800,
       "usage_threshold_percent": 85,
       "expected_cli_version": null,
       "capture_timeout_seconds": 40,
@@ -59,6 +62,7 @@
       "enabled": false,
       "experimental": true,
       "freshness_seconds": 1800,
+      "max_age_seconds": 1800,
       "capture_timeout_seconds": 25,
       "hard_timeout_seconds": 45,
       "usage_threshold_percent": 85
@@ -241,7 +245,7 @@
     "stale_alert_minutes": 30,
     "state_file": "state/quota_refresh.json",
     "lock_file": "state/quota_refresh.lock",
-    "_why": "freshness_seconds per meter must be >= interval + agent_period so cached readings stay usable between refreshes; a pool at 100% is skipped until its reset"
+    "_why": "freshness_seconds per meter must be >= interval + agent_period so cached readings stay usable between refreshes; quota.<worker>.max_age_seconds (default 1800) is the cap while a run is active, and a stale alert uses the minimum of stale_alert_minutes, that cap, and the freshness window; a pool at 100% is skipped until its reset"
   },
   "alerts": {
     "file": "logs/alerts.jsonl",

@@ -1,5 +1,41 @@
 # Setup wizard, overrides and orchestrator switching (#210)
 
+## Automatic meter freshness (Related: #324, #20)
+
+`llm-router status` shows each configured worker's reading age and attempts one refresh of each
+stale or missing enabled meter before display, using the current state directory. Each real observer
+runs in isolation with its configured hard timeout; refreshes run serially, without retries. A busy
+refresh lock or failed observer leaves the cached reading visible with a reason. Fresh caches are
+reused, and exhausted pools remain held until reset. Internal meter summaries remain cache-only.
+
+Selection refreshes a stale or expired meter before use (subject to fallback-only consultation and
+`--cached-only`). Evidence at or beyond its expiry is ineligible. Each worker also has
+`quota.<worker>.max_age_seconds`, default 1800 (30 minutes) while a run is active. A reading older
+than that cap is stale in `is_fresh`, status, and selection even when `expires_at` is still inside
+`freshness_seconds`, so a long freshness window cannot hide it. Selection never uses that reading.
+
+Every saved observation writes `read_at` on the observation and on each window. `llm-router status`
+and the select result's `explain` text show that read_at age. When the age exceeds the cap they also
+include the stale reason (exceeds `max_age_seconds`).
+
+While a run is active, `refresh_during_run` repeats a bounded refresh cycle. The period is the
+shorter of the worker's refresh interval and its max age, and a failure waits out its backoff
+(`next_due_at`) instead of being forced. The background quota refresher keeps its own per-worker
+intervals. The stale-alert age is the minimum of `quota_refresh.stale_alert_minutes`, the worker's
+`max_age_seconds`, and its `freshness_seconds`. Cursor's default 3960-second window therefore still
+warns once a reading passes the 30-minute cap.
+
+Cursor's opt-in reader uses the `cursor-agent /usage` display. Once enabled, selection, status and
+the background refresher can refresh it automatically. An `expected_cli_version` mismatch is a
+visible warning in status and selection explanations; a successfully parsed reading remains usable.
+Refresh failures log their cause (for example `cli_missing_or_no_version`, `parse_failed`, or an auth
+failure), and background/status refresh retains the latest failure reason for status.
+
+Claude's experimental `/usage` reader is disabled and has no verified supported fixture. Status and
+`select --explain` report **no supported read path** for that disabled reader. It stays disabled;
+no Claude collector is enabled or added here. Meter readers use CLI displays, never credentials,
+`config.json`, `.env`, or tokens. A missing or failed meter remains ineligible for selection.
+
 `llm-router setup` lets you choose which tools DLR may use as **workers** and which may act as
 **orchestrator**. The budget-aware allocation from [#208](allocation-policy.md) still picks the order
 automatically; your choices only say which tools are candidates, plus any pins you explicitly add.
