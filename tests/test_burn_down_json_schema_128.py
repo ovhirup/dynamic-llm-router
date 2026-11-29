@@ -26,6 +26,9 @@ TOP_LEVEL_FIELDS = (
 )
 WORKER_FIELDS = (
     'worker',
+    'used',
+    'limit',
+    'unit',
     'used_percent',
     'remaining_percent',
     'freshness',
@@ -143,6 +146,9 @@ class BurnDownJsonSchemaTests(unittest.TestCase):
 
         by_worker = self._by_worker(burn_down_report)
         claude = by_worker['claude']
+        self.assertEqual(claude['used'], 20.0, 'allowance used')
+        self.assertEqual(claude['limit'], 100.0, 'allowance limit')
+        self.assertEqual(claude['unit'], 'percent', 'allowance unit')
         self.assertEqual(claude['used_percent'], 20.0, 'used')
         self.assertEqual(claude['remaining_percent'], 80.0, 'remaining')
         self.assertEqual(claude['used_percent'] + claude['remaining_percent'], 100.0, 'percent window')
@@ -156,6 +162,9 @@ class BurnDownJsonSchemaTests(unittest.TestCase):
         report = self._json('burn-down')
         by_worker = self._by_worker(report)
         missing = by_worker['codex']
+        self.assertIsNone(missing['used'], 'missing allowance used')
+        self.assertIsNone(missing['limit'], 'missing allowance limit')
+        self.assertIsNone(missing['unit'], 'missing allowance unit')
         self.assertIsNone(missing['used_percent'], 'missing used')
         self.assertIsNone(missing['remaining_percent'], 'missing remaining')
         self.assertIsNone(missing['burn_rate_percent_per_hour'], 'missing burn rate')
@@ -170,6 +179,9 @@ class BurnDownJsonSchemaTests(unittest.TestCase):
 
         stale = by_worker['cursor']
         self.assertEqual(stale['freshness'], 'stale (120m)', 'stale freshness')
+        self.assertEqual(stale['used'], 40.0, 'stale allowance used')
+        self.assertEqual(stale['limit'], 100.0, 'stale allowance limit')
+        self.assertEqual(stale['unit'], 'percent', 'stale allowance unit')
         self.assertEqual(stale['used_percent'], 40.0, 'stale used')
         self.assertEqual(stale['remaining_percent'], 60.0, 'stale remaining')
         self.assertEqual(stale['resets'], '04 Nov 12:00 UTC', 'stale reset')
