@@ -20,7 +20,7 @@ SECTIONS = ('Goal', 'Files touched', 'Diff summary', 'Test status', 'Decisions',
 REQUIRED = ('Goal', 'Files touched', 'Test status', 'Next steps', 'Switch reason')
 HEADER_KEYS = ('job_id', 'worker', 'created_at', 'source', 'switch_reason', 'branch', 'worktree', 'triage',
                'definition_of_done', 'stopping_rule')
-DEFAULT_THRESHOLD = 85
+DEFAULT_THRESHOLD = 80
 TAIL_CHARS = 2000
 
 WORKER_INSTRUCTIONS = (
@@ -50,16 +50,31 @@ def threshold_crossed(policy, percent):
     return type(percent) in (int, float) and percent >= threshold(policy)
 
 
-def meter_percent(worker, policy=None):
-    """The worker's most-used window from its cached meter (never a live read), or None.
-    For claude, falls back to the Claude mod hook token meter file when the observer cache is absent."""
+def meter_observation(worker, policy=None):
+    """Cached quota observation, preserving reset times; never make a live meter read.
+
+    Claude falls back to its mod hook's percentage when the observer cache is absent.
+    """
     from . import claude_token_meter, quota_service
     from .observers import common
     observation = common.load_cache(quota_service.cache_path(worker))
     cached = quota_service.peak(quota_service.evidence_of(observation))[0]
-    if cached is not None or worker != 'claude':
-        return cached
+    if cached is not None:
+        return observation
+    if worker != 'claude':
+        return None
     return claude_token_meter.read_claude_token_meter(policy).get('percent_used')
+
+
+def meter_value(reading):
+    """Accept the legacy percent callable or a quota observation carrying its reset time."""
+    from . import quota_service
+    return quota_service.peak(quota_service.evidence_of(reading))[0] if isinstance(reading, dict) else reading
+
+
+def meter_percent(worker, policy=None):
+    """Compatibility accessor for callers needing only the cached percentage."""
+    return meter_value(meter_observation(worker, policy))
 
 
 # ---- schema -------------------------------------------------------------------------
@@ -220,6 +235,6 @@ def checkpoint(policy, job_id, worktree, base_sha, worker, switch_reason, diff_p
 
 
 __all__ = ['NOTE_FILE', 'SECTIONS', 'REQUIRED', 'WORKER_INSTRUCTIONS', 'job_dir', 'threshold',
-           'threshold_crossed', 'meter_percent', 'render', 'parse', 'validate_note', 'write_note',
+           'threshold_crossed', 'meter_percent', 'meter_observation', 'meter_value', 'render', 'parse', 'validate_note', 'write_note',
            'read_latest', 'render_for_prompt', 'collect_worker_note', 'synthesise', 'checkpoint',
            'build_prompt', 'clean', 'effort', 'inspect', 'continuation_limit', 'claude_handoff']

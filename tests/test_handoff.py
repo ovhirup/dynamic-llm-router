@@ -94,8 +94,8 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(VALID['sections']['Switch reason'], 'checkpoint')  # caller's note not mutated
 
     def test_threshold(self):
-        self.assertTrue(handoff.threshold_crossed(self.policy, 85))
-        self.assertFalse(handoff.threshold_crossed(self.policy, 84.9))
+        self.assertTrue(handoff.threshold_crossed(self.policy, 80))
+        self.assertFalse(handoff.threshold_crossed(self.policy, 79.9))
         self.assertFalse(handoff.threshold_crossed(self.policy, None))
         self.policy['run_job']['handoff_threshold_percent'] = 60
         self.assertTrue(handoff.threshold_crossed(self.policy, 61))
@@ -187,7 +187,13 @@ class JobHandoffTests(unittest.TestCase):
 
     def test_meter_threshold_triggers_a_note(self):
         self.worker("open('out.txt','w').write('hi\\n')")
-        result = self.job(test_cmd='test -f out.txt', meter=lambda name: 91)
+        completed = []
+        def run_task(*args, **kwargs):
+            result = td.run_task(*args, **kwargs)
+            completed.append(True)
+            return result
+        result = self.job(test_cmd='test -f out.txt', run_task=run_task,
+                          meter=lambda name: 91 if completed else 50)
         self.assertTrue(result['ok'], result)
         [note] = self.notes(result)
         self.assertEqual((note['worker'], note['switch_reason']), ('codex', 'meter_threshold 91%'))

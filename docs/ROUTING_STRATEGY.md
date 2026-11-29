@@ -65,21 +65,21 @@ flowchart TB
 
 ## 5. Switching logic [Partly shipped; handoffs shipped #41–#45]
 
-Triggers: quota hit (429 or limit), failure, timeout, output stall, low confidence (the worker says it is unsure, or tests fail twice).
+Triggers: running worker meter reaches the configured handoff threshold (default 80%), quota hit (429 or limit), failure, timeout, output stall, low confidence (the worker says it is unsure, or tests fail twice).
 
 ```mermaid
 sequenceDiagram
   participant W as Worker A
   participant R as Router
   participant N as Worker B (next eligible)
-  W->>R: quota / fail / timeout / stall / low confidence
+  W->>R: meter threshold / quota / fail / timeout / stall / low confidence
   R->>R: write handoff note, cooldown A until reset_at
   R->>N: same worktree + handoff note
   N->>R: continue, then tests + leak check
 ```
 
 - [Shipped 0.4.0] Hard timeout, stall watchdog, and one failover that retries with the failure tail.
-- [Shipped #41–#45] **Handoff note** (`src/llm_router/handoff.py`): goal, files touched, current diff summary, test status and last failure, decisions made, next steps, gotchas, meter, and the switch reason. Every worker is told to keep `.llm-router-handoff.md` at the checkout root; the router collects it (never committed) into `<state>/handoffs/<job_id>/<UTC-ts>-<worker>.md`, validates it against the diff, and writes a `source: router` note from git state when it is missing or invalid. A note is written before every failover hop and when the worker's meter reaches `run_job.handoff_threshold_percent` (85). The next worker runs in the same worktree and branch with the latest note in its prompt.
+- [Shipped #41–#45] **Handoff note** (`src/llm_router/handoff.py`): goal, files touched, current diff summary, test status and last failure, decisions made, next steps, gotchas, meter, and the switch reason. Every worker is told to keep `.llm-router-handoff.md` at the checkout root; the router collects it (never committed) into `<state>/handoffs/<job_id>/<UTC-ts>-<worker>.md`, validates it against the diff, and writes a `source: router` note from git state when it is missing or invalid. A note is written before every failover hop and when the worker's meter reaches `run_job.handoff_threshold_percent` (default 80; a configured value wins). During a unit the bounded runner checks that worker's own cached meter on each process poll. At the threshold it stops the worker with the existing termination grace, preserves the worktree, validates or synthesises a checkpoint, and records a cooldown through the meter's reset time (one-hour fallback when unknown). Only the remainder goes to the next eligible worker, without spending a correction retry; protocol requirements and the three-worker cap still apply. The next worker runs in the same worktree and branch with the latest note in its prompt.
 - Reroute goes to the next *eligible* worker in order. If none is eligible, Grok Bot finishes the job or reports it.
 
 ### Mined handoff & token-saver patterns (#97)
@@ -89,7 +89,7 @@ Diffed against `grok-bot-token-saver`, `crew-contract`, and `grok-bot-profiles`:
 | Source / Pattern | Adopted in DLR (`handoff.py` & routing) | Skipped (and why) |
 |---|---|---|
 | `grok-bot-token-saver`: compact role cards + handoffs instead of full transcript replay | **Adopted:** `handoff.render_for_prompt` injects only the validated handoff note (and `TAIL_CHARS = 2000` test tail), never replaying full worker transcripts; scorecards replace history. | Installing external token-saver wrappers or specialist bots (DLR already strips transcripts in `handoff.py`). |
-| `crew-contract`: mission fields, evidence-based handoff, definition of done, stopping rules | **Adopted:** `Goal` (mission), `Files touched` + `Diff summary` (diff-verified evidence), `Test status` (definition of done: `passed` with 0 skipped), `Switch reason` + `MAX_WORKERS = 3` / `handoff_threshold_percent = 85` (stopping rules), plus optional `Definition of done` / `Stopping rules` metadata. | Standalone crew-contract YAML runner (DLR uses markdown frontmatter + sections in `<state>/handoffs/`). |
+| `crew-contract`: mission fields, evidence-based handoff, definition of done, stopping rules | **Adopted:** `Goal` (mission), `Files touched` + `Diff summary` (diff-verified evidence), `Test status` (definition of done: `passed` with 0 skipped), `Switch reason` + `MAX_WORKERS = 3` / `handoff_threshold_percent = 80` (stopping rules), plus optional `Definition of done` / `Stopping rules` metadata. | Standalone crew-contract YAML runner (DLR uses markdown frontmatter + sections in `<state>/handoffs/`). |
 | `grok-bot-profiles`: separate Spec / Implement / Verify roles | **Adopted:** maps directly to DLR's planner / coder / judge split (`unit_review.py` stronger-model review and Stackwich `plan -> execute -> verify -> review` contract). | Adding new specialist bot accounts; template catalogs (`awesome-*`, `rosterroom`, `botteams`), GTM/trading packs, and alternate platforms (`akeru`, `guaca`). |
 
 ## 6. Router Brain [Planned #46, #93, #67, #61]
