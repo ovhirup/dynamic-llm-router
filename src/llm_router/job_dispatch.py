@@ -3,6 +3,7 @@
 Never touches the user's main checkout (its HEAD, branch, index or files), never commits on
 the base branch, never pushes. A leak-check hit blocks the commit.
 """
+from copy import deepcopy
 from datetime import datetime, timedelta
 import fcntl
 import functools
@@ -12,13 +13,14 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 
-from . import agent_map, alerts, brain, config, context_navigator, fail_first, feedback, forget_restart, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
+from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
 from . import task_dispatch as td
 from .adapters import NativeOrchestrator, Orchestrator, structured_outputs
 from .adapters.tracing import TracingOrchestrator, record_approval_wait
@@ -458,7 +460,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             orchestrator=None, reviewer=None, allowed_paths=None, role=None, orchestrator_decision=None,
             record_decision=None, adapter: Orchestrator | None = None):
     """keep: True (--keep), False (--prune) or None (keep on success, prune on failure).
-    meter(worker) -> percent used or None (default: the cached meter, never a live read).
+    meter(worker) -> percent, quota observation (with reset time), or None (default: the cached meter, never a live read).
     task_class ranks workers by class_order.<task_class> (see selection.select).
     adapter runs the job phase hooks; the default is NativeOrchestrator.
     reviewer(name, packet, prompt, policy) is the batch-review callable; None uses unit_review.default_reviewer.
@@ -602,7 +604,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 _job_body(policy, summary, task_path, task_text, worktree, size, worker, test_cmd,
                           test_timeout, stamp, out_dir, run_task, select, test_runner,
                           phase_runner, allow_no_tests,
-                          meter or (lambda w: handoff.meter_percent(w, policy=policy)),
+                          meter or (lambda w: handoff.meter_observation(w, policy=policy)),
+                          clock=(lambda: now) if now is not None else (lambda: td.now_local(policy)),
                           reviewer=reviewer, scope=scope, task_class=task_class)
             else:  # fail before spending a worker run on a change nothing would verify
                 summary.update(status='no_tests', tests_status='no_tests', reason=NO_TESTS_REASON)
@@ -820,10 +823,41 @@ def _plan_job(policy, summary, worktree, task_text):
     return base_instructions, nav_result
 
 
+class _MeteredProcess:
+    """Attach the running worker's own meter to the bounded runner's process poll.
+
+    Stop only the session created by run_bounded, with its existing grace period. The
+    caller checkpoints after the process and its output readers have stopped.
+    """
+    def __init__(self, process, check, grace):
+        self.process, self.check, self.grace = process, check, grace
+
+    def __getattr__(self, name):
+        return getattr(self.process, name)
+
+    def poll(self):
+        code = self.process.poll()
+        if code is None and self.check():
+            td._kill_group(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=self.grace)
+            except subprocess.TimeoutExpired:
+                td._kill_group(self.process.pid, signal.SIGKILL)
+                self.process.wait()
+            return self.process.returncode
+        return code
+
+
+class _HandoffLeak(Exception):
+    def __init__(self, scan):
+        self.scan = scan
+
+
 def _job_body(policy, summary, task_path, task_text, worktree, size, worker, test_cmd, test_timeout,
               stamp, out_dir, run_task, select, test_runner, adapter, allow_no_tests=False,
-              meter=handoff.meter_percent, reviewer=None, scope=None, task_class=None):
+              meter=handoff.meter_percent, reviewer=None, scope=None, task_class=None, clock=None):
     # 'no_tests' passes only on the repo's explicit opt-in; anything else ('skipped', 'not_run') never does.
+    clock = clock or (lambda: td.now_local(policy))
     passing = ('passed', 'no_tests') if allow_no_tests else ('passed',)
     base_instructions, nav_result = adapter.plan(_plan_job, policy, summary, worktree, task_text)
     require_fail_first = fail_first.is_bug_task(task_text, task_class=task_class, policy=policy)
@@ -831,14 +865,52 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
         summary['fail_first'] = {'required': True, 'status': 'pending'}
     extra = base_instructions  # every worker writes a handoff note at checkpoints and on stop
     test_artifacts, worker_paths = set(), set()
+    pending = {}
+    # The dispatcher owns worker identity. Tag only this invocation's copied policy,
+    # then remove the private tag before starting the process (all prompt modes work).
+    monitored_policy = deepcopy(policy)
+    marker = 'LLM_ROUTER_HANDOFF_WORKER'
+    environments = monitored_policy['run_task'].setdefault('env', {})
+    for name in td.coding_workers(policy):
+        environments.setdefault(name, {}).setdefault('set', {})[marker] = name
 
-    def save_note(worker, reason, worker_note=None, tests=None, test_log=None, triage_info=None):
+    def monitored_runner(argv, cwd, timeout, grace=5, runner=td.run_bounded,
+                         popen=subprocess.Popen, **options):
+        env = dict(options.get('env') or {})
+        name = env.pop(marker, None)
+        options['env'] = env
+        crossed = []
+
+        def check():
+            reading = meter(name) if name else None
+            percent = handoff.meter_value(reading)
+            if handoff.threshold_crossed(policy, percent):
+                crossed.append((percent, reading))
+                return True
+            return False
+
+        def launch(*args, **kwargs):
+            return _MeteredProcess(popen(*args, **kwargs), check, grace)
+
+        result = runner(argv, cwd, timeout, grace, popen=launch, **options)
+        if crossed:
+            percent, reading = crossed[0]
+            until = cooldown.record(name, now=clock(), reason='meter_threshold',
+                                    observation=reading if isinstance(reading, dict) else None)
+            pending[name] = {'percent': percent, 'reason': f'meter_threshold {percent:g}%',
+                             'cooldown_until': until.isoformat()}
+            # A graceful stop may exit zero; it still has a remainder to dispatch.
+            result['returncode'] = result['returncode'] or 75
+        return result
+
+    def save_note(worker, reason, worker_note=None, tests=None, test_log=None, triage_info=None, percent=None):
         """Write a handoff note (the worker's if valid, else a router one) into the job's handoffs dir."""
         note, path = handoff.checkpoint(
             policy, summary['job_id'], worktree, summary['base_sha'], worker, reason,
             changed_paths(worktree) - test_artifacts - {handoff.NOTE_FILE}, worker_note=worker_note,
             goal=task_text[:1500], test_status=(tests or {}).get('status'), test_log=test_log,
-            meter=meter(worker) if worker else None, branch=summary['branch'],
+            meter=percent if percent is not None else handoff.meter_value(meter(worker)) if worker else None,
+            branch=summary['branch'], now=clock(),
             triage_info=triage_info or summary.get('triage'))
         summary['handoffs'].append({'path': str(path), 'worker': worker, 'source': note.get('source'),
                                     'switch_reason': reason})
@@ -846,9 +918,72 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
 
     def hop(record, next_worker):
         """Called by run_task before it fails over to `next_worker` in this same worktree and branch."""
-        note = save_note(record.get('worker'), record.get('reason') or td.hop_reason(record),
+        name = record.get('worker')
+        crossing = pending.get(name)
+        if crossing:
+            scan = security.leak_check(worktree, summary['base_sha'], None, td.private_terms(policy),
+                                       **td.leak_options(policy))
+            if scan['status'] != 'clean':
+                raise _HandoffLeak(scan)
+            record.update(reason=crossing['reason'], proactive_handoff=True,
+                          cooldown_until=crossing['cooldown_until'])
+            if 'note' not in crossing:
+                crossing['note'] = save_note(name, crossing['reason'], handoff.collect_worker_note(worktree),
+                                             percent=crossing['percent'])
+                summary['warnings'].append(f"{name} meter at {crossing['percent']:g}%: proactive handoff")
+            return handoff.render_for_prompt(crossing['note'])
+        note = save_note(name, record.get('reason') or td.hop_reason(record),
                          handoff.collect_worker_note(worktree))
         return handoff.render_for_prompt(note)
+
+    def dispatch_monitored(dispatch, options):
+        """Resume a forced or protocol-bound worker without spending a correction retry.
+
+        Ordinary failover remains in run_task. Re-enter only when it stopped at the
+        interrupted worker; retain the protocol and the distinct-worker budget.
+        """
+        previous = []
+        options = dict(options, policy=monitored_policy, runner=monitored_runner)
+        while True:
+            result = dispatch(run_task, task_path, worktree, **options)
+            runs = result.get('attempts', [])
+            for record in runs:
+                if record.get('worker') in pending:
+                    crossing = pending[record['worker']]
+                    record.update(reason=crossing['reason'], proactive_handoff=True,
+                                  cooldown_until=crossing['cooldown_until'])
+            combined = previous + runs
+            result['attempts'] = combined
+            selected = result.get('worker')
+            if (selected not in pending or result.get('ok') or result.get('blocked_by_leak_check')
+                    or (result.get('leak_check') or {}).get('status') != 'clean'):
+                return result
+            note_text = hop(runs[-1], None)
+            tried = set(options.get('tried', ())) | {r['worker'] for r in combined if r.get('worker')}
+            if len(tried) >= td.MAX_WORKERS:
+                result.setdefault('warnings', []).append('proactive handoff exhausted worker budget')
+                return result
+            protocol_required = any((r.get('stackwich') or {}).get('status') == 'required' for r in combined)
+            base_select = select
+
+            def remaining(chars, **kwargs):
+                from . import selection
+                picked = (base_select(chars, **kwargs) if base_select is not None else
+                          selection.select(chars, policy=policy, now=clock(), **kwargs))
+                cooled = cooldown.active(now=clock())
+                eligible = [name for name in picked.get('eligible', []) if name not in tried and name not in cooled
+                            and (not protocol_required or stackwich.status(policy, name) == 'required')]
+                return dict(picked, eligible=eligible)
+
+            # Check exhaustion before invoking run_task, whose preflight otherwise refuses.
+            if not remaining(0 if size == 'draft' else policy['developer']['draft_max_chars'] + 1)['eligible']:
+                result.setdefault('warnings', []).append('proactive handoff: no next eligible worker')
+                return result
+            options.update(worker=None, allow_dirty=True, select=remaining, exclude=sorted(tried),
+                           tried=sorted(tried), extra_prompt=base_instructions + '\n\n' + note_text,
+                           stamp=f"{options['stamp']}-handoff")
+            options.pop('_claude_pinned', None)
+            previous = combined
 
     required, pinned, evidence = False, None, None
     retries = policy['run_job'].get('max_retries', 1)
@@ -875,7 +1010,10 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
             kwargs['select'] = select
         try:
             dispatch = adapter.fix if attempt_number else adapter.dispatch
-            result = dispatch(run_task, task_path, worktree, **kwargs)
+            result = dispatch_monitored(dispatch, kwargs)
+        except _HandoffLeak as blocked:
+            summary.update(status='blocked_by_leak_check', blocked_by_leak_check=True, leak_check=blocked.scan)
+            return
         except Refused as refusal:
             summary['attempts'].append({'attempt': cycle, 'refused': str(refusal)})
             if required:
@@ -912,14 +1050,25 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
                    if (r.get('stackwich') or {}).get('status') == 'required' and
                    not (r.get('worker') == 'claude' and r.get('quota_error'))]
         selected = result.get('worker')
+        if any(r.get('proactive_handoff') for r in runs):
+            # A force or protocol pin belongs to the interrupted unit, not its corrections.
+            if worker in pending:
+                worker = None
+            if pinned in pending:
+                pinned = selected if selected not in pending else None
         # Collect the worker's note now so it never reaches the diff, tests or commit.
         worker_note = handoff.collect_worker_note(worktree)
-        percent = meter(selected) if selected else None
-        if handoff.threshold_crossed(policy, percent):
+        reading = meter(selected) if selected else None
+        percent = handoff.meter_value(reading)
+        if selected in pending:
+            hop(runs[-1], None)
+        elif handoff.threshold_crossed(policy, percent):
             # Headroom is low: secure a note before the worker's tokens run out.
             summary['warnings'].append(f'{selected} meter at {percent:g}% '
                                        f'(>= {handoff.threshold(policy)}%): handoff note written')
-            save_note(selected, f'meter_threshold {percent:g}%', worker_note)
+            cooldown.record(selected, now=clock(), reason='meter_threshold',
+                            observation=reading if isinstance(reading, dict) else None)
+            save_note(selected, f'meter_threshold {percent:g}%', worker_note, percent=percent)
         elif worker_note is not None:
             save_note(selected, 'checkpoint', worker_note)
         if claude_quota and selected != 'claude':
@@ -928,7 +1077,8 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
         active = (bool(invoked) or (result.get('stackwich') or {}).get('status') == 'required' or
                   (selected is not None and stackwich.status(policy, selected) == 'required'))
         if active and not required:
-            required, pinned = True, (invoked[0] if invoked else selected)
+            required, pinned = True, (selected if any(r.get('proactive_handoff') for r in runs) else
+                                      invoked[0] if invoked else selected)
         summary['stackwich'] = result.get('stackwich', {'status': 'disabled'})
         summary['leak_check'] = result.get('leak_check')
         summary['blocked_by_leak_check'] = result.get('blocked_by_leak_check', False)
