@@ -317,6 +317,13 @@ class PreflightCheckTests(unittest.TestCase):
 
     def test_run_task_skips_failed_worker_and_refuses_forced_failure(self):
         policy = load_policy(worker_order=['codex', 'cursor'], unmetered_workers=['codex', 'cursor'])
+        # Packaged defaults keep an enabled Codex quota observer. A live meter read
+        # succeeds on a machine with the Codex CLI (so this test passed locally) and
+        # fails in CI (`app_server_unavailable_or_limit_reached`), which drops Codex
+        # from `eligible` before the sign-in check and omits skip_reasons. Unmetered
+        # workers must not need a meter.
+        for name in ('codex', 'cursor'):
+            (policy.get('quota') or {}).pop(name, None)
         FakeWorkerHarness().install(policy, 'codex')
         FakeWorkerHarness().install(policy, 'cursor')
         repo = Path(tempfile.mkdtemp())
