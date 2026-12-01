@@ -168,7 +168,26 @@ class WaveRunnerTests(unittest.TestCase):
         self.assertEqual(Path(args[1]), Path(entry['worktree']))
         self.assertEqual(Path(args[0]).read_text(), 'prompt text')
         self.assertEqual((kwargs['worker'], kwargs['allow_dirty']), ('codex', True))
+        self.assertEqual(kwargs['role'], 'coder')
         self.assertEqual(jd._git(Path(entry['worktree']), 'status', '--porcelain').stdout, '')
+
+    def test_default_runner_passes_explicit_role_to_dispatch(self):
+        manifest = uw.create_batch(self.repo, [dict(UNITS[0], role='judge')], {'api': 'codex'},
+                                   policy=self.policy, batch_id='judge')
+        entry = uw.load_manifest('judge', self.policy)['units'][0]
+        self.assertEqual(entry['role'], 'judge')
+        with mock.patch.object(task_dispatch, 'run_task', return_value={'ok': True}) as run:
+            out = wr.default_unit_runner(entry, 'judge prompt', self.policy)
+        self.assertTrue(out['ok'])
+        self.assertEqual(run.call_args.kwargs['role'], 'judge')
+
+    def test_default_runner_legacy_metadata_defaults_to_coder(self):
+        manifest = uw.create_batch(self.repo, UNITS[:1], {'api': 'codex'}, policy=self.policy, batch_id='b1')
+        entry = dict(manifest['units'][0])
+        entry.pop('role', None)
+        with mock.patch.object(task_dispatch, 'run_task', return_value={'ok': True}) as run:
+            self.assertTrue(wr.default_unit_runner(entry, 'legacy prompt', self.policy)['ok'])
+        self.assertEqual(run.call_args.kwargs['role'], 'coder')
 
     def test_cli_units_run(self):
         units_file = self.base / 'units.json'

@@ -164,6 +164,8 @@ def build_parser():
                                'workers are picked from current meter evidence')
     unit_run.add_argument('--base', default='HEAD')
     unit_run.add_argument('--assign-file', help='JSON {unit id: worker}; overrides any inline assign')
+    unit_run.add_argument('--role', choices=('planner', 'coder', 'searcher', 'judge', 'advisor'),
+                          default=None, help='pin every unit to this role, including allocation refreshes')
     unit_run.add_argument('--orchestrator', choices=setup_profile.ORCHESTRATORS,
                           help='orchestrator for this batch (default: saved preference / auto-detected caller)')
     unit_run.add_argument('--override-reason', help='why --worker/--orchestrator overrides automatic choice (logged)')
@@ -772,8 +774,9 @@ def main(argv=None, *, policy=None):
                     else:
                         args.worker = intent['worker']
             if args.command == 'run-job' or getattr(args, 'units_command', None) == 'run':
-                # units are allocated as coder work, so a coder orchestrator pin applies to units run
-                role = getattr(args, 'role', None) if args.command == 'run-job' else 'coder'
+                role = getattr(args, 'role', None)
+                if args.command == 'units' and role is None:
+                    role = 'coder'
                 decision = orchestrator_decision(policy, args, role)
                 overrides['orchestrator_decision'] = decision
                 if decision is not None:
@@ -861,6 +864,7 @@ def main(argv=None, *, policy=None):
                 from . import wave_runner
                 units, assignment = wave_runner.load_run_files(args.units_file, args.assign_file)
                 result = wave_runner.run_batch(args.repo, units, assignment, base=args.base, policy=policy,
+                                               role=args.role,
                                                orchestrator=args.orchestrator,
                                                orchestrator_decision=overrides.get('orchestrator_decision'),
                                                record_decision=overrides.get('record_decision'))

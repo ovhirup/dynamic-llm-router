@@ -79,7 +79,7 @@ def default_unit_runner(entry, prompt, policy):
     task_file.write_text(prompt)
     try:
         result = task_dispatch.run_task(task_file, worktree, worker=entry['worker'], allow_dirty=True,
-                                        policy=policy)
+                                        policy=policy, role=entry.get('role', 'coder'))
     except task_dispatch.Refused as refusal:
         return {'ok': False, 'status': 'refused', 'reason': str(refusal)}
     return {'ok': bool(result.get('ok')), 'status': result.get('status') or ('ok' if result.get('ok') else 'failed'),
@@ -108,12 +108,12 @@ def load_run_files(units_file, assign_file=None):
     return units, assignment
 
 
-def _worker_pin(policy):
-    """The saved coder (else default) worker pin that run-job would apply; units are coder work."""
+def _worker_pin(policy, role='coder'):
+    """The saved role (else default) worker pin that run-job would apply."""
     if 'setup' not in policy:
         return None
     from . import session_preferences
-    intent = session_preferences.resolve_worker(policy, role='coder', audit=False)
+    intent = session_preferences.resolve_worker(policy, role=role, audit=False)
     if intent['worker'] in (None, config.ORCHESTRATOR):  # a grok-bot pin is a manual handoff, as in run-job
         return None
     return {key: intent[key] for key in ('worker', 'source', 'reason')}
@@ -121,13 +121,14 @@ def _worker_pin(policy):
 
 def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=None, quota_left=None,
               assign=None, unit_runner=None, acquire_slot=None, test_runner=None, orchestrator=None,
-              orchestrator_decision=None, record_decision=None):
+              orchestrator_decision=None, record_decision=None, role=None):
     """Assign, create worktrees, run waves, gate after each wave; returns a JSON-serialisable summary.
 
     quota_left: {worker: n} or callable(units, policy) -> {worker: n} (default: current meter evidence).
     assign: callable(units, quota_left) -> {unit id: worker or None} (default task_dag.assign).
     unit_runner(entry, prompt, policy) -> {'ok', 'status'?, 'reason'?} (default runs the real worker).
-    Automatic assignment honours the setup coder/default worker pin (#212); an explicit assignment wins.
+    role overrides every validated unit's role, including allocation refreshes; otherwise units default to coder.
+    Automatic assignment honours the setup role/default worker pin (#212); an explicit assignment wins.
     record_decision(orchestrator_decision) logs a deferred orchestrator switch after the units and
     assignment checks pass.
     """
@@ -135,17 +136,20 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
     try:
         units = task_dag.parse_units(units)
+        if role is not None:
+            # Reuse DAG validation before allocation or worktree creation. Never mask an invalid input role.
+            units = task_dag.parse_units([dict(unit, role=role) for unit in units])
     except task_dag.DagError as error:
         raise Refused(f'bad units: {error}')
     automatic = assignment is None and assign is None and quota_left is None
-    allocations, pin = {}, None
+    allocations, pins = {}, {}
     if automatic:
         from . import allocation_dispatch
         allocations = {unit['id']: allocation_dispatch.plan_unit(unit, policy) for unit in units}
-        pin = _worker_pin(policy)
-        if pin is not None:
-            for plan in allocations.values():
-                allocation_dispatch.apply_pin(plan, pin)
+        pins = {unit['id']: _worker_pin(policy, unit['role']) for unit in units}
+        for uid, plan in allocations.items():
+            if pins[uid] is not None:
+                allocation_dispatch.apply_pin(plan, pins[uid])
         assignment = {uid: plan['worker'] for uid, plan in allocations.items()}
     elif assignment is None:
         left = quota_left(units, policy) if callable(quota_left) else \
@@ -156,9 +160,14 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     unknown = set(assignment) - {u['id'] for u in units}
     if unknown:
         raise Refused(f'assignment names unknown unit {sorted(unknown)[0]!r}')
-    if automatic and pin is not None:
+    if automatic and any(pin is not None for pin in pins.values()):
         from . import session_preferences
-        session_preferences.audit_event(policy, dict(pin, event='worker_override', role='coder'))
+        audited_roles = set()
+        for unit in units:
+            pin = pins[unit['id']]
+            if pin is not None and unit['role'] not in audited_roles:
+                session_preferences.audit_event(policy, dict(pin, event='worker_override', role=unit['role']))
+                audited_roles.add(unit['role'])
     if record_decision is not None and orchestrator_decision is not None:
         orchestrator_decision = record_decision(orchestrator_decision)
         detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
@@ -234,6 +243,7 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
                 continue
             if automatic:
                 plan = allocation_dispatch.plan_unit(by_id[uid], policy)
+                pin = pins[uid]
                 if pin is not None:
                     allocation_dispatch.apply_pin(plan, pin)
                 summary['allocations'][uid] = plan

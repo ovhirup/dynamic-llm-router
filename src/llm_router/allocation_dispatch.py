@@ -216,10 +216,11 @@ def apply_pin(plan, pin):
 
 
 def plan_unit(unit, policy):
-    """Allocate an automatic full-size coding unit, preserving capability constraints."""
+    """Allocate a full-size unit for its role, preserving capability constraints."""
     from . import scheduler, selection, task_dag
     chars = (policy.get('developer') or {}).get('draft_max_chars', 4000) + 1
-    result = selection.select(chars, policy=policy, cached_only=True, role='coder')
+    role = unit.get('role', 'coder')
+    result = selection.select(chars, policy=policy, cached_only=True, role=role)
     source = result['allocation']
     plan = minimal_plan(result, source['order'], source['as_of'])
     allowed = unit.get('workers')
@@ -236,5 +237,5 @@ def plan_unit(unit, policy):
             continue
         plan['excluded'][worker] = reason
         plan['reasons'][worker] = reason
-    plan.update(order=order, worker=order[0] if order else None, role='coder')
+    plan.update(order=order, worker=order[0] if order else None, role=role)
     return plan
