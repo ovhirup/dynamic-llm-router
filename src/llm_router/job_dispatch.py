@@ -38,6 +38,38 @@ def review_required(worker):
     return worker in REVIEWED_WORKERS or str(worker or '').startswith('aider')
 
 
+def _review_artifact_commit(worktree, commit, paths):
+    """A verdict-only review job is already the independent review, not another code change.
+
+    Classify the committed blobs, never the task label or mutable worktree contents. Mixed
+    changes, deleted files, symlinks and documents without a review verdict still need review.
+    This is called only after the normal scope, test and leak gates have passed.
+    """
+    if not paths or any(not p.startswith('reviews/') or not p.endswith('.md') for p in paths):
+        return False
+    env = _isolated_git_env()
+    tree = _git(worktree, 'ls-tree', '-r', '-z', commit, '--', *sorted(paths), env=env)
+    if tree.returncode:
+        return False
+    entries = [entry.split('\t', 1) for entry in tree.stdout.split('\0') if entry]
+    if {name for _, name in entries} != set(paths):
+        return False
+    for metadata, _ in entries:
+        mode, kind, blob = metadata.split()
+        if mode != '100644' or kind != 'blob':
+            return False
+        content = _git(worktree, 'cat-file', 'blob', blob, env=env, binary=True)
+        if content.returncode or b'\0' in content.stdout:
+            return False
+        try:
+            header = content.stdout.decode('utf-8').partition('\n')[0]
+        except UnicodeDecodeError:
+            return False
+        if not re.fullmatch(r'Verdict — (approve|revise|reject)', header):
+            return False
+    return True
+
+
 def _job_review_packet(summary, worktree, paths):
     """Evidence packet in the same shape `unit_review.review_prompt` already reviews."""
     from . import unit_review
@@ -1415,7 +1447,9 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
     summary['ok'] = True
     summary['status'] = 'committed'
     producer = last.get('worker')
-    summary['review_required'] = any(review_required(w) for w in [producer, *summary['workers']] if w)
+    summary['review_required'] = (
+        any(review_required(w) for w in [producer, *summary['workers']] if w)
+        and not _review_artifact_commit(worktree, sha, worker_paths))
     if summary['review_required']:
         summary['review'] = adapter.judge(_stronger_review, summary, worktree, worker_paths, reviewer, policy)
         if summary['review'].get('verdict') == 'reject':
