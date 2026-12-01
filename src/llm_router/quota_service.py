@@ -302,7 +302,8 @@ def refresh_during_run(policy, running, io=None, clock=None, sleep=None, max_cyc
         current = clock() if clock else _utcnow(now)
         try:
             with RefreshLock(_state_path(policy, 'lock_file', 'state/quota_refresh.lock')):
-                report = _refresh_cycle(policy, names, current, io, forced=False, during_run=True)
+                report = _refresh_cycle(policy, names, current, io, forced=False, during_run=True,
+                                        running=running)
         except AlreadyRunning:
             report = {'at': current.isoformat(), 'workers': {
                 name: {'action': 'skipped', 'why': 'quota refresh already running'} for name in names}}
@@ -314,12 +315,14 @@ def refresh_during_run(policy, running, io=None, clock=None, sleep=None, max_cyc
     return report
 
 
-def _refresh_cycle(policy, names, now, io, forced, during_run=False):
+def _refresh_cycle(policy, names, now, io, forced, during_run=False, running=None):
     options = policy['quota_refresh']
     state = load_state(policy)
     zone = config.tz(policy)
     report = {'at': now.astimezone(zone).isoformat(timespec='seconds'), 'workers': {}}
     for name in names:
+        if during_run and running is not None and not running():
+            break
         entry = state.setdefault(name, {})
         cached = io[name]['load']()
         until = exhausted_until(evidence_of(cached), now)

@@ -150,6 +150,17 @@ class BatchTests(unittest.TestCase):
     def test_verifier_prompt_ignores_external_diff(self):
         self._assert_verifier_uses_raw_diff(textconv=False)
 
+    def test_batch_run_job_disables_live_meter_refresh(self):
+        recorded = []
+
+        def capture_run_job(*args, **kw):
+            recorded.append(kw.get('meter_refresh'))
+            return self.fake_run_job(*args, **kw)
+
+        summary = self.batch(count=3, run_job=capture_run_job)
+        self.assertTrue(summary['ok'], summary)
+        self.assertEqual(recorded, [False, False, False])
+
     def test_all_verified_jobs_merge_into_nightly_staging(self):
         before = jd.main_state(self.repo)
         main_sha = git(self.repo, 'rev-parse', 'main')
