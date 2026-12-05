@@ -134,9 +134,13 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     """
     policy = policy or config.load_policy()
     detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
+    role_overrides = []
     try:
         units = task_dag.parse_units(units)
         if role is not None:
+            for unit in units:
+                if unit['role'] != role:
+                    role_overrides.append({'id': unit['id'], 'from': unit['role'], 'pinned': role})
             # Reuse DAG validation before allocation or worktree creation. Never mask an invalid input role.
             units = task_dag.parse_units([dict(unit, role=role) for unit in units])
     except task_dag.DagError as error:
@@ -188,6 +192,10 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     summary = {'batch_id': None, 'orchestrator': detected_orch['orchestrator'],
                'orchestrator_reason': detected_orch['reason'], 'waves': [], 'deferred': deferred,
                'queue': None, 'continuation_brief': None, 'stall_notice': None, 'ok': True}
+    if role is not None:
+        summary['role_pin'] = role
+        if role_overrides:
+            summary['role_overrides'] = role_overrides
     if orchestrator_decision is not None:
         summary['orchestrator_decision'] = orch_module.decision_summary(orchestrator_decision)
     if automatic:
