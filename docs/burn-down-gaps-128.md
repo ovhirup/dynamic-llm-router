@@ -19,6 +19,36 @@ Python 3.12.15; the full-suite and final leak gates remain owned by run-job.
 6. **SHIPPED — Offline tests without skips; secret-safe logging/fixtures in the audited paths.** `tests/test_burn_down.py:16` uses synthetic meter evidence, `tests/test_burn_down.py:34` uses disposable storage, and `tests/test_roles.py:54` isolates role logs. `src/llm_router/burn_down.py:52` and `src/llm_router/burn_down.py:142` redact snapshots/reports; `src/llm_router/roles.py:159` redacts role records, with private file creation at `src/llm_router/roles.py:168`. Tests: `tests.test_burn_down.BurnDownTests.test_snapshot_store_and_burn_rate_projection`, `tests.test_roles.RoleBasedRoutingTests.test_role_usage_logging_and_cli_select_role`, and `tests.test_security.RedactionTests.test_patterns` / `test_redact_obj`; all passed in the zero-skipped focused run. The first two tests do not directly assert redaction or file permissions, so those protections have source evidence plus generic redaction coverage, not dedicated writer regression coverage. This finding does not claim a full-suite pass or certify uninspected historical logs; run-job must complete its gates.
 7. **GAP — Docs explain enabling every collector and snapshot frequency.** `docs/observers.md:22` describes the generic enabled observer hook, `docs/observers.md:30` lists Codex/Grok/Cursor defaults, `docs/observers.md:54` describes experimental Claude, and `docs/scheduling.md:3` documents quota refresh cadence. These do not provide a complete per-collector enablement walkthrough or distinguish refresh cadence from burn-down snapshot cadence; local/unmetered behavior also needs an explicit explanation. `src/llm_router/burn_down.py:39` has no production caller, so there is currently no automatic history cadence to document as working. Smallest fix: add an enablement/defaults matrix and clearly document the existing snapshot limitation in `docs/observers.md` and `docs/scheduling.md`, with links to the history follow-up. Failing-first validation idea: walk a fresh disposable setup through the documented defaults and opt-ins using fake collectors, checking expected enabled worker sets and refresh intervals; after history recording is implemented, extend `tests/test_quota_service.py` to verify the documented snapshot cadence rather than assuming refresh writes history.
 
+## Refill-window follow-up (Related: #342, #339)
+
+U342 adds spending priority for known upcoming 5-hour, weekly and monthly resets
+using fresh required-window evidence and the existing explicit
+`allocation.reset_rule` cutoff. Selection retains provider/pool reserve and role
+gates; scheduling retains capability and threshold gates and now rejects readings
+older than the worker's maximum age or whose reset has passed. No burn-rate
+estimate is needed for this deadline policy, and no reset is treated as proof of
+replenishment. `tests.test_refill_windows_342` covers those gates and a running
+worker handing off at its configured 92-percent threshold, before exhaustion.
+The existing handoff monitor and its configured threshold are unchanged.
+
+The following #128 gaps are explicitly deferred rather than assumed complete:
+
+- **Window-aware burn rate (acceptance 1):** group history by worker, allowance
+  window and reset boundary, then restrict estimation to a documented recent-hours
+  interval. Never combine 5-hour, weekly and monthly percentages, or samples from
+  different resets. Add synthetic mixed-window and reset-crossing tests in a
+  follow-up involving `burn_down.py`; automatic refresh-to-history recording also
+  needs `quota_service.py`, outside U342's allowed edits.
+- **Handoff budget input (acceptance 5):** expose a shared read-only summary of
+  fresh remaining allowance, window-specific rate and projection to the dynamic
+  orchestrator/handoff payload. Keep missing or stale values unknown and preserve
+  the configured percentage threshold as the early-switch guard. This needs
+  `orchestrator.py` plus its tests, outside U342's allowed edits. Current handoff
+  consumes the percentage meter and reset time, not that richer summary.
+- **Stale dashboard fallback (acceptance 3):** the stale-percent restoration in
+  `usage_report` remains a reporting gap. Deadline ranking reads validated
+  selection evidence directly, never the dashboard fallback or historical rates.
+
 Ranked follow-ups, smallest first (three priorities, not an exhaustive gap list):
 
 1. Document per-collector opt-ins, local/unmetered behavior and the absence of automatic burn-down snapshots (acceptance 7); existing refresh scheduling must not be presented as history collection.

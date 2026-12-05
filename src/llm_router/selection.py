@@ -153,6 +153,67 @@ def peak(record):
     return max(values) if values else None
 
 
+def refill_deadline(windows, now, rule):
+    """Earliest fresh allowance reset inside the explicit refill-priority cutoff.
+
+    Callers must first enforce eligibility, reserves and capability. A reset is
+    only a spending deadline, never evidence that an allowance was replenished.
+    windows contains (name, reading) pairs for required windows only.
+    """
+    from . import usage_snapshot
+    if not rule or rule.get('name') != 'recommend_before_expiry':
+        return None
+    hours = rule.get('within_hours')
+    if type(hours) not in (int, float) or not math.isfinite(hours) or hours <= 0:
+        return None
+    deadlines = []
+    for name, reading in windows:
+        if not isinstance(reading, dict):
+            continue
+        kind = reading.get('kind', usage_snapshot.WINDOW_KINDS.get(name))
+        used = reading.get('percent_used')
+        if kind not in ('5h', 'weekly', 'monthly') or type(used) not in (int, float) or not 0 <= used < 100:
+            continue
+        try:
+            observed = _timestamp(reading.get('observed_at'))
+            expiry = _timestamp(reading.get('expires_at'))
+            reset = _timestamp(reading.get('reset_at'))
+        except SelectionError:
+            continue
+        if observed <= now < expiry and 0 < (reset - now).total_seconds() / 3600 <= hours:
+            deadlines.append(reset)
+    return min(deadlines) if deadlines else None
+
+
+def _prioritize_refills(allocation, snapshot, now):
+    """Promote only already-eligible, metered candidates; preserve other ordering."""
+    deadlines = {}
+    for name in allocation['order']:
+        worker = snapshot['workers'][name]
+        if name == config.ORCHESTRATOR or worker['unmetered']:
+            continue
+        provider = snapshot['providers'][worker['provider']]
+        allowances = [provider]
+        if worker['pool'] is not None:
+            allowances.append(provider['pools'][worker['pool']])
+        windows = ((window, allowance['windows'].get(window))
+                   for allowance in allowances for window in allowance['required_windows'])
+        deadline = refill_deadline(windows, now, snapshot['reset_rule'])
+        if deadline is not None:
+            deadlines[name] = deadline
+    if not deadlines:
+        return
+    allocation['order'] = sorted(allocation['order'],
+                                 key=lambda name: (name not in deadlines, deadlines.get(name, now)))
+    allocation['worker'] = allocation['order'][0]
+    allocation['refill_deadlines'] = {name: stamp.isoformat() for name, stamp in deadlines.items()}
+    for rank, name in enumerate(allocation['order'], 1):
+        why = allocation['reasons'][name].rsplit('; final_rank=', 1)[0]
+        if name in deadlines:
+            why += '; refill before ' + deadlines[name].isoformat()
+        allocation['reasons'][name] = why + f'; final_rank={rank}'
+
+
 def _observation(policy, worker, io, now, cached_only):
     """(observation, source) from a fresh/exhausted cache, else one live read (unless cached_only).
 
@@ -391,6 +452,7 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
         effective_policy, now, order, eligible, reasons, evidences,
         pacing={'members': sorted(grok_family), 'verdict': grok_verdict})
     allocation = allocation_policy.allocate(snapshot, role)
+    _prioritize_refills(allocation, snapshot, now)
     eligible = allocation['order']
     worker = eligible[0] if eligible else None
     reason = ('handoff_to_orchestrator' if worker == config.ORCHESTRATOR else 'preferred_eligible_worker' if worker

@@ -12,10 +12,12 @@ score = capability * headroom * pace
 
 grok-bot is never in the parallel pool: it is chosen for a unit only when no pool worker is both
 capable and has headroom left.
+An explicit allocation.reset_rule prioritizes fresh required 5-hour, weekly or monthly
+allowances inside its reset cutoff, before comparing ordinary scores.
 """
 from datetime import timedelta
 
-from . import adaptive, capabilities, config, scorecards, selection
+from . import adaptive, capabilities, config, quota_service, scorecards, selection
 
 FALLBACK = 'grok-bot'
 WEEK = timedelta(days=7)
@@ -61,6 +63,12 @@ def headroom(policy, worker, evidence, now):
         return 1.0 if worker in (policy.get('unmetered_workers') or []) else 0.0
     if selection.evidence_reason(worker, evidence, now) != 'quota_available':
         return 0.0
+    if quota_service.over_max_age(evidence, now, quota_service.max_age_seconds(policy, worker)):
+        return 0.0
+    for name in evidence['required_windows']:
+        reset = evidence['windows'][name].get('reset_at')
+        if reset is not None and selection._timestamp(reset) <= now:
+            return 0.0
     limit = quota.get('usage_threshold_percent', 85)
     if limit <= 0:
         return 0.0
@@ -91,15 +99,25 @@ def pool(policy):
 
 def assign(policy, unit_kind, evidences, now):
     """Return {'worker', 'reason', 'scores'} for one unit; evidences maps worker -> evidence or None."""
-    scores = {}
+    scores, deadlines = {}, {}
     for worker in pool(policy):
         evidence = evidences.get(worker)
         cap, room = capability(policy, worker, unit_kind), headroom(policy, worker, evidence, now)
         scores[worker] = {'capability': cap, 'headroom': room, 'pace': pace(evidence, now),
                           'score': 0.0}
         scores[worker]['score'] = cap * room * scores[worker]['pace']
+        if scores[worker]['score'] > 0 and config.quota_cfg(policy, worker) is not None:
+            deadline = selection.refill_deadline(
+                ((name, evidence['windows'][name]) for name in evidence['required_windows']),
+                now, (policy.get('allocation') or {}).get('reset_rule'))
+            if deadline is not None:
+                deadlines[worker] = deadline
+                scores[worker]['refill_at'] = deadline.isoformat()
     ranked = [w for w in scores if scores[w]['score'] > 0]
     if ranked:
+        if deadlines:
+            best = min(deadlines, key=lambda w: (deadlines[w], -scores[w]['score']))
+            return {'worker': best, 'reason': 'expiring_allowance', 'scores': scores}
         best = max(ranked, key=lambda w: scores[w]['score'])  # ties keep worker_order
         return {'worker': best, 'reason': 'best_score', 'scores': scores}
     if FALLBACK in policy['worker_order'] and FALLBACK not in (policy.get('ineligible') or {}) \
