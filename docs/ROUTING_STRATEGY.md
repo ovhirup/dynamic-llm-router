@@ -104,3 +104,12 @@ Diffed against `grok-bot-token-saver`, `crew-contract`, and `grok-bot-profiles`:
 - Workers never push, merge or approve. Every job ends as a local commit on a `router/*` branch.
 - Push and merge need an approval bound to job + action + exact head SHA (single use, expiring). Merge also needs green required checks.
 - Notch actionable approvals (#81) add a faster way to say yes; the binding rules stay the same.
+
+## 8. Overnight runner [Shipped dry run; #340]
+
+- `src/llm_router/overnight_runner.py` reads the roadmap board without changing it. It keeps open, well-scoped issues whose status is Ready: each needs a title and body, and must not carry an epic, needs-design or blocked label. P1 bugs come first, then the rest by priority.
+- An issue that is In progress anywhere on the board is never started or reassigned.
+- `llm-router preflight` runs once before the wave. A worker whose sign-in fails is skipped and its slot is dropped. If no worker passes, nothing starts.
+- Each job starts as `llm-router run-job --repo <repo> --task-file <file>` with no `--worker` flag, so run-job still chooses the worker.
+- The runner never pushes and never opens a PR. Every gate in section 7 still applies, along with the zero-skip suite and review by a different worker.
+- `llm-router overnight --dry-run --repo-map OWNER/NAME PATH` prints the plan without starting anything.
