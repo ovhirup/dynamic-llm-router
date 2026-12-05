@@ -396,10 +396,18 @@ class RunJobRefreshesMetersTests(unittest.TestCase):
             invoked.set()
             return {'cycles': 0, 'workers': {}}
 
-        with patch.object(job_dispatch, 'default_meter_refresh', return_value=refresher):
+        observed = []
+
+        def offline_observer(policy, worker, *args, **kwargs):
+            observed.append(worker)
+            return {'evidence': None, 'reason': 'parse_failed'}
+
+        with patch.object(job_dispatch, 'default_meter_refresh', return_value=refresher), \
+                patch('llm_router.observers.observe_isolated', side_effect=offline_observer):
             job_dispatch.run_job(self.repo, self.task, policy=self.policy, test_cmd='test -f out.txt',
                                  run_task=td.run_task)
         self.assertTrue(invoked.wait(5), 'default meter refresher did not run')
+        self.assertIn('cursor', observed)  # selection hit the offline stub, never the real CLI
 
     def test_refresh_thread_joined_before_run_job_returns(self):
         finished = threading.Event()
