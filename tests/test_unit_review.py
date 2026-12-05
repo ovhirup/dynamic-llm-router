@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from llm_router import job_dispatch as jd, merge_queue as mq, pr_gate
+from llm_router import job_dispatch as jd, merge_queue as mq, pr_gate, roles
 from llm_router import unit_review as ur
 from llm_router.adapters import structured_outputs as outputs
 import test_merge_queue  # module import (no TestCase name at module level) so its tests are not re-collected
@@ -68,6 +68,10 @@ class UnitReviewTests(unittest.TestCase):
                        're-run the affected tests', 'missing required input', '"Command exited 0" alone is not done',
                        'schema_version'):
             self.assertIn(needle.lower(), prompt.lower())
+        # #135 D4: the judge role's instructions reach the real reviewer, from one shared source.
+        for needle in ('assume the implementation is wrong', 'one line per finding'):
+            self.assertIn(needle, prompt.lower())
+        self.assertIn(roles.JUDGE_INSTRUCTIONS, prompt)
         entry = self.status('api')
         self.assertEqual(entry['status'], 'ready_for_human')
         self.assertEqual(entry['review']['verdict'], 'approve')
