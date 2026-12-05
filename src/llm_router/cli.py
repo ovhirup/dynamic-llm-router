@@ -52,6 +52,12 @@ def build_parser():
     preflight_cmd.add_argument('--worker', action='append', dest='workers',
                                help='check only this worker (repeatable)')
 
+    overnight = commands.add_parser(
+        'overnight', help='Plan an overnight wave of Ready board items through run-job (dry run only)')
+    overnight.add_argument('--dry-run', action='store_true', help='print the plan; nothing is started')
+    overnight.add_argument('--repo-map', nargs=2, action='append', metavar=('OWNER/NAME', 'PATH'),
+                           default=[], help='local checkout for a board repository (repeatable)')
+    overnight.add_argument('--limit', type=int, default=3, help='most jobs in the wave (default 3)')
     selection = commands.add_parser('select', help='Show which worker would be picked (reads meters)')
     selection.add_argument('--size', choices=('draft', 'full'), default='full')
     selection.add_argument('--cached-only', action='store_true')
@@ -519,6 +525,17 @@ def main(argv=None, *, policy=None):
     if args.command == 'plan':
         from . import allocation_cli
         return allocation_cli.run(args)
+    if args.command == 'overnight':
+        from . import overnight_runner
+        if not args.dry_run:
+            _print({'ok': False, 'refused': 'only --dry-run is supported from the CLI'})
+            return 2
+        plan = overnight_runner.run_wave(repo_paths=dict(args.repo_map), limit=args.limit, dry_run=True,
+                                         read_board=lambda: overnight_runner.default_read_board(
+                                             overnight_runner.default_run),
+                                         run=overnight_runner.default_run)
+        _print(plan)
+        return 0 if plan['ok'] else 1
     if args.command == 'setup':
         try:
             _print(run_setup_command(args))
