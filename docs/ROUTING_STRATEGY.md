@@ -1,9 +1,9 @@
 # Dynamic LLM Router: master routing strategy
 
-Status as of 31 Oct 2026. This is the single source of truth for how DLR picks, runs, switches and learns. Detail docs:
+Status as of 5 Dec 2026. This is the single source of truth for how DLR picks, runs, switches and learns. Detail docs:
 [STRATEGY_WORKERS_FALLBACK.md](STRATEGY_WORKERS_FALLBACK.md) (worker ranking and fallback rules), `ROUTER_BRAIN.md`, `workers.md` and `configuration.md`.
 
-Legend: **[Shipped 0.4.0]** is on main. **[In review]** has a local branch awaiting approval. **[Planned]** is an open issue.
+Legend: **[Shipped]** is on main. **[In review]** has a pull request or branch awaiting approval. **[Planned]** is an open issue. The working backlog is issue #34; the board is the [DLR Roadmap](https://github.com/users/ovhirup/projects/2).
 
 ```mermaid
 flowchart LR
@@ -24,23 +24,25 @@ flowchart LR
 Grok Bot is the orchestrator: it classifies and splits tasks, dispatches, reviews, and is the last-resort fallback. It does the work itself only when no worker is eligible.
 
 - [Shipped 0.4.0] `worker_order` in config. There is no built-in default; the user ranks workers.
-- [In review #22] Claude is used only when `~/.claude.json` shows a personal account (opt-in via `claude_account_check`).
-- [In review #14] When local aider-ollama fails, the job JSON now records `failure_reason`. The crash itself is a scipy 1.15.3 load error on macOS 27; reinstall aider with `scipy>=1.16`.
+- [Shipped #22 / #330] Claude is used only when a personal-account check passes (`claude_account_check`). `llm-router preflight` confirms live sign-in before an unattended wave and skips a worker that fails.
+- [Open #14] When local aider-ollama fails, the job JSON should record `failure_reason`. The original crash was a scipy 1.15.3 load error; the issue stays open until the done-check is met on main.
 
 ## 2. Selection rules
 
 | Rule | Status |
 |---|---|
-| Fresh meters only. Unknown or stale (>30 min, or >24 h for manual readings) = ineligible | Shipped 0.4.0 (manual meters: In review #23) |
-| Normalised `MeterRecord` (worker, window, percent, reset_at, read_at, source) | In review #21 |
+| Fresh meters only. Unknown or stale = ineligible; the router never guesses a number | Shipped 0.4.0; stale meters are not trusted for routing (#324 / #328) |
+| Normalised `MeterRecord` (worker, window, percent, reset_at, read_at, source) | Shipped (#21) |
 | Warn at 70%; 85% stops full-size work (drafts are still allowed) | Shipped 0.4.0 |
-| Alerts at 85% / 100% / stale, plus a daily summary (`python -m llm_router.meters summary`) | In review #24 (0.4.0 already alerts at 70/85/stale) |
+| Alerts at 70% / 85% / stale, plus a daily summary | Shipped (#24) |
+| Quota refresh during `run-job` (not batch or eval) | Shipped (#334); join-timeout follow-up #338 |
 | One failover per job, then stop and report | Shipped 0.4.0 |
 | Selection consumes MeterRecords from every source | Planned |
 
-## 3. Parallel dispatch [Planned #35–#40]
+## 3. Parallel dispatch [CLI shipped under #35; desktop dispatch not planned]
 
 - Every eligible worker that has tokens gets work. No capable model sits idle while the queue is non-empty.
+- [Shipped under #35] CLI parallel dispatch: a task DAG of independent units with explicit file scopes, per-unit worktrees, a merge queue, and a wave runner. Visible desktop-app dispatch (#254) is closed as not planned; unattended work uses headless `run-job` (#339).
 - Jobs are decomposed into a task DAG of independent units with explicit file scopes (#36). Units run in separate worktrees and are merged by the orchestrator.
 - Task class to worker matching: feature/bugfix go to strong workers; mechanical work goes to Codex, Cursor or local; drafts go to local; review goes to Grok Bot or Claude. A `design` class with design plugins comes later (#90).
 - A worker that is ahead of its weekly pace drops a rank rather than being banned.
@@ -56,14 +58,17 @@ flowchart TB
   U1 & U2 & U3 & G --> R[Orchestrator merges + reviews]
 ```
 
-## 4. Token optimisation [Planned #91, #92]
+## 4. Token optimisation [Partly shipped; refill maximisation planned #342]
 
-- Decision ladder per step: **rules in code (no model)**, then **cheap tier** (Haiku-class / local qwen) for search, sort, triage, extraction and pass/fail, then **strong tier** for planning and hard bugs, then **human** for anything irreversible.
+- Decision ladder per step: **rules in code (no model)**, then **cheap tier** for search, sort, triage, extraction and pass/fail, then **strong tier** for planning and hard bugs, then **human** for anything irreversible.
+- [Shipped #128 / #329] `llm-router usage` (alias `burn-down`) shows a live table and JSON for each worker. Remaining acceptance gaps are in `docs/burn-down-gaps-128.md` and #342.
+- [Shipped #135 / #326 / #333] Role-based routing (`planner`, `coder`, `searcher`, `judge`, `advisor`) can pin a unit role; `--role` visibility on `units create` is follow-up #336.
+- [Planned #342] Prefer a capable worker whose 5-hour, weekly, or monthly allowance would otherwise expire unused. Switch before exhaustion, not only after a worker is dry.
 - Claude prompts default to **medium effort**; high effort only for hard tasks. Context is fenced and "think step by step" filler is dropped (#92).
 - A **100K-token prompt guard**: larger prompts are split or summarised before dispatch.
 - **Cost per task** is logged (worker, tier, tokens, meter delta) and feeds the Router Brain.
 
-## 5. Switching logic [Partly shipped; handoffs shipped #41–#45]
+## 5. Switching logic [Shipped #41–#45; proactive switch shipped #329]
 
 Triggers: running worker meter reaches the configured handoff threshold (default 80%), quota hit (429 or limit), failure, timeout, output stall, low confidence (the worker says it is unsure, or tests fail twice).
 
@@ -104,3 +109,14 @@ Diffed against `grok-bot-token-saver`, `crew-contract`, and `grok-bot-profiles`:
 - Workers never push, merge or approve. Every job ends as a local commit on a `router/*` branch.
 - Push and merge need an approval bound to job + action + exact head SHA (single use, expiring). Merge also needs green required checks.
 - Notch actionable approvals (#81) add a faster way to say yes; the binding rules stay the same.
+
+## 8. Autonomous overnight runs [Planned #339]
+
+Unattended waves should keep work moving without a human pasting prompts, and without leaving refill windows unused.
+
+- Dispatch through headless `llm-router run-job --repo <repo> --task-file <file>` with no `--worker` flag. The router picks the worker from live meters. `llm-router preflight` runs first; a failed sign-in skips that worker.
+- The queue is the DLR Roadmap board. Well-scoped Ready items run first, P1 bugs ahead of features. Issues already In progress are left alone.
+- Every run is recorded on GitHub (worker, job id, issue, commit, tests, and a finish or blocked reason). Logs contain no secrets, tokens, or private paths (#341).
+- Existing gates stay: no push to `main`, SHA-bound approval, a full suite with 0 skipped tests, and a different worker reviews the work.
+
+Sub-issues: #340 (dispatch), #341 (run log), #342 (refill-window preference and early switch).
