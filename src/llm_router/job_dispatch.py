@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
@@ -455,13 +456,68 @@ def reserve_output_stamp(out_dir, stamp, job_id):
         return name
 
 
+def default_meter_refresh(select=None, meter=None, worker=None):
+    """The refresher run_job uses when none is passed (#324).
+
+    Only a job that lets the router pick workers from its own meters (no injected select or meter and no
+    forced worker, as the CLI's plain `run-job` does) refreshes them while it runs. A fake or pinned run
+    has nothing to keep fresh and must never reach a live observer, so it gets None."""
+    if select is None and meter is None and worker is None:
+        from . import quota_service
+        return quota_service.refresh_during_run
+    return None
+
+
+class MetersRefreshedDuringRun:
+    """Run `refresh(policy, running, sleep=...)` on a daemon thread for the life of one job body (#324).
+
+    `running()` is true until the body ends. `sleep` is the stop event's wait, so the job never waits out
+    a refresh period. A refresher failure is a warning, never a job failure. The report lands in
+    summary['meter_refresh'] from the job's own thread."""
+
+    def __init__(self, policy, summary, refresh):
+        self.policy, self.summary, self.refresh = policy, summary, refresh
+        self.stop = threading.Event()
+        self.thread, self.report, self.error = None, None, None
+
+    def running(self):
+        return not self.stop.is_set()
+
+    def _run(self):
+        try:
+            self.report = self.refresh(self.policy, self.running, sleep=self.stop.wait)
+        except Exception as error:  # a meter problem never fails the job
+            self.error = f'{type(error).__name__}: {security.redact(str(error))[:200]}'
+
+    def __enter__(self):
+        if self.refresh is not None:
+            self.thread = threading.Thread(target=self._run, name='meter-refresh-during-run', daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self.thread is None:
+            return False
+        self.stop.set()
+        self.thread.join()
+        if self.error:
+            self.summary['meter_refresh'] = {'status': 'error', 'cycles': None}
+            self.summary['warnings'].append(f'meter refresh during run failed: {self.error}')
+        else:
+            self.summary['meter_refresh'] = {'status': 'ok', 'cycles': (self.report or {}).get('cycles', 0)}
+        return False
+
+
 def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full', worker=None,
             keep=None, policy=None, run_task=td.run_task, select=None, now=None, test_runner=td.run_bounded,
             popen=subprocess.Popen, notifier=None, meter=None, task_class=None,
             orchestrator=None, reviewer=None, allowed_paths=None, role=None, orchestrator_decision=None,
-            record_decision=None, adapter: Orchestrator | None = None):
+            record_decision=None, adapter: Orchestrator | None = None, meter_refresh=None):
     """keep: True (--keep), False (--prune) or None (keep on success, prune on failure).
     meter(worker) -> percent, quota observation (with reset time), or None (default: the cached meter, never a live read).
+    meter_refresh(policy, running, sleep=...) refreshes meters on a background thread while the job body runs
+    (#324). None picks default_meter_refresh (quota_service.refresh_during_run on the plain CLI path only);
+    False turns it off.
     task_class ranks workers by class_order.<task_class> (see selection.select).
     adapter runs the job phase hooks; the default is NativeOrchestrator.
     reviewer(name, packet, prompt, policy) is the batch-review callable; None uses unit_review.default_reviewer.
@@ -602,12 +658,15 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 inner = NativeOrchestrator() if adapter is None else adapter
                 phase_runner = inner if isinstance(inner, TracingOrchestrator) else TracingOrchestrator(
                     policy, summary, inner=inner, task_class=task_class)
-                _job_body(policy, summary, task_path, task_text, worktree, size, worker, test_cmd,
-                          test_timeout, stamp, out_dir, run_task, select, test_runner,
-                          phase_runner, allow_no_tests,
-                          meter or (lambda w: handoff.meter_observation(w, policy=policy)),
-                          clock=(lambda: now) if now is not None else (lambda: td.now_local(policy)),
-                          reviewer=reviewer, scope=scope, task_class=task_class)
+                refresher = (default_meter_refresh(select, meter, worker) if meter_refresh is None
+                             else meter_refresh or None)
+                with MetersRefreshedDuringRun(policy, summary, refresher):
+                    _job_body(policy, summary, task_path, task_text, worktree, size, worker, test_cmd,
+                              test_timeout, stamp, out_dir, run_task, select, test_runner,
+                              phase_runner, allow_no_tests,
+                              meter or (lambda w: handoff.meter_observation(w, policy=policy)),
+                              clock=(lambda: now) if now is not None else (lambda: td.now_local(policy)),
+                              reviewer=reviewer, scope=scope, task_class=task_class)
             else:  # fail before spending a worker run on a change nothing would verify
                 summary.update(status='no_tests', tests_status='no_tests', reason=NO_TESTS_REASON)
                 summary['warnings'].append(NO_TESTS_REASON + ': set test_cmd, pass --test-cmd, or set '

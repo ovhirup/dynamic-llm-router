@@ -118,7 +118,7 @@ def live_outcome(case, spec, base_policy, run_job, meter, size=None):
         task.write_text(case['task_text'])
         before = {w: meter(w) for w in order_for(spec)}
         job = run_job(case['repo'], str(task), base=case['base_sha'], worker=spec.get('worker'),
-                      size=effective_size, keep=False, policy=policy)
+                      size=effective_size, keep=False, policy=policy, meter_refresh=False)
     workers = job.get('workers') or []
     hops_list = job.get('hops') or []
     all_runs_unavailable = bool(hops_list) and all(h.get('unavailable') for h in hops_list)

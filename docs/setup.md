@@ -20,7 +20,11 @@ include the stale reason (exceeds `max_age_seconds`).
 
 While a run is active, `refresh_during_run` repeats a bounded refresh cycle. The period is the
 shorter of the worker's refresh interval and its max age, and a failure waits out its backoff
-(`next_due_at`) instead of being forced. The background quota refresher keeps its own per-worker
+(`next_due_at`) instead of being forced. `run-job` runs it on a background thread for the life of
+the job body when the router picks workers from its meters (no forced `--worker`); it stops as soon
+as the body ends, and a refresher failure is a job warning, never a job failure. The result is in
+the job summary's `meter_refresh`. Batch overnight runs and eval harness live cases pass
+`meter_refresh=False` so they never start a live refresher. The background quota refresher keeps its own per-worker
 intervals. The stale-alert age is the minimum of `quota_refresh.stale_alert_minutes`, the worker's
 `max_age_seconds`, and its `freshness_seconds`. Cursor's default 3960-second window therefore still
 warns once a reading passes the 30-minute cap.

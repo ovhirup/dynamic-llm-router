@@ -360,7 +360,8 @@ class Batch:
         self.update(job, 'running')
         try:
             summary = run_job(self.repo, job['task_file'], base=job['base_sha'], branch=job['branch'],
-                              test_cmd=self.test_cmd, keep=True, policy=policy, now=started, **options)
+                              test_cmd=self.test_cmd, keep=True, policy=policy, now=started,
+                              meter_refresh=False, **options)
         except Exception as error:
             return self.update(job, 'failed', status='error', reason=security.redact(f'{type(error).__name__}: {error}')[:300])
         tests = gate_tests((summary.get('tests') or [{}])[-1] or {})
