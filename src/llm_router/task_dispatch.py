@@ -937,9 +937,9 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                 # codex --json reports errors as JSONL events on stdout, not as stderr lines.
                 reason = ((worker_events.last_error(name, result.get('stdout', ''), private_terms(policy))
                            if name == 'codex' else None) or
-                          failure_reason(result.get('stderr', ''), result.get('stdout', '')))
-                if reason:
-                    record['failure_reason'] = reason
+                          failure_reason(result.get('stderr', ''), result.get('stdout', '')) or
+                          'no output captured')
+                record.update(failure_reason=reason, error=reason)
                 tail = stderr_tail(result.get('stderr', ''), result.get('stdout', ''))
                 if tail:
                     record['stderr_tail'] = tail
