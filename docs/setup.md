@@ -24,8 +24,13 @@ shorter of the worker's refresh interval and its max age, and a failure waits ou
 the job body when the router picks workers from its meters (no forced `--worker`); it stops as soon
 as the body ends, and a refresher failure is a job warning, never a job failure. The result is in
 the job summary's `meter_refresh`. Batch overnight runs and eval harness live cases pass
-`meter_refresh=False` so they never start a live refresher. The background quota refresher keeps its own per-worker
-intervals. The stale-alert age is the minimum of `quota_refresh.stale_alert_minutes`, the worker's
+`meter_refresh=False` so they never start a live refresher. When the body ends, `run-job` waits for
+an in-flight refresh cycle for at most the longest per-worker observer hard timeout plus a
+10-second grace (`quota_service.during_run_join_timeout`). With no metered worker, the hard-timeout
+term is 50 seconds, the observer fallback when that setting is absent. A refresher that is still
+running after the bound is left on its daemon thread, already told to stop, and the job returns with
+`meter_refresh.status` set to `timeout` and a warning naming the bound. The background quota refresher
+keeps its own per-worker intervals. The stale-alert age is the minimum of `quota_refresh.stale_alert_minutes`, the worker's
 `max_age_seconds`, and its `freshness_seconds`. Cursor's default 3960-second window therefore still
 warns once a reading passes the 30-minute cap.
 
