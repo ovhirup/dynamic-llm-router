@@ -27,8 +27,9 @@ SECRET_PATTERNS = [
 # .env-style `NAME = value` lines where the key is an UPPER_SNAKE name that looks secret (case-sensitive on
 # purpose: `key={id}` in JSX; a value followed by `(` is a call such as re.compile(...), not a literal;
 # also, `event.key`, Swift `forKey:` / `CodingKeys` / `let key =` are code, not secrets).
+# Bare PASS followed by a colon, horizontal whitespace and unquoted text is review prose.
 ENV_ASSIGNMENT = re.compile(
-    r'((?<![A-Za-z0-9_.$])(?:export\s+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIAL|AUTH|PRIVATE)[A-Z0-9_]*'
+    r'((?<![A-Za-z0-9_.$])(?:export\s+)?(?!PASS[ \t]*:[ \t]+[^\s"\'])[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIAL|AUTH|PRIVATE)[A-Z0-9_]*'
     r'["\']?\s*[=:]\s*)(["\']?)([^\s"\'#,;{}()]{4,})\2(?![^\s"\'#,;{}()]*\()')
 # Config-style secret names in any case (api_key, client_secret, "password": ...) with a QUOTED literal
 # value of 8+ characters. A bare `key`/`token` identifier never matches; neither does an unquoted value.
