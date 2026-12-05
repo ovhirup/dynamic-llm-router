@@ -132,5 +132,158 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn('checked', json.loads(out.getvalue()))
 
 
+def _synthetic_secrets():
+    """Credential-shaped synthetic values built at runtime (never literal in the source)."""
+    return {
+        'anthropic': 'sk-' + 'ant-' + 'Z' * 24,
+        'github': 'gh' + 'p_' + 'Q' * 36,
+        'email': 'dev.person' + '@' + 'example.com',
+    }
+
+
+class WatchdogAdvisorEscalationTests(unittest.TestCase):
+    """Watchdog escalates stuck coders to an injected advisor and resumes them with guidance (#135 D3/A3)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.policy = load_policy()
+        self.policy['run_job']['heartbeats_dir'] = str(self.base / 'hb')
+        self.policy['alerts'] = {
+            'file': str(self.base / 'alerts.jsonl'),
+            'summary': str(self.base / 'ALERTS.md'),
+            'macos_notification': False,
+        }
+        self.wt = self.base / 'wt'
+        self.wt.mkdir()
+        self.secrets = _synthetic_secrets()
+        self.advisor_prompts = []
+        self.coder_calls = []
+
+    def advisor(self, prompt):
+        self.advisor_prompts.append(prompt)
+        return '- Check the parser fixture first\n- Rerun only the failing test'
+
+    def coder(self, job_id, worker, worktree, guidance):
+        self.coder_calls.append((job_id, worker, worktree, guidance))
+        return {'ok': True, 'resumed': worker}
+
+    def _heartbeat(self, job_id, log_body, worker='claude', pid=None):
+        log = self.base / f'{job_id}.log'
+        log.write_text(log_body)
+        watchdog.write_heartbeat(self.policy, job_id, worker, self.wt, pid=pid, log_path=log, now=NOW)
+        return watchdog.read_heartbeat(self.policy, job_id)
+
+    def assert_redacted(self, text):
+        for value in self.secrets.values():
+            self.assertNotIn(value, text)
+
+    def test_repeated_errors_invoke_advisor_with_redacted_summary_and_resume_coder(self):
+        s = self.secrets
+        log_body = (
+            'Running tests\n'
+            f'AssertionError: expected 1 got 2 (auth {s["anthropic"]})\n'
+            f'editing parser.py for {s["email"]}\n'
+            f'AssertionError: expected 1 got 2 (auth {s["anthropic"]})\n'
+            f'pushing with {s["github"]} disabled\n'
+        )
+        hb = self._heartbeat('job-err', log_body)
+        # Non-consecutive repeats are not a loop: the job stays healthy and is never killed.
+        killed = []
+        report = watchdog.check_all(
+            policy=self.policy, now=NOW, recover=True,
+            select_fn=lambda: {'eligible': ['codex']}, kill_fn=killed.append,
+            advisor_fn=self.advisor, coder_fn=self.coder,
+        )
+        self.assertEqual([c['status'] for c in report['checked']], ['healthy'])
+        self.assertEqual(killed, [])
+        self.assertEqual(report['actions'], [])
+        self.assertEqual(len(self.advisor_prompts), 1)
+        prompt = self.advisor_prompts[0]
+        self.assertIn('## Advisor Escalation', prompt)
+        self.assertIn('AssertionError: expected 1 got 2', prompt)
+        self.assert_redacted(prompt)
+        self.assertEqual(len(self.coder_calls), 1)
+        job_id, worker, worktree, guidance = self.coder_calls[0]
+        self.assertEqual((job_id, worker, worktree), ('job-err', 'claude', str(self.wt)))
+        self.assertIn('Check the parser fixture first', guidance)
+        esc = report['escalations'][0]
+        self.assertTrue(esc['escalated'])
+        self.assertTrue(esc['reason'].startswith('repeated_error'))
+        self.assert_redacted(esc['reason'])
+        self.assertEqual(esc['coder_result'], {'ok': True, 'resumed': 'claude'})
+
+        # A second scan with the same signals does not re-escalate.
+        again = watchdog.check_all(policy=self.policy, now=NOW, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertEqual(again['escalations'], [])
+        self.assertEqual(len(self.advisor_prompts), 1)
+        self.assertEqual(hb['job_id'], 'job-err')
+
+    def test_loop_recovery_routes_advisor_guidance_to_the_resumed_coder(self):
+        s = self.secrets
+        hb = self._heartbeat('job-loop', f'retrying push as {s["email"]}\n' * 3, worker='codex', pid=4242)
+        killed, reran = [], []
+        report = watchdog.check_all(
+            policy=self.policy, now=NOW, recover=True,
+            select_fn=lambda: {'eligible': ['codex', 'claude']}, kill_fn=killed.append,
+            re_runner=lambda *a: reran.append(a),
+            advisor_fn=self.advisor, coder_fn=self.coder,
+        )
+        self.assertEqual(report['checked'][0]['status'], 'looping')
+        self.assertEqual(killed, [4242])
+        action = report['actions'][0]
+        self.assertEqual(action['action'], 'reassigned')
+        self.assertEqual(action['next_worker'], 'claude')
+        self.assertEqual(action['advisor']['reason'], 'loop_detected')
+        self.assertEqual(len(self.advisor_prompts), 1)
+        self.assert_redacted(self.advisor_prompts[0])
+        self.assertIn('retrying push as', self.advisor_prompts[0])
+        # The resumed coder (the reassigned worker) gets the guidance; the plain re-runner is not used.
+        self.assertEqual(reran, [])
+        self.assertEqual(self.coder_calls[0][:3], ('job-loop', 'claude', str(self.wt)))
+        self.assertIn('Rerun only the failing test', self.coder_calls[0][3])
+        self.assertEqual(action['reassigned_result'], {'ok': True, 'resumed': 'claude'})
+        self.assertEqual(hb['worker'], 'codex')
+
+    def test_uncertain_done_invokes_advisor_without_killing(self):
+        s = self.secrets
+        hb = self._heartbeat(
+            'job-unsure',
+            f'Implemented the change for {s["email"]}.\nI am not sure whether the task is complete.\n',
+            worker='claude', pid=777,
+        )
+        killed = []
+        result = watchdog.escalate_to_advisor(
+            self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder,
+            task_text=f'Fix the parser; contact {s["email"]} with {s["github"]}',
+        )
+        self.assertEqual(killed, [])
+        self.assertTrue(result['escalated'])
+        self.assertEqual(result['reason'], 'uncertain_completion')
+        self.assertEqual(len(self.advisor_prompts), 1)
+        self.assert_redacted(self.advisor_prompts[0])
+        self.assertIn('not sure whether the task is complete', self.advisor_prompts[0])
+        self.assertEqual(self.coder_calls[0][:2], ('job-unsure', 'claude'))
+        self.assertIn('Check the parser fixture first', result['guidance'])
+
+    def test_healthy_log_does_not_escalate_and_advisor_failure_is_reported(self):
+        hb = self._heartbeat('job-ok', 'Running tests\nRan 4 tests in 0.1s\nOK\n')
+        result = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertFalse(result['escalated'])
+        self.assertEqual(self.advisor_prompts, [])
+        self.assertEqual(self.coder_calls, [])
+
+        def broken_advisor(prompt):
+            raise RuntimeError('advisor offline')
+
+        hb2 = self._heartbeat('job-unsure2', 'Unable to verify the change works.\n')
+        result2 = watchdog.escalate_to_advisor(self.policy, hb2, advisor_fn=broken_advisor, coder_fn=self.coder)
+        self.assertTrue(result2['escalated'])
+        self.assertIsNone(result2['guidance'])
+        self.assertIn('advisor_error', result2)
+        self.assertEqual(self.coder_calls, [])
+
+
 if __name__ == '__main__':
     unittest.main()
