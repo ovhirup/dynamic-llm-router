@@ -11,18 +11,32 @@ Monitors running DLR jobs:
   3. Recovery (`recover_job`): terminates the stuck process group (preserving the worktree and logs for
      review, never pushing), selects the next eligible worker from live budget (`selection.select`),
      and notifies (`alerts.raise_alert`) only when no eligible worker remains and a human must act.
+  4. Advisor escalation (`escalate_to_advisor`, #135 D3/A3): when an injected `advisor_fn` is given,
+     repeated errors, a loop, or an uncertain-done signal in the worker log trigger
+     `roles.needs_advisor_escalation`; a redacted transcript summary goes to the advisor through
+     `roles.build_advisor_prompt`, and the redacted guidance is handed to the resumed coder
+     (`coder_fn`). Escalation never kills a process on its own and fires once per distinct signal.
 """
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import signal
 
-from . import alerts, config, security, selection, task_dag, task_dispatch as td
+from . import alerts, config, roles, security, selection, task_dag, task_dispatch as td
 
 DEFAULT_STALL_SECONDS = 300
 DEFAULT_LOOP_THRESHOLD = 3
+SUMMARY_LINES = 20
+ERROR_LINE = re.compile(r'(?i)\b(?:[A-Za-z]*Error|Exception|Traceback|FAILED|FAIL:|fatal)\b')
+UNCERTAIN_DONE = re.compile(
+    r'(?i)\b(?:not sure (?:if|whether)|unsure (?:if|whether)|unclear (?:if|whether)|'
+    r'(?:cannot|can\'t|could not|couldn\'t|unable to) (?:verify|confirm)|'
+    r'may not be (?:done|complete|finished)|might not be (?:done|complete|finished))\b'
+)
+EMAIL = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
 
 
 def heartbeats_dir(policy=None):
@@ -102,6 +116,107 @@ def detect_drifting(changed_paths, allowed_paths):
     return bool(outside), outside
 
 
+def _scrub(text):
+    """Redact secrets (`security.redact`) and email addresses from one piece of worker text."""
+    return EMAIL.sub('[REDACTED:email]', security.redact(str(text or '')))
+
+
+def _read_log_tail(heartbeat, limit=8000):
+    log_path = Path(heartbeat.get('log_path') or '/nonexistent')
+    try:
+        return log_path.read_text(errors='replace')[-limit:] if log_path.is_file() else ''
+    except OSError:
+        return ''
+
+
+def extract_error_lines(log_text):
+    """Return the redacted error lines (in order) from a worker log tail."""
+    return [_scrub(re.sub(r'\s+', ' ', l.strip()))[:300]
+            for l in (log_text or '').splitlines() if l.strip() and ERROR_LINE.search(l)]
+
+
+def detect_uncertain_done(log_text):
+    """Return True when the worker says it cannot tell whether the task is finished."""
+    return bool(UNCERTAIN_DONE.search(log_text or ''))
+
+
+def summarize_transcript(log_text, max_lines=SUMMARY_LINES):
+    """Redacted summary of the last `max_lines` non-empty log lines (secrets and emails removed)."""
+    lines = [l.rstrip() for l in (log_text or '').splitlines() if l.strip()]
+    return _scrub('\n'.join(lines[-max_lines:]))[:2000]
+
+
+def _advised_marker(policy, job_id):
+    # Not `.json`: `check_all` treats every `*.json` in the directory as a heartbeat.
+    return heartbeats_dir(policy) / f'{job_id}.advised'
+
+
+def _already_advised(policy, job_id, fingerprint):
+    try:
+        return fingerprint in _advised_marker(policy, job_id).read_text().split()
+    except OSError:
+        return False
+
+
+def _record_advised(policy, job_id, fingerprint):
+    path = _advised_marker(policy, job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a') as handle:
+        handle.write(fingerprint + '\n')
+
+
+def escalate_to_advisor(policy, heartbeat, advisor_fn, coder_fn=None, task_text=None, log_text=None,
+                        loop_detected=None, worker=None, loop_threshold=DEFAULT_LOOP_THRESHOLD):
+    """Escalate a stuck coder to the injected advisor and hand its guidance to the resumed coder.
+
+    Signals come from the worker log: repeated error lines, a loop (`detect_looping`, or
+    `loop_detected=True` from a diagnosis), or an uncertain-done statement. Detection and the prompt
+    reuse `roles.needs_advisor_escalation` and `roles.build_advisor_prompt`. The advisor receives only
+    a redacted summary; its guidance is redacted before `coder_fn(job_id, worker, worktree, guidance)`
+    runs. This never kills a process, and each distinct escalation reason fires once per job.
+    """
+    job_id = str(heartbeat.get('job_id'))
+    worker = worker or heartbeat.get('worker')
+    text = _read_log_tail(heartbeat) if log_text is None else str(log_text)
+    if loop_detected is None:
+        loop_detected = detect_looping(text, threshold=loop_threshold)[0]
+    errors = extract_error_lines(text)
+    decision = roles.needs_advisor_escalation(
+        errors=errors, loop_detected=bool(loop_detected), uncertain_done=detect_uncertain_done(text))
+    result = {'job_id': job_id, 'worker': worker, 'escalated': False,
+              'reason': decision['reason'], 'guidance': None, 'coder_result': None}
+    if not decision['escalate'] or advisor_fn is None:
+        return result
+    reason = _scrub(decision['reason'])
+    result['reason'] = reason
+    fingerprint = hashlib.sha256(reason.encode()).hexdigest()[:16]
+    if _already_advised(policy, job_id, fingerprint):
+        result['skipped'] = 'already_advised'
+        return result
+    _record_advised(policy, job_id, fingerprint)
+
+    prompt = roles.build_advisor_prompt(
+        _scrub(task_text if task_text is not None else heartbeat.get('task') or ''),
+        summarize_transcript(text),
+        errors[-5:],
+    )
+    result['escalated'] = True
+    try:
+        answer = advisor_fn(prompt)
+    except Exception as exc:  # an advisor failure must not take the watchdog down
+        result['advisor_error'] = _scrub(f'{type(exc).__name__}: {exc}')[:300]
+        return result
+    guidance = _scrub(answer).strip()
+    if not guidance:
+        result['advisor_error'] = 'empty advisor answer'
+        return result
+    result['guidance'] = guidance
+    if coder_fn is not None:
+        result['coder_result'] = coder_fn(job_id, worker, heartbeat.get('worktree'), guidance)
+    return result
+
+
 def inspect_job(policy, heartbeat, now=None, changed_paths_fn=None, stall_seconds=DEFAULT_STALL_SECONDS,
                 loop_threshold=DEFAULT_LOOP_THRESHOLD):
     """Inspect one running job's heartbeat, output log, and worktree diff.
@@ -152,8 +267,14 @@ def inspect_job(policy, heartbeat, now=None, changed_paths_fn=None, stall_second
     return {'job_id': job_id, 'worker': worker, 'status': 'healthy', 'detail': None}
 
 
-def recover_job(policy, heartbeat, diagnosis, select_fn=None, kill_fn=None, re_runner=None):
-    """Kill the stuck worker (preserving worktree/logs), reassign to next eligible worker, or alert human."""
+def recover_job(policy, heartbeat, diagnosis, select_fn=None, kill_fn=None, re_runner=None,
+                advisor_fn=None, coder_fn=None):
+    """Kill the stuck worker (preserving worktree/logs), reassign to next eligible worker, or alert human.
+
+    With `advisor_fn` and `coder_fn`, an escalation-worthy log (see `escalate_to_advisor`) is first sent
+    to the advisor, and the reassigned worker is resumed through `coder_fn` with the guidance instead
+    of the plain `re_runner`.
+    """
     job_id = heartbeat.get('job_id')
     failed_worker = heartbeat.get('worker')
     pid = heartbeat.get('pid')
@@ -166,7 +287,15 @@ def recover_job(policy, heartbeat, diagnosis, select_fn=None, kill_fn=None, re_r
     next_worker = eligible[0] if eligible else None
     action = 'reassigned' if next_worker else 'human_attention_required'
     reassigned_result = None
-    if next_worker and re_runner is not None:
+    advice = None
+    if next_worker and advisor_fn is not None and coder_fn is not None:
+        advice = escalate_to_advisor(
+            policy, heartbeat, advisor_fn, coder_fn=coder_fn, worker=next_worker,
+            loop_detected=diagnosis.get('status') == 'looping' or None,
+        )
+        if advice.get('guidance'):
+            reassigned_result = advice['coder_result']
+    if next_worker and re_runner is not None and not (advice and advice.get('guidance')):
         reassigned_result = re_runner(job_id, next_worker, heartbeat.get('worktree'))
     if not next_worker:
         alerts.raise_alert(
@@ -186,16 +315,22 @@ def recover_job(policy, heartbeat, diagnosis, select_fn=None, kill_fn=None, re_r
         'next_worker': next_worker,
         'worktree_preserved': True,
         'reassigned_result': reassigned_result,
+        'advisor': advice,
     }
 
 
 def check_all(policy=None, now=None, stall_seconds=DEFAULT_STALL_SECONDS, loop_threshold=DEFAULT_LOOP_THRESHOLD,
-              recover=False, select_fn=None, kill_fn=None, re_runner=None):
-    """Scan all heartbeat files under `<state>/logs/heartbeats/` and optionally recover unhealthy jobs."""
+              recover=False, select_fn=None, kill_fn=None, re_runner=None, advisor_fn=None, coder_fn=None):
+    """Scan all heartbeat files under `<state>/logs/heartbeats/` and optionally recover unhealthy jobs.
+
+    With `advisor_fn`, healthy (or, without `recover`, looping) jobs whose logs show repeated errors,
+    a loop, or an uncertain-done signal are escalated to the advisor without being killed; recovered
+    jobs escalate inside `recover_job`. Every escalation that reached the advisor is in `escalations`.
+    """
     policy = policy or config.load_policy()
     directory = heartbeats_dir(policy)
     files = sorted(directory.glob('*.json')) if directory.is_dir() else []
-    checked, actions = [], []
+    checked, actions, escalations = [], [], []
     for path in files:
         try:
             hb = json.loads(path.read_text())
@@ -204,5 +339,16 @@ def check_all(policy=None, now=None, stall_seconds=DEFAULT_STALL_SECONDS, loop_t
         diag = inspect_job(policy, hb, now=now, stall_seconds=stall_seconds, loop_threshold=loop_threshold)
         checked.append(diag)
         if recover and diag['status'] != 'healthy':
-            actions.append(recover_job(policy, hb, diag, select_fn=select_fn, kill_fn=kill_fn, re_runner=re_runner))
-    return {'checked': checked, 'actions': actions, 'ok': all(c['status'] == 'healthy' for c in checked)}
+            action = recover_job(policy, hb, diag, select_fn=select_fn, kill_fn=kill_fn, re_runner=re_runner,
+                                 advisor_fn=advisor_fn, coder_fn=coder_fn)
+            actions.append(action)
+            if action.get('advisor') and action['advisor']['escalated']:
+                escalations.append(action['advisor'])
+        elif advisor_fn is not None and diag['status'] in ('healthy', 'looping'):
+            advice = escalate_to_advisor(policy, hb, advisor_fn, coder_fn=coder_fn,
+                                         loop_detected=diag['status'] == 'looping' or None,
+                                         loop_threshold=loop_threshold)
+            if advice['escalated']:
+                escalations.append(advice)
+    return {'checked': checked, 'actions': actions, 'escalations': escalations,
+            'ok': all(c['status'] == 'healthy' for c in checked)}
