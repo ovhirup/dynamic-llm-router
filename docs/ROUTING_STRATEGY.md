@@ -113,3 +113,27 @@ Diffed against `grok-bot-token-saver`, `crew-contract`, and `grok-bot-profiles`:
 - Each job starts as `llm-router run-job --repo <repo> --task-file <file>` with no `--worker` flag, so run-job still chooses the worker.
 - The runner never pushes and never opens a PR. Every gate in section 7 still applies, along with the zero-skip suite and review by a different worker.
 - `llm-router overnight --dry-run --repo-map OWNER/NAME PATH` prints the plan without starting anything.
+
+## 9. Per-run GitHub log [Standalone module; Related: #341, #339]
+
+`run_log.write_run_log(repository, title, entry, github, private_terms=())` records a
+`RunEntry` with start time, worker, job id, issue references, commit, test result,
+outcome (`finished`, `failed` or `blocked`), optional finish time and required reason.
+Use a stable title per night or run. The logger finds an exact match across all
+issue states, ignoring pull requests, or creates an issue whose body is the first
+entry. Later entries become comments; a closed matching issue is reused.
+
+The caller supplies `github(method, path, **kwargs)`, returning decoded GitHub REST
+JSON: GET issue lists receive `params` with state, page and per_page; POST issue
+creation and comments receive `json`. There is no built-in transport, credential
+lookup or run-job integration. Callers must serialize concurrent writers for a
+title because GitHub cannot atomically look up and create an issue by title.
+
+Title and entry fields pass through router credential redaction, then email,
+path and personal setup clause redaction. Supply additional private names and
+setup identifiers via `private_terms`; only structured run metadata and a concise
+outcome reason belong in the entry. The final sanitized title and body pass through
+`security.scan_text` before any GitHub request. A hit raises `RunLogBlocked` with a
+fixed safe message and blocks publication. Failed and blocked jobs still record
+their sanitized reason when the privacy gate passes. Transport errors propagate
+to the caller rather than reporting a successful post.
