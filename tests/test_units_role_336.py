@@ -42,12 +42,19 @@ class UnitsRole336Tests(unittest.TestCase):
         units_file = self.base / 'units.json'
         units_file.write_text(json.dumps([dict(test_wave_runner.UNITS[0], role='planner')]))
         captured = []
+        fake = test_wave_runner.FakeRunner()
+        real_batch = wave_runner.run_batch
 
         def select(chars, **kwargs):
             captured.append(kwargs['role'])
             return test_allocation_dispatch.selected(['codex'], role=kwargs['role'])
 
-        with mock.patch.object(selection, 'select', side_effect=select), \
+        def batch(*args, **kwargs):
+            return real_batch(*args, unit_runner=fake,
+                              acquire_slot=lambda _policy, _worker: ('uncapped', None), **kwargs)
+
+        with mock.patch.object(wave_runner, 'run_batch', side_effect=batch), \
+                mock.patch.object(selection, 'select', side_effect=select), \
                 mock.patch.object(cli, 'orchestrator_decision', return_value=None), \
                 mock.patch('llm_router.config.load_policy', return_value=self.policy):
             code, output = self.run_cli(['units', 'run', '--repo', str(self.repo), '--units-file', str(units_file)])
