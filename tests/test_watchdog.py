@@ -321,6 +321,28 @@ class WatchdogAdvisorEscalationTests(unittest.TestCase):
         self.assertNotIn(value, self.advisor_prompts[0])
         self.assertIn('wrote config', self.advisor_prompts[0])
 
+    def test_private_key_is_redacted_when_tail_starts_inside_its_opener(self):
+        label = 'PRIV' + 'ATE KEY'
+        opener = '-----BEGIN ' + label + '-----'
+        closer = '-----END ' + label + '-----'
+        body_lines = ['QkFTRTY0%03d' % i + chr(ord('A') + i % 26) * 53 for i in range(121)]
+        body_lines.append('QkFTRTY0' + 'Z' * 27)
+        error_line = 'AssertionError: signature mismatch\n'
+        log_body = '\n'.join([opener] + body_lines + [closer]) + '\n' + error_line * 2
+        # Each error record is 35 characters including its newline; the cut splits the opener.
+        self.assertEqual(len(log_body), 8025)
+        self.assertEqual(len(opener), 27)
+        self.assertEqual(log_body[-8000:], log_body[25:])
+
+        hb = self._heartbeat('job-pem-opener', log_body)
+        result = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertTrue(result['escalated'])
+        self.assertEqual(len(self.advisor_prompts), 1)
+        prompt = self.advisor_prompts[0]
+        self.assertIn('signature mismatch', prompt)
+        for line in body_lines:
+            self.assertFalse(line in prompt, 'Private-key body reached advisor prompt')
+
     def test_multiline_private_key_is_redacted_when_tail_drops_its_delimiter(self):
         # Built at runtime: a synthetic PEM-shaped key whose opening delimiter lies before the tail window.
         label = 'PRIV' + 'ATE KEY'

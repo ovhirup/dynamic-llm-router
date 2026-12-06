@@ -38,8 +38,6 @@ UNCERTAIN_DONE = re.compile(
     r'may not be (?:done|complete|finished)|might not be (?:done|complete|finished))\b'
 )
 EMAIL = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
-KEY_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
-KEY_END = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
 
 
 def heartbeats_dir(policy=None):
@@ -133,23 +131,21 @@ def _redact_log(text):
 
 
 def _read_log_tail(heartbeat, limit=8000):
-    """Last `limit` characters of the worker log, cut at a record boundary, with multiline state kept.
+    """Last `limit` characters of the redacted worker log, cut at a record boundary.
 
-    The partial first record is dropped, and when the cut lands inside a private-key block whose
-    opening delimiter lies before the window, that delimiter is restored so redaction still matches."""
+    Redact the complete log first so a cut through a private-key opener or JSONL record cannot
+    discard the context needed to recognize its secrets. Drop any partial first redacted record."""
     log_path = Path(heartbeat.get('log_path') or '/nonexistent')
     try:
         text = log_path.read_text(errors='replace') if log_path.is_file() else ''
     except OSError:
         return ''
+    text = _redact_log(text)
     if len(text) <= limit:
         return text
     head, tail = text[:-limit], text[-limit:]
     if not head.endswith('\n'):
         tail = tail.split('\n', 1)[1] if '\n' in tail else ''
-    opens = list(KEY_BEGIN.finditer(head))
-    if opens and not KEY_END.search(head, opens[-1].end()):
-        tail = opens[-1].group(0) + '\n' + tail
     return tail
 
 
@@ -204,7 +200,7 @@ def escalate_to_advisor(policy, heartbeat, advisor_fn, coder_fn=None, task_text=
     job_id = str(heartbeat.get('job_id'))
     worker = worker or heartbeat.get('worker')
     # Redact complete records first: summaries and error lines are selected from redacted text only.
-    text = _redact_log(_read_log_tail(heartbeat) if log_text is None else str(log_text))
+    text = _read_log_tail(heartbeat) if log_text is None else _redact_log(str(log_text))
     if loop_detected is None:
         loop_detected = detect_looping(text, threshold=loop_threshold)[0]
     errors = extract_error_lines(text)
