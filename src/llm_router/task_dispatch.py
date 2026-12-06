@@ -61,8 +61,41 @@ def stderr_tail(stderr, stdout='', limit=2000):
     return None
 
 
+def is_aider_ollama(worker):
+    return isinstance(worker, str) and worker.startswith('aider-ollama')
+
+
+# Issue #14 root cause: aider-ollama's exit 1 was neither a missing model nor bad flags. aider's repo
+# map ranks files with networkx pagerank, which imports scipy.sparse; on macOS 27 scipy 1.15.3 fails to
+# dlopen _spropack, so every run died before talking to Ollama. The router turns the repo map off for
+# aider-ollama (a local mechanical/draft worker) unless the command sets --map-tokens itself.
+AIDER_CAUSES = (
+    ('scipy_import_crash', re.compile(r'(?is)\b(ImportError|ModuleNotFoundError|OSError)\b[^\n]*\bscipy\b')),
+    ('model_not_present', re.compile(r'(?i)(model [\'"]?[\w.:/-]+[\'"]? not found|try pulling it first|'
+                                     r'pull model manifest|OllamaException[^\n]*not found)')),
+    ('aider_arguments', re.compile(r'(?i)(aider: error:|unrecognized arguments:|expected one argument)')),
+)
+
+
+def failure_cause(worker, stderr, stdout=''):
+    """Named root cause of a failed aider-ollama run, or None when unknown or another worker."""
+    if not is_aider_ollama(worker):
+        return None
+    text = f'{stderr or ""}\n{stdout or ""}'
+    return next((name for name, pattern in AIDER_CAUSES if pattern.search(text)), None)
+
+
+def aider_safe_template(worker, template):
+    """aider-ollama argv with the repo map off (--map-tokens 0) unless the command already sets it."""
+    if not is_aider_ollama(worker) or not template or Path(str(template[0])).name != 'aider':
+        return template
+    if any(arg == '--map-tokens' or str(arg).startswith('--map-tokens=') for arg in template):
+        return template
+    return [template[0], '--map-tokens', '0', *template[1:]]
+
+
 def failure_fields(attempts):
-    """failure_reason/stderr_tail/error of the last failed attempt that recorded a cause, or {}."""
+    """failure_reason/stderr_tail/error (and failure_cause when named) of the last failed attempt, or {}."""
     for record in reversed(attempts or []):
         if record.get('ok') or not (record.get('failure_reason') or record.get('stderr_tail')):
             continue
@@ -70,8 +103,11 @@ def failure_fields(attempts):
         tail = record.get('stderr_tail')
         error = reason or tail.strip().splitlines()[-1]
         worker = record.get('worker')
-        return {'failure_reason': reason, 'stderr_tail': tail,
-                'error': f'{worker}: {error}' if worker else error}
+        fields = {'failure_reason': reason, 'stderr_tail': tail,
+                  'error': f'{worker}: {error}' if worker else error}
+        if record.get('failure_cause'):
+            fields['failure_cause'] = record['failure_cause']
+        return fields
     return {}
 
 def coding_workers(policy):
@@ -238,7 +274,7 @@ def handoff_restore(cwd, snapshot):
 def build_argv(policy, worker, cwd, prompt_file=None, prompt=None, repo=None, env=None, size='full',
                claude_version=None, warnings=None):
     """Expand a linted template; task text enters argv only for explicit arg delivery."""
-    template = list(policy['run_task']['commands'][worker])
+    template = aider_safe_template(worker, list(policy['run_task']['commands'][worker]))
     if worker == 'claude':
         if policy['run_task'].get('claude_guard_mod'):
             from . import claude_guard
@@ -940,6 +976,9 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                           failure_reason(result.get('stderr', ''), result.get('stdout', '')) or
                           'no output captured')
                 record.update(failure_reason=reason, error=reason)
+                cause = failure_cause(name, result.get('stderr', ''), result.get('stdout', ''))
+                if cause:
+                    record['failure_cause'] = cause
                 tail = stderr_tail(result.get('stderr', ''), result.get('stdout', ''))
                 if tail:
                     record['stderr_tail'] = tail
