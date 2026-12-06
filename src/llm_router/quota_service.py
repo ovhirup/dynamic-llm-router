@@ -302,22 +302,6 @@ def _run_period_seconds(policy, names):
     return min(min(interval(policy, name), max_age_seconds(policy, name)) for name in names)
 
 
-DURING_RUN_JOIN_GRACE_SECONDS = 10
-
-
-def during_run_join_timeout(policy):
-    """How long run-job waits for the during-run refresher to stop once the job body ends (#338).
-
-    The refresher checks `running()` before each worker, so after the stop signal at most one observer
-    call is still in flight. Each real observer is killed at its hard timeout, so the bound is the
-    longest hard timeout among metered workers plus a short grace for the lock and cache write.
-    With no metered worker, that hard timeout is 50 seconds: the observer fallback of 30 seconds
-    plus 20 when a worker has no hard timeout."""
-    names = workers(policy) if policy else []
-    longest = max((float(observers.hard_timeout(policy, name)) for name in names), default=50.0)
-    return longest + DURING_RUN_JOIN_GRACE_SECONDS
-
-
 def refresh_during_run(policy, running, io=None, clock=None, sleep=None, max_cycles=None, now=None):
     """Bounded refresh loop for the life of one run. Failure backoff is not forced through."""
     validate(policy)

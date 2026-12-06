@@ -171,7 +171,7 @@ Minimal `config.json`:
 There is no default order: `worker_order` is empty until you set it, and the order above is only an
 example. This config meters `codex`, `grok-build` and `cursor`. Claude has no supported meter today
 (its experimental `/usage` reader is off and unverified), so `claude` is listed in `unmetered_workers`.
-If one of these CLIs is not installed, `status`, `select --explain` and `ALERTS.md` say
+If one of these three metered CLIs is not installed, `status`, `select --explain` and `ALERTS.md` say
 `not installed (command 'codex' not found)` for it, it is not selected, and it raises no "meter unknown
 or stale" alert; `llm-router doctor` reports the missing binary once.
 
