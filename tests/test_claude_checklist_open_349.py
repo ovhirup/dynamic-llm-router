@@ -121,6 +121,13 @@ class SwitchReasonRepairTests(unittest.TestCase):
         self.assertIn('claude: checklist_open', warnings)
         self.assertIn('claude: continuing (1 of 2)', warnings)
         self.assertIn('repair missing ## Switch reason', warnings)
+        # The saved run log carries the per-call marker and the truthful decision (#349 item 3).
+        log = Path(attempt['output_path']).read_text()
+        calls = log.split('$ exit=')[1:]
+        self.assertEqual(len(calls), 2, log)
+        self.assertIn('--- router\nclaude: checklist_open\n'
+                      'claude: continuing (1 of 2); repair missing ## Switch reason\n', calls[0])
+        self.assertNotIn('--- router', calls[1])
         saved = handoff.parse((self.repo / handoff.NOTE_FILE).read_text())
         self.assertEqual(handoff.validate_note(saved, set()), [])
         self.assertEqual(saved['sections']['Switch reason'], 'checkpoint')
@@ -154,4 +161,7 @@ class SwitchReasonRepairTests(unittest.TestCase):
         self.assertIn('claude: continuing (1 of 2)', warnings)
         self.assertNotIn('repair missing ## Switch reason', warnings)
         self.assertTrue(result['attempts'][0].get('checklist_open'))
+        log = Path(result['attempts'][0]['output_path']).read_text()
+        self.assertIn('claude: checklist_open\nclaude: continuing (1 of 2)\n', log)
+        self.assertNotIn('repair missing ## Switch reason', log)
         self.assertIn('claude: checklist_open', warnings)
