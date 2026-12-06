@@ -180,6 +180,30 @@ def collect_worker_note(worktree):
     return parse(text)
 
 
+def peek_worker_note(worktree):
+    """Read NOTE_FILE without removing it. None when absent, unreadable, or a symlink."""
+    path = Path(worktree) / NOTE_FILE
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        text = path.read_text(errors='replace')
+    except OSError:
+        return None
+    return parse(text)
+
+
+def note_missing_switch_reason(note):
+    """True only when validation fails because ## Switch reason is missing or empty.
+
+    A missing note is not a repair: there is no worker section to prompt for. Other
+    section or diff errors do not ask for this repair.
+    """
+    if not note:
+        return False
+    errors = validate_note(note, set(files_listed(note)))
+    return "section 'Switch reason' missing or empty" in errors
+
+
 def _tail(path, chars=TAIL_CHARS):
     try:
         return Path(path).read_text(errors='replace')[-chars:].strip() if path else ''
@@ -236,5 +260,6 @@ def checkpoint(policy, job_id, worktree, base_sha, worker, switch_reason, diff_p
 
 __all__ = ['NOTE_FILE', 'SECTIONS', 'REQUIRED', 'WORKER_INSTRUCTIONS', 'job_dir', 'threshold',
            'threshold_crossed', 'meter_percent', 'meter_observation', 'meter_value', 'render', 'parse', 'validate_note', 'write_note',
-           'read_latest', 'render_for_prompt', 'collect_worker_note', 'synthesise', 'checkpoint',
+           'read_latest', 'render_for_prompt', 'collect_worker_note', 'peek_worker_note',
+           'note_missing_switch_reason', 'synthesise', 'checkpoint',
            'build_prompt', 'clean', 'effort', 'inspect', 'continuation_limit', 'claude_handoff']

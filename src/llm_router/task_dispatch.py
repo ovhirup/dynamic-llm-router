@@ -24,6 +24,7 @@ import time
 import urllib.request
 
 from . import claude_handoff, config, cooldown, security, stackwich, worker_events
+from . import handoff as handoff_note
 
 # Set by run_task around a worker invocation: run_bounded passes every output line to it as it arrives
 # (#288 live events). A context variable, so injected runners keep their signatures.
@@ -911,18 +912,32 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                     if name != 'claude':
                         break
                     final = claude_handoff.inspect(result['stdout'], result['stderr'], result['returncode'])
+                    if final['open_items']:
+                        # Stays on this attempt when a later continuation closes the list.
+                        record['checklist_open'] = True
+                        marker = f'{name}: checklist_open'
+                        if marker not in summary['warnings']:
+                            summary['warnings'].append(marker)
                     # A configured failure signal ends the attempt here; a continuation must not hide it.
                     fail_regex = policy['run_task'].get('success', {}).get(name, {}).get('fail_regex')
+                    limit = claude_handoff.continuation_limit(policy['run_task'])
+                    # Name a repair only when this call's note fails validation for Switch reason.
+                    repair = handoff_note.note_missing_switch_reason(handoff_note.peek_worker_note(cwd))
                     if (result['timed_out'] or result['returncode'] != 0 or final['failure'] or
                             (fail_regex and re.search(fail_regex, result['stdout'] + result['stderr'])) or
                             not final['open_items'] or elapsed >= timeout or
-                            continuation >= claude_handoff.continuation_limit(policy['run_task'])):
+                            continuation >= limit):
                         break
                     continuation += 1
+                    detail = f'{name}: continuing ({continuation} of {limit})'
+                    if repair:
+                        detail += '; repair missing ## Switch reason'
+                    summary['warnings'].append(detail)
                     invocation_prompt = claude_handoff.build_prompt(
                         task, chosen_effort, timeout, elapsed=round(elapsed, 1),
                         prefix=policy['run_task']['prompt_prefix'], extra=hop_extra,
-                        tail=claude_tail, open_items=final['open_items'])
+                        tail=claude_tail, open_items=final['open_items'],
+                        repair_switch_reason=repair)
                 if prompt_error is None:
                     if name == 'claude':
                         record['continuations'] = continuation
