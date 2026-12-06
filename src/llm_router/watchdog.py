@@ -15,7 +15,8 @@ Monitors running DLR jobs:
      repeated errors, a loop, or an uncertain-done signal in the worker log trigger
      `roles.needs_advisor_escalation`; a redacted transcript summary goes to the advisor through
      `roles.build_advisor_prompt`, and the redacted guidance is handed to the resumed coder
-     (`coder_fn`). Escalation never kills a process on its own and fires once per distinct signal.
+     (`coder_fn`). Escalation never kills a process on its own; each distinct signal is marked advised
+     only after its guidance is delivered, so a transient advisor failure is retried on a later scan.
 """
 from datetime import datetime, timezone
 import hashlib
@@ -37,6 +38,8 @@ UNCERTAIN_DONE = re.compile(
     r'may not be (?:done|complete|finished)|might not be (?:done|complete|finished))\b'
 )
 EMAIL = re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b')
+KEY_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+KEY_END = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
 
 
 def heartbeats_dir(policy=None):
@@ -121,12 +124,33 @@ def _scrub(text):
     return EMAIL.sub('[REDACTED:email]', security.redact(str(text or '')))
 
 
+def _redact_log(text):
+    """Redact a whole worker log before any line selection or truncation.
+
+    `security.redact_lines` also decodes JSONL string values, where quotes around config-style
+    credentials are escaped and raw `security.redact` cannot see them; emails are scrubbed after."""
+    return EMAIL.sub('[REDACTED:email]', security.redact_lines(str(text or '')))
+
+
 def _read_log_tail(heartbeat, limit=8000):
+    """Last `limit` characters of the worker log, cut at a record boundary, with multiline state kept.
+
+    The partial first record is dropped, and when the cut lands inside a private-key block whose
+    opening delimiter lies before the window, that delimiter is restored so redaction still matches."""
     log_path = Path(heartbeat.get('log_path') or '/nonexistent')
     try:
-        return log_path.read_text(errors='replace')[-limit:] if log_path.is_file() else ''
+        text = log_path.read_text(errors='replace') if log_path.is_file() else ''
     except OSError:
         return ''
+    if len(text) <= limit:
+        return text
+    head, tail = text[:-limit], text[-limit:]
+    if not head.endswith('\n'):
+        tail = tail.split('\n', 1)[1] if '\n' in tail else ''
+    opens = list(KEY_BEGIN.finditer(head))
+    if opens and not KEY_END.search(head, opens[-1].end()):
+        tail = opens[-1].group(0) + '\n' + tail
+    return tail
 
 
 def extract_error_lines(log_text):
@@ -174,11 +198,13 @@ def escalate_to_advisor(policy, heartbeat, advisor_fn, coder_fn=None, task_text=
     `loop_detected=True` from a diagnosis), or an uncertain-done statement. Detection and the prompt
     reuse `roles.needs_advisor_escalation` and `roles.build_advisor_prompt`. The advisor receives only
     a redacted summary; its guidance is redacted before `coder_fn(job_id, worker, worktree, guidance)`
-    runs. This never kills a process, and each distinct escalation reason fires once per job.
+    runs. This never kills a process, and each distinct escalation reason is marked as advised only
+    after guidance was delivered, so a transient advisor failure or empty answer is retried later.
     """
     job_id = str(heartbeat.get('job_id'))
     worker = worker or heartbeat.get('worker')
-    text = _read_log_tail(heartbeat) if log_text is None else str(log_text)
+    # Redact complete records first: summaries and error lines are selected from redacted text only.
+    text = _redact_log(_read_log_tail(heartbeat) if log_text is None else str(log_text))
     if loop_detected is None:
         loop_detected = detect_looping(text, threshold=loop_threshold)[0]
     errors = extract_error_lines(text)
@@ -194,7 +220,6 @@ def escalate_to_advisor(policy, heartbeat, advisor_fn, coder_fn=None, task_text=
     if _already_advised(policy, job_id, fingerprint):
         result['skipped'] = 'already_advised'
         return result
-    _record_advised(policy, job_id, fingerprint)
 
     prompt = roles.build_advisor_prompt(
         _scrub(task_text if task_text is not None else heartbeat.get('task') or ''),
@@ -214,6 +239,8 @@ def escalate_to_advisor(policy, heartbeat, advisor_fn, coder_fn=None, task_text=
     result['guidance'] = guidance
     if coder_fn is not None:
         result['coder_result'] = coder_fn(job_id, worker, heartbeat.get('worktree'), guidance)
+    # Record delivery only now: a failed or empty advisor answer above leaves the signal retryable.
+    _record_advised(policy, job_id, fingerprint)
     return result
 
 
