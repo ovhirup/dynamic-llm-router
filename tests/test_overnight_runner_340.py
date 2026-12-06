@@ -231,9 +231,18 @@ class CliTests(unittest.TestCase):
         self.assertNotIn('--worker', plan['jobs'][0]['argv'])
         self.assertEqual(plan['started'], [])
 
-    def test_overnight_without_dry_run_is_refused(self):
+    def test_overnight_without_a_flag_is_a_dry_run(self):
+        runner = FakeRunner(preflight=preflight_json(claude=True), board=[board_item(81)])
+        code, out = self._main(['overnight', '--repo-map', REPO, REPO_PATH], runner)
+        self.assertEqual(code, 0)
+        plan = json.loads(out)
+        self.assertTrue(plan['dry_run'])
+        self.assertEqual([j['number'] for j in plan['jobs']], [81])
+        self.assertEqual(plan['started'], [])
+
+    def test_overnight_live_with_dry_run_is_refused(self):
         runner = FakeRunner()
-        code, out = self._main(['overnight'], runner)
+        code, out = self._main(['overnight', '--live', '--dry-run'], runner)
         self.assertEqual(code, 2)
         self.assertIn('refused', json.loads(out))
         self.assertEqual(runner.calls, [])

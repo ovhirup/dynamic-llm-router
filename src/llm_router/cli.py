@@ -53,8 +53,14 @@ def build_parser():
                                help='check only this worker (repeatable)')
 
     overnight = commands.add_parser(
-        'overnight', help='Plan an overnight wave of Ready board items through run-job (dry run only)')
-    overnight.add_argument('--dry-run', action='store_true', help='print the plan; nothing is started')
+        'overnight', help='Plan an overnight wave of Ready board items through run-job '
+                          '(dry run by default; --live starts the jobs)')
+    overnight.add_argument('--dry-run', action='store_true',
+                           help='print the plan; nothing is started (this is the default)')
+    overnight.add_argument('--live', action='store_true',
+                           help='explicit opt-in: start the planned run-job processes')
+    overnight.add_argument('--tasks-dir',
+                           help='where --live writes task files (default: a new private temporary directory)')
     overnight.add_argument('--repo-map', nargs=2, action='append', metavar=('OWNER/NAME', 'PATH'),
                            default=[], help='local checkout for a board repository (repeatable)')
     overnight.add_argument('--limit', type=int, default=3, help='most jobs in the wave (default 3)')
@@ -526,15 +532,23 @@ def main(argv=None, *, policy=None):
         from . import allocation_cli
         return allocation_cli.run(args)
     if args.command == 'overnight':
-        from . import overnight_runner
-        if not args.dry_run:
-            _print({'ok': False, 'refused': 'only --dry-run is supported from the CLI'})
+        from . import overnight_runner, security
+        if args.live and args.dry_run:
+            _print({'ok': False, 'refused': '--live and --dry-run cannot be used together'})
             return 2
-        plan = overnight_runner.run_wave(repo_paths=dict(args.repo_map), limit=args.limit, dry_run=True,
+        live = bool(args.live)
+        tasks_dir = args.tasks_dir
+        if live and not tasks_dir:
+            import tempfile
+            tasks_dir = tempfile.mkdtemp(prefix='llm-router-overnight-')
+        plan = overnight_runner.run_wave(repo_paths=dict(args.repo_map), limit=args.limit, dry_run=not live,
+                                         tasks_dir=tasks_dir,
                                          read_board=lambda: overnight_runner.default_read_board(
                                              overnight_runner.default_run),
-                                         run=overnight_runner.default_run)
-        _print(plan)
+                                         run=overnight_runner.default_run,
+                                         start=overnight_runner.default_start)
+        # Issue titles flow unchanged into the plan; redact before it reaches stdout or headless logs.
+        _print(security.redact_obj(plan))
         return 0 if plan['ok'] else 1
     if args.command == 'setup':
         try:
