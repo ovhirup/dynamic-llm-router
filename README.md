@@ -15,7 +15,7 @@ You choose and rank your workers; there is no default order. Built-in and config
 - **Isolated jobs.** Every job runs headless in a throwaway worktree. Untested work is refused. The main checkout is never touched.
 - **Leak gate.** Every run, commit, and push is scanned for secrets and your private terms.
 - **SHA-bound approval.** Push and merge need a human approval tied to the exact commit. Approvals expire and are single-use.
-- **Stronger-model review.** Review-required `run-job` outputs and queued units are reviewed by Claude first; if Claude is unavailable, a packet is handed to the orchestrator for Grok Bot and review stays pending until a verdict is recorded.
+- **Stronger-model review.** Review-required `run-job` outputs and queued units try Claude first, then return a review packet to the orchestrator; review stays pending until a verdict is recorded. See [Reviewing without Claude](#reviewing-without-claude).
 - **Local MCP server.** The same CLI is available over local stdio. Default tools are read-only; this has been verified with Codex and Cursor. Approval, push, and merge stay in the CLI.
 - **Local models.** An optional OpenAI-compatible `developer` worker can draft against a local endpoint. It is off by default.
 - **Check-command gate.** `llm-router check` is an exit-code gate any tool can run (CI, a git hook, or an agent app).
@@ -70,7 +70,7 @@ You choose and rank your workers; there is no default order. Built-in and config
   come only from an env var you name.
 - **Hang-proof meters.** Every observer runs in a child process in its own session with a hard wall-clock
   timeout; a hung CLI is killed with its whole process group and the reading becomes `unknown`.
-- **Stronger-model review.** Review-required `run-job` outputs and queued units (`llm-router units review`) are reviewed by Claude first; if Claude is unavailable, a packet is handed to the orchestrator for Grok Bot and review stays pending until a verdict is recorded.
+- **Stronger-model review.** Review-required `run-job` outputs and queued units (`llm-router units review`) try Claude first, then return a review packet to the orchestrator. Another configured worker or a human can review that packet; see [Reviewing without Claude](#reviewing-without-claude).
 
 See [SECURITY.md](SECURITY.md) for the threat model and how to report issues.
 
@@ -185,6 +185,66 @@ Examples: [`examples/config.example.json`](examples/config.example.json),
 [`examples/repos.example.json`](examples/repos.example.json),
 [`examples/private_terms.example.txt`](examples/private_terms.example.txt). Full reference:
 [docs/configuration.md](docs/configuration.md).
+
+## Reviewing without Claude
+
+Grok Bot (`grok-bot`) is DLR's name for an optional human-operated Grok chat assistant used as an
+orchestrator and manual review fallback, not an installed CLI worker or a required account.
+
+Automatic stronger-model review currently tries Claude, then returns a manual packet labelled
+`grok-bot`; that label does not require you to use Grok. A `role_order.judge` preference or setup judge
+pin controls role-based work, not this automatic review dispatch. Supported alternatives are:
+
+1. **Another configured worker as reviewer.** For example, merge this fragment into your configuration
+   to use Codex with its live quota meter (install and sign in to Codex first):
+
+   ```json
+   {
+     "worker_order": ["codex"],
+     "quota": {"codex": {"enabled": true}}
+   }
+   ```
+
+   Use a reviewer independent of the worker/model that produced the change. Read the job JSON's
+   `review.prompt_file` and `worktree`, then substitute those paths below:
+
+   ```sh
+   llm-router run-task --worker codex --task-file /path/to/review-packet.md --cwd /path/to/job-worktree --allow-dirty --override-reason "independent review"
+   llm-router jobs --job JOB_ID --verdict approve --reviewer codex --notes "Reviewed the diff and test evidence"
+   ```
+
+   Inspect the worker's verdict before recording it; use `reject` for defects. `run-task` does not
+   record a job verdict automatically. If review changes the diff, re-run tests and re-queue the
+   changed commit for review before recording a verdict on it.
+
+2. **Human-only review and approval.** Keep your chosen coding workers and add this fragment to
+   prevent automatic Claude execution (a setup profile must also enable your chosen workers):
+
+   ```json
+   {"never": ["claude"]}
+   ```
+
+   Inspect the saved packet, diff and test evidence yourself, then record your decision explicitly:
+
+   ```sh
+   llm-router jobs --job JOB_ID --verdict approve --reviewer human --notes "Reviewed the diff and test evidence"
+   ```
+
+   For a queued unit, record the out-of-band verdict with
+   `llm-router units review --batch BATCH_ID --unit UNIT_ID --verdict approve`; this records reviewer
+   `manual`. Use `reject` when appropriate. Publication still needs the separate human `approve`
+   gate bound to the exact commit; recording a review never pushes or merges.
+
+**When no automatic reviewer is available:** after successful tests and a local commit, `run-job`
+returns JSON with `ok: true`, `status: "committed"`, `review_required: true`, and
+`review.status: "pending"`, with no review verdict; the CLI exits 0. The packet path is in
+`review.prompt_file`. This is a completed local job awaiting review, not a running or hung process.
+Push remains blocked until an approving review is recorded. Queued units remain `needs_review`.
+`llm-router doctor` warns when configured work needs review but Claude cannot run based on local
+configuration, executable availability and cached meters; it does not probe reviewer sign-in.
+
+The setup wizard removes disabled tools, including `grok-bot`, from worker, class and role lists.
+There is no default worker order; choose only tools you have.
 
 ## Worker adapters
 
