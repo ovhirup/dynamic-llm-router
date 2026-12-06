@@ -505,10 +505,15 @@ class MetersRefreshedDuringRun:
 
     `running()` is true until the body ends. `sleep` is the stop event's wait, so the job never waits out
     a refresh period. A refresher failure is a warning, never a job failure. The report lands in
-    summary['meter_refresh'] from the job's own thread."""
+    summary['meter_refresh'] from the job's own thread.
 
-    def __init__(self, policy, summary, refresh):
+    The join is bounded (#338) by quota_service.during_run_join_timeout: the longest per-observer hard
+    timeout plus a grace. A refresher that outlives it is reported as status 'timeout' with a warning,
+    and the daemon thread (already told to stop) cannot keep the process alive."""
+
+    def __init__(self, policy, summary, refresh, join_timeout=None):
         self.policy, self.summary, self.refresh = policy, summary, refresh
+        self.join_timeout = join_timeout
         self.stop = threading.Event()
         self.thread, self.report, self.error = None, None, None
 
@@ -531,8 +536,17 @@ class MetersRefreshedDuringRun:
         if self.thread is None:
             return False
         self.stop.set()
-        self.thread.join()
-        if self.error:
+        bound = self.join_timeout
+        if bound is None:
+            from . import quota_service
+            bound = quota_service.during_run_join_timeout(self.policy)
+        self.thread.join(bound)
+        if self.thread.is_alive():
+            self.summary['meter_refresh'] = {'status': 'timeout', 'cycles': None, 'join_timeout_seconds': bound}
+            self.summary['warnings'].append(
+                f'meter refresh during run did not stop within {bound:g}s; left its daemon thread '
+                f'{self.thread.name!r} signalled to stop')
+        elif self.error:
             self.summary['meter_refresh'] = {'status': 'error', 'cycles': None}
             self.summary['warnings'].append(f'meter refresh during run failed: {self.error}')
         else:
