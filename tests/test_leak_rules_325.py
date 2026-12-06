@@ -54,6 +54,102 @@ class VerdictRuleTests(unittest.TestCase):
                               [kind for kind, _, _ in security.find_secrets(text)])
                 self.assertNotIn(value, security.redact(text))
 
+    def _credential_values(self):
+        # Built from pieces at runtime; no literal credential-looking text in the source.
+        return (
+            'synthetic-' + 'credential-345',
+            'Zq8' + 'vR2mX' + 'p0Lk7' + 'Ws4n',
+            'hunter' + '2' + 'synthetic',
+            'Abc' + 'Def' + 'Ghi',
+            'synthetic' + '_' + 'secret',
+        )
+
+    def _bare_pass_shapes(self, value):
+        name = 'PASS'
+        for prefix in ('', 'export '):
+            for before in ('', ' '):
+                for after in (' ', '\t', '  ', ' \t'):
+                    yield prefix + name + before + ':' + after + value
+
+    def test_unquoted_credential_after_bare_pass_colon_is_blocked(self):
+        for value in self._credential_values():
+            for line in self._bare_pass_shapes(value):
+                with self.subTest(line=line):
+                    kinds = [kind for kind, _, _ in security.find_secrets(line)]
+                    self.assertIn('env_assignment', kinds)
+                    self.assertNotIn(value, security.redact(line))
+
+    def test_bare_pass_credential_blocked_in_multiline_and_mixed_text(self):
+        for value in self._credential_values():
+            for line in self._bare_pass_shapes(value):
+                for text in (
+                    'notes before\n' + line + '\nnotes after',
+                    'PASS' + ': criterion\n' + line + '\n' + 'FAIL' + ': other criterion',
+                    '- item one\n  ' + line + ' # trailing comment\n',
+                    'summary: ok\n\n' + line,
+                ):
+                    with self.subTest(text=text):
+                        kinds = [kind for kind, _, _ in security.find_secrets(text)]
+                        self.assertIn('env_assignment', kinds)
+                        self.assertNotIn(value, security.redact(text))
+
+    def test_multiline_verdict_prose_and_commands_stay_clean(self):
+        command = '='.join(('PYTHONPATH', '../src')) + ' python -m unittest'
+        text = '\n'.join((
+            'Review summary',
+            'PASS' + ': criterion one holds',
+            'PASS' + ':\tfocused tests passed',
+            'FAIL' + ' : <criterion>',
+            'PASS' + ': `' + command + '`',
+            'PASS' + ': ' + command,
+        ))
+        self.assertEqual(list(security.find_secrets(text)), [])
+        self.assertEqual(security.redact(text), text)
+
+    def test_realistic_verdict_wording_and_relative_commands_stay_clean(self):
+        # Shape check, not a copy of the fixture words. Includes a path with no dot prefix.
+        relative = '='.join(('PYTHONPATH', 'src')) + ' python -m unittest'
+        dotted = '='.join(('PYTHONPATH', '../src')) + ' python -m unittest'
+        samples = (
+            'PASS' + ': checks passed',
+            'PASS' + ': suite looks good.',
+            'PASS' + ': Looks good.',
+            'PASS' + ':\ttests passed',
+            'PASS' + ' : ship it',
+            'FAIL' + ': needs work',
+            'export ' + 'PASS' + ': checks passed',
+            'export ' + 'PASS' + ': ' + dotted,
+            'PASS' + ': ' + relative,
+            'PASS' + ': `' + relative + '`',
+            '\n'.join((
+                'Review notes',
+                'PASS' + ': checks passed.',
+                'PASS' + ': ' + relative,
+                'PASS' + ': `' + dotted + '`',
+                'next line',
+            )),
+        )
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual(list(security.find_secrets(text)), [])
+                self.assertEqual(security.redact(text), text)
+
+    def test_quoted_and_absolute_interpreter_paths_stay_blocked(self):
+        # A quote, or a leading slash, is outside the relative-command exemption.
+        relative = '='.join(('PYTHONPATH', '../' + 'abcd'))
+        absolute = '='.join(('PYTHONPATH', '/tmp/' + 'abcd'))
+        samples = (
+            'PASS' + ': "' + relative + '"',
+            'PASS' + ": '" + relative + "'",
+            'PASS' + ': ' + absolute,
+            'export ' + 'PASS' + ': ' + absolute,
+        )
+        for text in samples:
+            with self.subTest(text=text):
+                kinds = [kind for kind, _, _ in security.find_secrets(text)]
+                self.assertIn('env_assignment', kinds)
+                self.assertNotIn('abcd', security.redact(text))
+
     def test_existing_secret_shapes_remain_blocked_in_verdicts(self):
         for text, kind in test_leak_rules.SECRETS:
             for verdict in ('PASS', 'FAIL'):
