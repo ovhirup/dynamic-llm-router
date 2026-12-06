@@ -39,22 +39,46 @@ without probing sign-in. Human publication approval remains a separate gate for 
 
 ## 2. Claude account safety rule and sign-in preflight
 
-Only the personal Claude Pro account is allowed; an employer account is never used for routed jobs.
+By default, sign-in preflight requires a personal Claude account. The job-time personal-account rule
+is controlled separately by `claude_account_check.enabled` (opt-in).
 Before every Claude job (when `claude_account_check` is enabled), `claude_account.check()` inspects the
 signed-in profile (`~/.claude.json`) against the configured personal allowlist (`personal_domains` or
-exact `allowed_emails` outside the repo). Any mismatch, employer domain, or unreadable profile marks
+exact `personal_emails` outside the repo). Any mismatch or unreadable profile marks
 `claude` ineligible for that job (`claude_account_<reason>`) and logs the reason. The check runs before
 every job and is never cached across sessions.
+
+For a personal account on a custom domain, merge this one-line configuration into your external router
+configuration, replacing the synthetic address with your own:
+
+```json
+{"claude_account_check": {"personal_emails": ["me@personal.example"]}}
+```
+
+This exact-email allowlist applies to both checks; `claude_account_check.personal_domains` can allow
+an entire personal domain instead. The usual personal domains (such as Gmail) remain allowed unless
+you explicitly set `personal_domains`, which replaces the defaults (an empty list allows exact emails
+only). Preserve any existing keys in `claude_account_check` when merging.
+
+`claude_account_check.preflight` is a boolean that defaults to `true`, independently of `enabled`.
+To disable only the preflight personal-account rule, merge this one-line configuration:
+
+```json
+{"claude_account_check": {"preflight": false}}
+```
+
+Live CLI sign-in and expiry checks still run. This option does not change the job-time account check:
+when `enabled` is `true`, jobs still reject accounts outside the personal allowlist or unreadable profiles.
 
 That profile check is not enough on its own: the saved email can still look personal after the live
 Claude Code login has expired. Anthropic's ordinary `/login` has a fixed end date, and using Claude
 Code does not extend it. Before an overnight lane, run `llm-router preflight` and fix any
-failure (or raise it with the human approver / repository admin) before the run starts. The command:
+failure using the reported guidance (or ask the human approver / repository admin for help)
+before the run starts. The command:
 
 - checks each cloud worker's live sign-in with a cheap CLI call (Claude: `claude auth status --text`
   plus `claude -p 'say ok' --max-turns 1`; Codex: `codex login status`; Cursor: `cursor-agent status`;
   Grok Build: `grok -p 'say ok' --max-turns 1`, because that CLI has no status subcommand);
-- confirms Claude is the personal account;
+- confirms Claude is on the personal allowlist unless `claude_account_check.preflight` is `false`;
 - fails if Claude's earlier `Sign-in ends` date is within 48 hours (UTC midnight of that date), or if
   the status says the login may have ended;
 - prints the result in plain words and exits non-zero when any worker fails, so you can fix the
