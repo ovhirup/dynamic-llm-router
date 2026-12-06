@@ -94,6 +94,14 @@ Alternatively, use `pipx install git+https://github.com/ovhirup/dynamic-llm-rout
 for an isolated CLI install. The quickstart below uses files from the checkout,
 so pipx users also need to clone it and enter its directory.
 
+Installing from the repository URL (a clone, or the `git+https://` URL above) is the
+supported install today. DLR is not published on PyPI. A **different project named
+`llm-router` exists on PyPI**, and `pip install llm-router` installs that project,
+not this one. If both are installed into one environment, their `llm-router` commands
+overwrite each other. In case of a clash, use the **`dlr`** command, which is the same
+CLI as `llm-router` (for example `dlr --version`), or keep the two in separate virtual
+environments.
+
 The worker CLIs (`codex`, `grok`, `cursor-agent`, `claude`) are installed separately
 and found on `PATH`, or pinned with `binaries` in the config. Installing DLR needs
 no AI account. Continue below for a first job without any worker CLI.
