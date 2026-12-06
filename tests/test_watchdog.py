@@ -284,6 +284,69 @@ class WatchdogAdvisorEscalationTests(unittest.TestCase):
         self.assertIn('advisor_error', result2)
         self.assertEqual(self.coder_calls, [])
 
+        # A transient failure is not permanent: the next scan retries and delivers the guidance.
+        result3 = watchdog.escalate_to_advisor(self.policy, hb2, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertNotEqual(result3.get('skipped'), 'already_advised')
+        self.assertTrue(result3['escalated'])
+        self.assertIn('Check the parser fixture first', result3['guidance'])
+        self.assertEqual(len(self.coder_calls), 1)
+        self.assertEqual(self.coder_calls[0][:2], ('job-unsure2', 'claude'))
+        # Only after delivery is the signal marked as advised.
+        result4 = watchdog.escalate_to_advisor(self.policy, hb2, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertEqual(result4.get('skipped'), 'already_advised')
+        self.assertEqual(len(self.advisor_prompts), 1)
+
+    def test_empty_advisor_answer_is_retried(self):
+        hb = self._heartbeat('job-empty', 'Unable to verify the change works.\n')
+        result = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=lambda p: '   ', coder_fn=self.coder)
+        self.assertEqual(result['advisor_error'], 'empty advisor answer')
+        retry = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertIn('Rerun only the failing test', retry['guidance'])
+        self.assertEqual(len(self.coder_calls), 1)
+
+    def test_escaped_jsonl_credential_never_reaches_advisor(self):
+        # Built at runtime: a config-style credential whose quotes are escaped inside a JSONL string value.
+        field = 'pass' + 'word'
+        value = 'Synth' + 'Val' + '7' * 12
+        inner = '{"' + field + '": "' + value + '"}'
+        records = [json.dumps({'type': 'tool_result', 'content': 'wrote config ' + inner})]
+        records += [json.dumps({'type': 'error', 'content': 'AssertionError: config rejected'})] * 2
+        records.append(json.dumps({'type': 'note', 'content': 'not sure whether the task is complete'}))
+        hb = self._heartbeat('job-jsonl', '\n'.join(records) + '\n')
+        # On disk the quotes are escaped, which raw `security.redact` does not recognise.
+        self.assertIn('\\"' + field + '\\": \\"' + value, (self.base / 'job-jsonl.log').read_text())
+        result = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertTrue(result['escalated'])
+        self.assertEqual(len(self.advisor_prompts), 1)
+        self.assertNotIn(value, self.advisor_prompts[0])
+        self.assertIn('wrote config', self.advisor_prompts[0])
+
+    def test_multiline_private_key_is_redacted_when_tail_drops_its_delimiter(self):
+        # Built at runtime: a synthetic PEM-shaped key whose opening delimiter lies before the tail window.
+        label = 'PRIV' + 'ATE KEY'
+        body_lines = ['QkFTRTY0%03d' % i + chr(ord('A') + i % 26) * 53 for i in range(150)]
+        filler = ['progress line %03d' % i for i in range(50)]
+        log_body = '\n'.join(
+            filler + ['-----BEGIN ' + label + '-----'] + body_lines + ['-----END ' + label + '-----']
+            + ['AssertionError: signature mismatch'] * 2) + '\n'
+        # The default character tail starts inside the key body, after its opening delimiter.
+        self.assertNotIn('BEGIN', log_body[-8000:])
+        self.assertIn(body_lines[-1], log_body[-8000:])
+
+        hb = self._heartbeat('job-pem', log_body)
+        result = watchdog.escalate_to_advisor(self.policy, hb, advisor_fn=self.advisor, coder_fn=self.coder)
+        self.assertTrue(result['escalated'])
+        self.assertIn('signature mismatch', self.advisor_prompts[0])
+        for line in body_lines:
+            self.assertNotIn(line, self.advisor_prompts[0])
+
+        # With the full log passed in, redaction runs before the last twenty lines are selected.
+        hb2 = self._heartbeat('job-pem2', log_body)
+        watchdog.escalate_to_advisor(self.policy, hb2, advisor_fn=self.advisor, log_text=log_body)
+        self.assertEqual(len(self.advisor_prompts), 2)
+        for line in body_lines:
+            self.assertNotIn(line, self.advisor_prompts[1])
+
 
 if __name__ == '__main__':
     unittest.main()
