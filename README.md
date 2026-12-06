@@ -76,17 +76,63 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report issues.
 
 ## Install
 
+Prerequisites: **Python 3.10+**, **git**, and **pip or pipx**. On Linux, install
+Python's venv support too if your distribution packages it separately.
+The pip virtual environment path comes first; run these commands in a terminal:
+
 ```bash
-pipx install git+https://github.com/ovhirup/dynamic-llm-router   # or: pip install -e . in a venv
-llm-router setup      # wizard: pick workers/orchestrators, smoke-test each, save a backed-up setup profile
-llm-router init       # older interactive detection and worker ordering; Claude opt-in defaults No
-llm-router doctor     # validates config, finds binaries and observers; runs no worker
-llm-router preflight  # live sign-in check before an overnight run; exits non-zero if a worker failed
-llm-router paths      # where config and state live
+git clone https://github.com/ovhirup/dynamic-llm-router.git
+cd dynamic-llm-router
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
 ```
 
-The worker CLIs (`codex`, `grok`, `cursor-agent`, `claude`) are **not** bundled; install and log in to the ones you
-use. They are found on `PATH`, or pinned with `binaries` in the config.
+Alternatively, use `pipx install git+https://github.com/ovhirup/dynamic-llm-router`
+for an isolated CLI install. The quickstart below uses files from the checkout,
+so pipx users also need to clone it and enter its directory.
+
+The worker CLIs (`codex`, `grok`, `cursor-agent`, `claude`) are installed separately
+and found on `PATH`, or pinned with `binaries` in the config. Installing DLR needs
+no AI account. Continue below for a first job without any worker CLI.
+
+## Quickstart (no AI account needed)
+
+From the checkout directory after Install, with the virtual environment still
+active, copy and paste this block. Allow about five minutes after prerequisites
+are installed; no AI CLI, account, API key, model download, or network is needed
+for this step:
+
+```sh
+sh examples/demo/setup.sh --quickstart /tmp/dlr-quickstart
+```
+
+Use a fresh directory if `/tmp/dlr-quickstart` already exists; setup refuses to
+overwrite it. This creates a tiny calculator Git repository at
+`/tmp/dlr-quickstart/sample` and a separate demo configuration and state directory.
+It does not change your normal router settings or Git identity.
+
+The script configures an explicitly **unmetered custom worker** called `demo`,
+runs `doctor` and `preflight --worker demo`, then runs `run-job` on the committed
+`tasks/negate.md` task. The worker is a deterministic Python script that adds
+`negate(3)` returning `-3` and a test. It demonstrates the job lifecycle; it does
+not call an AI model or demonstrate quota selection or cross-model review.
+
+Success ends with “Committed locally” and a JSON job whose `status` is `committed`,
+`tests_status` is `passed`, and `leak_check.status` is `clean`. Its `commit` identifies
+the new commit on a `router/*` branch; `worktree` identifies the changed checkout.
+The sample's `main` stays at its initial commit. Nothing is pushed. You have now
+completed a tested, leak-checked, committed local job.
+
+`paths`, `init`, `doctor`, `scan`, and this demo need **no signed-in worker CLI**.
+`setup` is an interactive wizard for real worker configuration and smoke tests.
+For real AI work, install and sign in to each chosen worker CLI first, then run
+`llm-router setup` in a terminal, or use noninteractive
+`llm-router init --workers codex --non-interactive` (choose your installed workers).
+`init` only writes configuration; it does not sign you in. Normal `preflight`
+checks live sign-in and can invoke a small worker probe; `run-task` and `run-job`
+need the configured worker to be usable. Custom local workers such as `demo`
+need no cloud sign-in. See the [demo guide](docs/demo.md) for details.
 
 ## Configuration
 

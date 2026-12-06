@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from . import claude_account, config
+from . import claude_account, config, doctor_hints
 
 
 MACOS_ITEM = 'claude-code-oauth-token'
@@ -328,6 +328,12 @@ def run_command(policy, workers=None, now=None, runner=subprocess.run, as_json=F
     """Run the preflight and print plain words (or JSON). Returns the report dict with ok=all passed."""
     import json
     import sys
+    hint = doctor_hints.next_step(policy) if not workers else None
+    if hint:
+        report = {'ok': False, 'workers': {}, 'next_step': hint}
+        stream = sys.stdout if output is None else output
+        stream.write(json.dumps(report) + '\n' if as_json else hint + '\n')
+        return report
     results = check_workers(policy, workers=workers, now=now, runner=runner)
     ok = all(row.get('ok') for row in results.values()) if results else True
     report = {'ok': ok, 'workers': public_results(results)}
