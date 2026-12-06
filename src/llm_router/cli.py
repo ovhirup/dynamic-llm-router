@@ -567,6 +567,9 @@ def main(argv=None, *, policy=None):
             for gate in ('tests', 'leak_check', 'review'):
                 if result.get(gate):
                     print(f"{gate}: {result[gate]['status']}")
+            tests = result.get('tests') or {}
+            if tests.get('status') not in ('passed', 'no_tests') and tests.get('output_tail'):
+                print(tests['output_tail'], end='' if tests['output_tail'].endswith('\n') else '\n')
             for finding in (result.get('leak_check') or {}).get('findings', []):
                 print(f"{finding['file']} ({finding['kind']})")
         return code

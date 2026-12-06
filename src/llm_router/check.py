@@ -309,6 +309,25 @@ def _temp_root(repo):
     raise jobs.Refused('no temporary directory outside the target checkout')
 
 
+def _test_output_tail(log_path, terms):
+    """Read bounded test diagnostics without publishing the command header."""
+    try:
+        with log_path.open('rb') as log:
+            # run_tests writes two metadata lines before the actual test output.
+            log.readline()
+            log.readline()
+            output_start = log.tell()
+            log.seek(0, os.SEEK_END)
+            log.seek(max(output_start, log.tell() - 8000))
+            data = log.read(8000)
+    except OSError:
+        return ''
+    tail = b''.join(data.splitlines(keepends=True)[-80:]).decode('utf-8', errors='replace')
+    tail = security.mask_private_terms(security.redact(tail), terms)
+    # Replacement decoding or masking can expand the encoded size. Keep valid UTF-8.
+    return tail.encode('utf-8')[-8000:].decode('utf-8', errors='ignore')
+
+
 def check(policy, repo, base=None, review=False):
     """Return (exit code, result) without changing the target checkout."""
     result = {'ok': False, 'tests': None, 'leak_check': None, 'review': None}
@@ -365,6 +384,8 @@ def check(policy, repo, base=None, review=False):
             tests = jobs.run_tests(local_policy, test_checkout, command, timeout, temp / 'tests.log',
                                    runner=run_test, temp_dir=temp)
             result['tests'] = {key: tests[key] for key in ('status', 'returncode', 'elapsed_seconds') if key in tests}
+            if tests['status'] not in ('passed', 'no_tests'):
+                result['tests']['output_tail'] = _test_output_tail(temp / 'tests.log', terms)
             findings = {(finding['file'], finding['kind'])
                         for patch, paths in patches
                         for finding in security.scan_diff(patch, terms, allow, paths=paths)}
