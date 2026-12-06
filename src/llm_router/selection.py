@@ -46,12 +46,18 @@ def local_model_config(policy, worker):
 
 
 def check_local_worker(policy, worker, opener=None):
-    """(True, None) when the worker's local server lists its model at <base_url>/v1/models.
+    """(True, None) when the local server lists its model (Ollama tags or OpenAI models).
 
     opener(url, timeout) -> (status, body bytes); raising means unreachable. Workers without a
-    base_url are not probed. Returns (False, 'server_not_running') for an unreachable server,
+    base_url are not probed, except Ollama which has a default endpoint.
+    Returns (False, 'server_not_running') for an unreachable server,
     non-200 or invalid JSON, and (False, 'model_not_present') when the configured model is absent.
     """
+    if worker == 'aider-ollama':
+        reason = health_reason(policy, worker, opener, timeout=HEALTH_TIMEOUT_SECONDS)
+        if reason == 'server_unreachable':
+            reason = 'server_not_running'
+        return reason is None, reason
     local = local_model_config(policy, worker)
     base_url = local.get('base_url')
     if not base_url:
