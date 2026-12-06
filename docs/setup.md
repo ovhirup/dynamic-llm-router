@@ -37,17 +37,25 @@ warns once a reading passes the 30-minute cap.
 Cursor's opt-in reader uses the `cursor-agent /usage` display. Once enabled, selection, status and
 the background refresher can refresh it automatically. An `expected_cli_version` mismatch is a
 visible warning in status and selection explanations; a successfully parsed reading remains usable.
-Refresh failures log their cause (for example `cli_missing_or_no_version`, `parse_failed`, or an auth
-failure), and background/status refresh retains the latest failure reason for status.
+Refresh failures log their cause (for example `parse_failed` or an auth failure), and
+background/status refresh retains the latest failure reason for status.
 
-Claude's experimental `/usage` reader is disabled and has no verified supported fixture. Status and
-`select --explain` report **no supported read path** for that disabled reader. It stays disabled;
-no Claude collector is enabled or added here. Meter readers use CLI displays, never credentials,
+When a meter's CLI is not installed, status, `select --explain` and `ALERTS.md` show the plain reason
+`not installed (command 'cursor-agent' not found)`, never an exception name. That worker raises no
+"meter unknown or stale" alert (any earlier one is acknowledged); `llm-router doctor` reports the
+missing binary once instead.
+
+Claude has no supported meter today. Its experimental `/usage` reader is disabled and has no verified
+supported fixture. Status and `select --explain` report **no supported read path** for that disabled
+reader. It stays disabled; no Claude collector is enabled or added here. To route to Claude anyway,
+list it in `unmetered_workers` (it then runs unpaced). Meter readers use CLI displays, never credentials,
 `config.json`, `.env`, or tokens. A missing or failed meter remains ineligible for selection.
 
 `llm-router setup` lets you choose which tools DLR may use as **workers** and which may act as
-**orchestrator**. The budget-aware allocation from [#208](allocation-policy.md) still picks the order
-automatically; your choices only say which tools are candidates, plus any pins you explicitly add.
+**orchestrator**. There is no built-in default order: without a setup profile, `worker_order` is empty
+until you set it. With a setup profile, the budget-aware allocation from [#208](allocation-policy.md)
+orders your chosen candidates from their live budgets; your choices only say which tools are
+candidates, plus any pins you explicitly add.
 
 ## Run the wizard
 

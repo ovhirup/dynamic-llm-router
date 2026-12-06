@@ -35,8 +35,13 @@ def parse_screen(raw, observed_at, freshness_seconds, zone=None):
 def observe(policy, now=None, capture=None, worker='claude'):
     opts = config.quota_cfg(policy, worker) or {}
     observed = now or datetime.now(timezone.utc)
+    command = config.binary(policy, 'claude')
+    if capture is None and common.command_missing(command):
+        return common.not_installed(command)
     try:
         raw = (capture or (lambda seconds: capture_screen(policy, seconds)))(opts.get('capture_timeout_seconds', 25))
+    except FileNotFoundError:
+        return common.not_installed(command)
     except Exception as error:
         return common.unknown('capture_failed:' + type(error).__name__)
     evidence = parse_screen(raw, observed, opts.get('freshness_seconds', 1800))

@@ -387,7 +387,7 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
 
 
 def doctor(policy):
-    from . import observers, quota_service
+    from . import doctor_hints, observers, quota_service
     report = paths_report(policy)
     problems = []
     warnings = []
@@ -422,6 +422,10 @@ def doctor(policy):
     report['cached_meters'] = {r['worker']: r['used'] + ' ' + r['freshness'] for r in quota_service.status_rows(policy)}
     report['warnings'] = warnings
     report['problems'] = problems
+    hint = doctor_hints.next_step(policy)
+    if hint:
+        report['next_step'] = hint
+        problems.append('No workers configured.')
     report['ok'] = not problems
     return report
 
