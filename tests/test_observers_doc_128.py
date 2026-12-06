@@ -39,6 +39,30 @@ class ObserversDocEnablementTests(unittest.TestCase):
         self.assertIn('`unmetered_workers` is empty by default', self.matrix)
         self.assertIn('never paced', self.matrix)
 
+    def test_configured_command_collector_opt_out_uses_nested_quota(self):
+        text = ' '.join(self.matrix.split())
+        self.assertIn('For built-in collectors', text)
+        self.assertIn('`quota.<worker>.enabled`', text)
+        self.assertIn('`workers.<name>.quota.enabled` to false to opt out', text)
+        self.assertIn('a top-level `quota.<worker>.enabled` override does not disable', text)
+        row = next(line for line in self.matrix.splitlines()
+                   if line.startswith('| `workers.<name>.quota` |'))
+        self.assertIn('`workers.<name>.quota.enabled`', row)
+        self.assertNotIn('To opt a collector in or out, override', text)
+
+    def test_cursor_fallback_only_limits_ordinary_selection(self):
+        rows = [line for line in self.observers.splitlines() if line.startswith('| `cursor` |')]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIn('ordinary selection', row)
+        text = ' '.join(self.matrix.split())
+        self.assertIn('`consult_all`', text)
+        self.assertIn('`consult_cursor`', text)
+        self.assertIn('Scheduled refresh still reads enabled Cursor when due', text)
+        self.assertIn('even when an earlier worker is available', text)
+        self.assertNotIn('it is read live only when earlier workers are unavailable', self.observers)
+        self.assertNotIn('Consulted only when earlier workers are unavailable', self.observers)
+
     def test_both_docs_say_refresh_is_not_history(self):
         for text in (self.observers, self.scheduling):
             self.assertIn('Quota refresh is not burn-down history', text)
