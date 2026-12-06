@@ -1,8 +1,26 @@
-# Demo (draft)
+# Demo guide
 
-Recorded from one real run, unedited except trimmed waiting time, which is labelled.
+## Start without an AI account
 
-This page is a draft until that recording exists. Rehearsal output is not pasted here. Exit codes below are expected properties of the commands, checked by `tests/test_demo_rehearsal.py`.
+The [README quickstart](../README.md#quickstart-no-ai-account-needed) is the
+copy-paste path to your first committed local job. It uses the sample generator
+and an unmetered custom Python worker, with isolated settings and state. Doctor,
+preflight for that custom worker, the sample tests, and the normal job leak gate
+all run. No AI CLI, account, model download, or network is needed after install.
+The final JSON reports a committed job; the sample's main stays unchanged.
+
+This path is rehearsed by `tests/test_quickstart_355.py` on Ubuntu and macOS in
+CI. It demonstrates local execution and commits, without claiming live quota
+selection or AI review. `init`, `paths`, `doctor`, and `scan` do not require a
+signed-in worker. Real-worker preflight, setup smoke tests, and AI jobs require
+the selected worker CLI to be installed and signed in.
+
+## Advanced recording plan (recording pending)
+
+The remaining sections describe the real-worker recording plan. No recording
+is claimed yet. Exit codes are expected properties checked by
+`tests/test_demo_rehearsal.py`, whose workers and remote are disposable fakes.
+A future recording will trim only labelled waiting time.
 
 ## What the demo shows
 
@@ -28,7 +46,7 @@ No Desktop app automation and no Notch UI.
     "remote": "origin",
     "base": "main",
     "visibility": "public",
-    "test_cmd": "PYTHONPATH=src python3 -m unittest discover -s tests"
+    "test_cmd": "python3 -m unittest discover -s tests"
   }
 }
 ```
@@ -38,8 +56,12 @@ No Desktop app automation and no Notch UI.
 ## Setup
 
 ```sh
-DEMO=~/dlr-demo
-mkdir -p "$DEMO"
+read -r DEMO <<EOF
+$HOME/dlr-demo
+EOF
+read -r TEST_CMD <<'EOF'
+python3 -m unittest discover -s tests
+EOF
 sh examples/demo/setup.sh "$DEMO/sample"
 ```
 
@@ -90,7 +112,7 @@ TO RECORD: the selected worker, the reason, and one worker skipped for a stale o
 The task is `tasks/negate.md`, committed inside the sample. The job runs in a worktree, runs the unittest suite, leak-checks, and commits on a `router/*` branch. It does not push. `--worker` is the worker step 2 named, and `--override-reason` is stored with that override. Expected exit when the job commits: 0.
 
 ```sh
-llm-router run-job --repo "$DEMO/sample" --task-file "$DEMO/sample/tasks/negate.md" --worker "$WORKER" --override-reason "demo: worker named by select" --size draft --test-cmd "PYTHONPATH=src python3 -m unittest discover -s tests"
+llm-router run-job --repo "$DEMO/sample" --task-file "$DEMO/sample/tasks/negate.md" --worker "$WORKER" --override-reason "demo: worker named by select" --size draft --test-cmd "$TEST_CMD"
 ```
 
 ```text
@@ -176,21 +198,21 @@ sh examples/demo/run-parallel.sh "$DEMO"
 ```
 
 ```sh
-llm-router run-job --repo "$DEMO/repo-codex" --task-file "$DEMO/repo-codex/tasks/subtract.md" --worker codex --override-reason "demo: one agent per clone" --size draft --test-cmd "PYTHONPATH=src python3 -m unittest discover -s tests"
+llm-router run-job --repo "$DEMO/repo-codex" --task-file "$DEMO/repo-codex/tasks/subtract.md" --worker codex --override-reason "demo: one agent per clone" --size draft --test-cmd "$TEST_CMD"
 ```
 
 ```sh
-llm-router run-job --repo "$DEMO/repo-cursor" --task-file "$DEMO/repo-cursor/tasks/multiply.md" --worker cursor --override-reason "demo: one agent per clone" --size draft --test-cmd "PYTHONPATH=src python3 -m unittest discover -s tests"
+llm-router run-job --repo "$DEMO/repo-cursor" --task-file "$DEMO/repo-cursor/tasks/multiply.md" --worker cursor --override-reason "demo: one agent per clone" --size draft --test-cmd "$TEST_CMD"
 ```
 
 ```sh
-llm-router run-job --repo "$DEMO/repo-claude" --task-file "$DEMO/repo-claude/tasks/docs.md" --worker claude --override-reason "demo: one agent per clone" --size draft --test-cmd "PYTHONPATH=src python3 -m unittest discover -s tests"
+llm-router run-job --repo "$DEMO/repo-claude" --task-file "$DEMO/repo-claude/tasks/docs.md" --worker claude --override-reason "demo: one agent per clone" --size draft --test-cmd "$TEST_CMD"
 ```
 
 While they are running, one wide frame shows three lanes. Expected exit: 0.
 
 ```sh
-COLUMNS=160 llm-router watch --once
+llm-router watch --once
 ```
 
 ```text
@@ -201,7 +223,7 @@ After they finish, each job shows `approval waiting`, its full 40-character SHA,
 and the command a person can run to approve that SHA. Expected exit: 0.
 
 ```sh
-COLUMNS=160 llm-router watch --once
+llm-router watch --once
 ```
 
 ```text
