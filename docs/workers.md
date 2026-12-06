@@ -49,7 +49,7 @@ every job and is never cached across sessions.
 That profile check is not enough on its own: the saved email can still look personal after the live
 Claude Code login has expired. Anthropic's ordinary `/login` has a fixed end date, and using Claude
 Code does not extend it. Before an overnight lane, run `llm-router preflight` and fix any
-failure with the owner before the run starts. The command:
+failure (or raise it with the human approver / repository admin) before the run starts. The command:
 
 - checks each cloud worker's live sign-in with a cheap CLI call (Claude: `claude auth status --text`
   plus `claude -p 'say ok' --max-turns 1`; Codex: `codex login status`; Cursor: `cursor-agent status`;
@@ -65,28 +65,54 @@ forced that worker) anyone who fails.
 
 ### Durable Claude token
 
-`claude setup-token` issues a one-year OAuth token for headless use. Store it only in the macOS
-login keychain as a generic password, service `claude-code-oauth-token`, account = your Mac user.
-Never put it in `config.json`, `repos.json`, `.env`, or chat. When that keychain item exists, the
+`claude setup-token` issues a one-year OAuth token for headless use. Never put it in `config.json`,
+`repos.json`, `.env`, a shell history, or chat. How you supply it depends on the operating system.
+
+**macOS (keychain).** Store it in the login keychain as a generic password with service
+`claude-code-oauth-token` and your Mac user as the account. When that keychain item exists, the
 Claude worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only,
 read with `security find-generic-password -s claude-code-oauth-token -w`. The value is never
 logged, never placed on argv, and never written to disk. If the item is absent, Claude uses the
-ordinary `/login`. The official `setup-token` token cannot be used with `--bare`, Remote Control,
-or claude.ai connectors.
+ordinary `/login`.
 
-## 3. Local models and 16 GB RAM notes (Apple Silicon M4)
+**Linux and other Unix systems.** There is no keychain lookup; the router simply passes the variable
+`CLAUDE_CODE_OAUTH_TOKEN` through to the Claude worker when it is already present in the environment the
+router starts from (the default `claude` worker keeps `CLAUDE_`-prefixed variables; other workers have
+them stripped). Pick one source for that variable:
+
+- **A file readable only by you.** Save the token alone in a file outside every repository, for example
+  under `~/.config/` in a directory of its own. Make the directory mode 700 and the file mode 600, owned
+  by your user (`chmod 700` on the directory, then `chmod 600` on the file). In the shell, service unit
+  or wrapper script that starts the router, export the variable with the file's contents as its value.
+  A systemd user service can load it from that file with an `EnvironmentFile` line instead.
+- **A secret service.** On a desktop with GNOME Keyring or KWallet, store it with `secret-tool store`
+  and have the wrapper export the output of `secret-tool lookup` at start time. A password manager CLI
+  (`pass`, 1Password `op read`, and similar) works the same way.
+- **An environment variable set by your CI or scheduler's secret store**, never written into a tracked file.
+
+Do not put the export in a shared or world-readable profile file, and check that `ls -l` shows no group or
+other permissions on the token file. When the variable is absent, Claude uses the ordinary `/login`.
+
+The official `setup-token` token cannot be used with `--bare`, Remote Control, or claude.ai connectors.
+
+## 3. Local models: example sizing (16 GB RAM, Apple Silicon M4)
+
+The numbers below are **an example** from one 16 GB Apple Silicon M4 machine, not a requirement.
+On a smaller machine (8 GB RAM) use a 7B or smaller model, for example `qwen2.5-coder:7b`
+(about 5 GB) with `aider-ollama`, and keep `concurrency: 1`. Ollama and aider run on Linux and macOS;
+steps marked **macOS only** do not apply elsewhere.
 
 - **`aider-ollama`** (`src/llm_router/examples/workers/aider-ollama.json`): runs `aider` with
   `--model ollama_chat/qwen2.5-coder:14b` (~9 GB RAM); used for `mechanical` and `draft` tasks.
-  On macOS 27, install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
-- **`nativ`** (`io.github.blaizzy.nativ`): local MLX server exposing OpenAI- and Anthropic-compatible
+  **macOS only:** on macOS 27, install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
+- **`nativ`** (`io.github.blaizzy.nativ`), **macOS only (Apple Silicon)**: local MLX server exposing OpenAI- and Anthropic-compatible
   endpoints (`/v1/models`, `/v1/chat/completions`), tested with
   `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit` (~9 GB RAM).
 - **`developer`**: built-in OpenAI-compatible HTTP draft worker (`developer.enabled` + `developer.endpoint`)
   for short draft text (`<= draft_max_chars`).
-- **Single-model RAM guard:** on a 16 GB machine, only **one** `>=14B` local model may be loaded at a time
+- **Single-model RAM guard:** on the example 16 GB machine, only **one** `>=14B` local model may be loaded at a time
   (`concurrency: 1` across local workers). A second concurrent local job is refused/deferred with `local_busy`.
-- **Hark (`com.harklabs.hark.mac`):** local dictation and meeting transcription (`hark-mcp`), used only as a
+- **Hark (`com.harklabs.hark.mac`), macOS only:** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
 
 ## 4. Packaged worker presets
@@ -95,7 +121,7 @@ or claude.ai connectors.
   file delivery, explicitly unmetered.
 - [aider with Ollama](../src/llm_router/examples/workers/aider-ollama.json): adds `--model ollama_chat/qwen2.5-coder:14b`;
   allows parent `OLLAMA_API_BASE` plus essential environment variables, explicitly unmetered.
-- [Nativ](../src/llm_router/examples/workers/nativ.json): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
+- [Nativ](../src/llm_router/examples/workers/nativ.json) (**macOS only, Apple Silicon**): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
   (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
   `aider ... --openai-api-base {base_url}/v1 --model openai/{model} --message-file {prompt_file}`;
   file delivery, `concurrency: 1`, explicitly unmetered. Worker fields:
@@ -128,8 +154,8 @@ it still requires `aider` and a configured local model. No detection step execut
 
 ## Single local model guard (`local_busy`)
 
-A 16 GB RAM machine cannot hold two >=14B local models at once, so the router never runs two local model
-jobs concurrently. Local model workers are `developer`, `aider-ollama`, `nativ` and `local`, plus any worker
+On the example 16 GB machine, two >=14B local models do not fit at once, so the router never runs two local model
+jobs concurrently. Use a smaller model on a machine with less RAM (see the example sizing above). Local model workers are `developer`, `aider-ollama`, `nativ` and `local`, plus any worker
 whose name starts with `aider-ollama` or `nativ`. Besides its own `run_task.concurrency` slot, every local
 model job takes an exclusive, non-blocking flock on `local_model.lock` under `run_task.slot_dir` (shared
 across all router processes, released when the job ends or its process exits).

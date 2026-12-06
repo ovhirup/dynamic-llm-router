@@ -11,18 +11,20 @@ You choose and rank your workers; there is no default order. Built-in and config
 
 ### Built
 
-- **Routing by live quota.** Unknown, stale, or unparseable meters make that worker ineligible; the router never guesses a number.
-- **Isolated jobs.** Every job runs headless in a throwaway worktree. Untested work is refused. The main checkout is never touched.
-- **Leak gate.** Every run, commit, and push is scanned for secrets and your private terms.
-- **SHA-bound approval.** Push and merge need a human approval tied to the exact commit. Approvals expire and are single-use.
-- **Stronger-model review.** Review-required `run-job` outputs and queued units try Claude first, then return a review packet to the orchestrator; review stays pending until a verdict is recorded. See [Reviewing without Claude](#reviewing-without-claude).
-- **Local MCP server.** The same CLI is available over local stdio. Default tools are read-only; this has been verified with Codex and Cursor. Approval, push, and merge stay in the CLI.
-- **Local models.** An optional OpenAI-compatible `developer` worker can draft against a local endpoint. It is off by default.
-- **Check-command gate.** `llm-router check` is an exit-code gate any tool can run (CI, a git hook, or an agent app).
+Each feature names what it needs beyond Python and git: an account, a command-line tool, or *none*.
+
+- **Routing by live quota.** Unknown, stale, or unparseable meters make that worker ineligible; the router never guesses a number. *Needs:* at least one metered worker CLI and its account (`codex` with ChatGPT, `grok` with SuperGrok, or `cursor-agent` with Cursor); custom workers you mark unmetered need none.
+- **Isolated jobs.** Every job runs headless in a throwaway worktree. Untested work is refused. The main checkout is never touched. *Needs:* none (any worker, including a local script).
+- **Leak gate.** Every run, commit, and push is scanned for secrets and your private terms. *Needs:* none.
+- **SHA-bound approval.** Push and merge need a human approval tied to the exact commit. Approvals expire and are single-use. *Needs:* none to approve locally; pushing, draft PRs and merge need the GitHub CLI (`gh`) signed in to a GitHub account.
+- **Stronger-model review.** Review-required `run-job` outputs and queued units try Claude first, then return a review packet to the orchestrator; review stays pending until a verdict is recorded. See [Reviewing without Claude](#reviewing-without-claude). *Needs:* the Claude Code CLI (`claude`) and a Claude account for automatic review; otherwise another configured worker or a human reviewer.
+- **Local MCP server.** The same CLI is available over local stdio. Default tools are read-only; this has been verified with Codex and Cursor. Approval, push, and merge stay in the CLI. *Needs:* none for the server; an MCP client (such as Codex or Cursor) to call it.
+- **Local models.** An optional OpenAI-compatible `developer` worker can draft against a local endpoint. It is off by default. *Needs:* no account; a local model server such as Ollama.
+- **Check-command gate.** `llm-router check` is an exit-code gate any tool can run (CI, a git hook, or an agent app). *Needs:* none.
 
 ### Coming
 
-- An honest end-to-end demo recorded from real runs of shipped commands only.
+- An honest end-to-end demo recorded from real runs of shipped commands only. *Needs:* none.
 
 > **Routing strategy:** see [docs/ROUTING_STRATEGY.md](docs/ROUTING_STRATEGY.md), the master architecture (worker order, selection, parallel dispatch, switching, Router Brain).
 > Worker ranking and fallback rules: see [docs/STRATEGY_WORKERS_FALLBACK.md](docs/STRATEGY_WORKERS_FALLBACK.md).
@@ -133,6 +135,12 @@ For real AI work, install and sign in to each chosen worker CLI first, then run
 checks live sign-in and can invoke a small worker probe; `run-task` and `run-job`
 need the configured worker to be usable. Custom local workers such as `demo`
 need no cloud sign-in. See the [demo guide](docs/demo.md) for details.
+
+**What `tasks/` and `vault/` are.** `tasks/` holds worked examples from this project's own backlog
+(not required to run the router); the [demo guide](docs/demo.md) shows the small task-file shape
+`run-job --task-file` expects. `vault/` is a scaffold for your own notes — job outcomes, handoffs,
+scorecards and research, see [vault/README.md](vault/README.md) — which the router can write and you
+can replace. Maintainer-only notes live in [docs/maintainer/](docs/maintainer/README.md).
 
 ## Configuration
 

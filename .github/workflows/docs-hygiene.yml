@@ -1,0 +1,27 @@
+name: Docs hygiene
+
+# Fails when README or other public docs gain a home-directory path (a tilde dev path, a macOS
+# home path or a Linux home path). CHANGELOG, COPYRIGHT, LICENSE and docs/maintainer/ are exempt.
+# Known offenders go in .github/docs-hygiene-baseline.txt with a reason; that file only shrinks.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  home-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Scan public docs for home-directory paths
+        run: python tests/test_docs_hygiene_359.py --scan .
+      - name: Scan logic self-test
+        working-directory: tests
+        run: python -m unittest test_docs_hygiene_359 -v

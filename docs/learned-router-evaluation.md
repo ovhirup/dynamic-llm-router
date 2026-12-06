@@ -8,7 +8,7 @@ RouteLLM (`lm-sys/RouteLLM`) trains matrix-factorization, BERT, or causal-LLM ro
 
 DLR operates under very different constraints:
 - **Subscription seats, not per-token API keys:** DLR routes across fixed-subscription coding agent CLIs (`claude`, `codex`, `grok-build`, `cursor`) plus local models (`nativ`, `aider-ollama`), governed by live 5-hour/weekly/monthly usage meters and week-curve pacing.
-- **16 GB RAM Apple Silicon M4 & zero dependencies:** No local model fine-tuning (`docs/ROUTER_BRAIN.md` section (g)), and no PyTorch/Transformers dependency in the router package (`dependencies = []`).
+- **Example 16 GB RAM machine and zero dependencies:** An Apple Silicon M4 is one such machine, and Nativ is macOS only (Apple Silicon). No local model fine-tuning (`docs/ROUTER_BRAIN.md` section (g)), and no PyTorch/Transformers dependency in the router package (`dependencies = []`).
 - **Verifiable outcomes:** DLR jobs end with objective pass/fail test results, diff-scope gates, and stronger-model review verdicts rather than subjective chat preference pairs.
 
 ## 2. Comparison
