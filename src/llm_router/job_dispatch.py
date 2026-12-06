@@ -843,17 +843,31 @@ def bot_dispatch(repo, task_file, task_class='feature', size=None, base=None, br
             'branch': job.get('branch'), 'commit': job.get('commit')}
 
 
+_DEFAULT_CAFFEINATE = Path('/usr/bin/caffeinate')
+
+
+def resolve_caffeinate_path(policy) -> Path | None:
+    """Return the caffeinate binary for this job, or None when sleep prevention is off."""
+    run_job = policy.get('run_job', {})
+    if not run_job.get('caffeinate', False):
+        return None
+    override = run_job.get('caffeinate_path')
+    candidate = Path(override) if override else _DEFAULT_CAFFEINATE
+    return candidate if candidate.is_file() else None
+
+
 class _NoSleep:
     """`caffeinate -i -w <pid>` for the job only (run_job.caffeinate); exits with us. No window."""
 
     def __init__(self, policy, popen):
-        self.enabled = policy.get('run_job', {}).get('caffeinate', False) and Path('/usr/bin/caffeinate').exists()
+        self.caffeinate = resolve_caffeinate_path(policy)
+        self.enabled = self.caffeinate is not None
         self.popen, self.process = popen, None
 
     def __enter__(self):
         if self.enabled:
             try:
-                self.process = self.popen(['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())],
+                self.process = self.popen([str(self.caffeinate), '-i', '-w', str(os.getpid())],
                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL)
             except OSError:

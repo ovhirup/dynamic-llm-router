@@ -166,6 +166,13 @@ class GateRunTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['banner'], 'GATE: FAIL')
         self.assertGreater(result['skipped'], 0)
+        skipped_lines = [line for line in result['lines'] if line.startswith('skipped test: ')]
+        self.assertEqual(len(skipped_lines), 1)
+        self.assertEqual(skipped_lines[0], result['lines'][-1])
+        self.assertEqual(
+            skipped_lines[0],
+            'skipped test: tests.fixtures.gate.skipped.test_skip::test_skipped (fixture)',
+        )
 
     def test_cli_main_exit_code_matches_verdict(self):
         from llm_router.cli import build_parser
