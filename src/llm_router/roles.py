@@ -39,14 +39,18 @@ DEFAULT_ROLE_ORDER = {
     'advisor': ['claude', 'grok-build', 'codex', 'grok-bot'],
 }
 
-JUDGE_ASSUME_WRONG_RULES = """\
+# Substantive judge instructions, the single source shared with the live unit reviewer
+# (`unit_review.REVIEW_RULES`). Format-neutral: each caller adds its own output format.
+JUDGE_INSTRUCTIONS = """\
+Assume the implementation is wrong until the evidence proves otherwise. Check edge cases, scope
+boundaries, and whether the tests genuinely fail without the fix.
+Write one line per finding: `path/to/file:line — defect — concrete local fix`.
+"""
+
+JUDGE_ASSUME_WRONG_RULES = f"""\
 Judge rules (assume the diff has defects until proven otherwise):
-1. Assume the implementation is wrong. Check edge cases, scope boundaries, and whether the tests
-   genuinely fail without the fix.
-2. Output at most one line per finding in the format:
-   `path/to/file:line — defect — concrete local fix`
-3. End with exactly one line:
-   `VERDICT: approve` or `VERDICT: reject`
+{JUDGE_INSTRUCTIONS}End with exactly one line:
+`VERDICT: approve` or `VERDICT: reject`
 """
 
 
