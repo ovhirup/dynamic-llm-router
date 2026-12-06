@@ -71,6 +71,12 @@ def failure_reason(observation):
     return security.redact(str(reason or 'observer_error'))
 
 
+def not_installed(policy, worker, state=None):
+    """True when the worker's latest meter attempt found its CLI missing (#356)."""
+    entry = (state if state is not None else load_state(policy)).get(worker) or {}
+    return common.is_not_installed(entry.get('last_failure_reason'))
+
+
 # Default cap while a run is active. A longer freshness window must not hide this age.
 DEFAULT_MAX_AGE_SECONDS = 1800
 
@@ -117,7 +123,11 @@ def over_max_age(evidence, now, limit, observation=None):
 
 
 def age_phrase(evidence, now, policy, worker, observation=None):
-    """read_at age for status and select --explain, plus the stale reason when over the cap."""
+    """read_at age for status and select --explain, plus the stale reason when over the cap.
+
+    A meter whose CLI is not installed explains that plainly instead (#356)."""
+    if evidence is None and isinstance(observation, dict) and common.is_not_installed(observation.get('reason')):
+        return failure_reason(observation)
     moment, kind = reading_clock(evidence, observation)
     if moment is None or kind != 'read_at':
         return None
@@ -162,6 +172,8 @@ def observe_meter(policy, worker, io, now=None):
     try:
         observation = io[worker]['observe'](policy)
     except FileNotFoundError:
+        # Only an injected observe callable can raise here: the real isolated observer reports a missing
+        # CLI itself as `not installed (command '...' not found)`.
         observation = common.unknown('cli_missing')
     except PermissionError:
         observation = common.unknown('auth_failed')
@@ -290,6 +302,22 @@ def _run_period_seconds(policy, names):
     return min(min(interval(policy, name), max_age_seconds(policy, name)) for name in names)
 
 
+DURING_RUN_JOIN_GRACE_SECONDS = 10
+
+
+def during_run_join_timeout(policy):
+    """How long run-job waits for the during-run refresher to stop once the job body ends (#338).
+
+    The refresher checks `running()` before each worker, so after the stop signal at most one observer
+    call is still in flight. Each real observer is killed at its hard timeout, so the bound is the
+    longest hard timeout among metered workers plus a short grace for the lock and cache write.
+    With no metered worker, that hard timeout is 50 seconds: the observer fallback of 30 seconds
+    plus 20 when a worker has no hard timeout."""
+    names = workers(policy) if policy else []
+    longest = max((float(observers.hard_timeout(policy, name)) for name in names), default=50.0)
+    return longest + DURING_RUN_JOIN_GRACE_SECONDS
+
+
 def refresh_during_run(policy, running, io=None, clock=None, sleep=None, max_cycles=None, now=None):
     """Bounded refresh loop for the life of one run. Failure backoff is not forced through."""
     validate(policy)
@@ -398,6 +426,10 @@ def evaluate_alerts(policy, now=None, io=None, state=None):
                     break  # the higher level implies the lower one
         if exhausted_until(evidence, now):
             continue  # a known-exhausted pool is not "stale"
+        if not_installed(policy, name, state):
+            # A missing CLI is a setup fact that doctor reports once, not a persistent meter alert (#356).
+            alerts.resolve(policy, name, 'stale', now=now)
+            continue
         last = _parse((state.get(name) or {}).get('last_success_at'))
         moment, _kind = reading_clock(evidence, loaded if isinstance(loaded, dict) else None)
         newest = max([t for t in (last, moment) if t], default=None)
@@ -508,10 +540,14 @@ def status_rows(policy, now=None, io=None, refresh_stale=False):
         limit = threshold(policy, name)
         quota = config.quota_cfg(policy, name)
         unavailable = unsupported_reason(policy, name)
-        if not quota.get('enabled', True) or name not in io:
+        if (not quota.get('enabled', True) or name not in io) and name in (policy.get('unmetered_workers') or []):
+            eligible = 'yes (unmetered)'
+        elif not quota.get('enabled', True) or name not in io:
             eligible = 'no (observer disabled)'
         elif until:
             eligible = 'no (exhausted)'
+        elif not fresh and common.is_not_installed((state.get(name) or {}).get('last_failure_reason')):
+            eligible = 'no (not installed)'
         elif not fresh:
             eligible = 'no (stale)' if evidence else 'no (unknown)'
         else:
@@ -521,7 +557,7 @@ def status_rows(policy, now=None, io=None, refresh_stale=False):
         bits = [value for value in (unavailable, refresh_errors.get(name), entry.get('last_failure_reason')) if value]
         warning = observation.get('version_warning') if isinstance(observation, dict) else None
         note = age_phrase(evidence, now, policy, name, observation if isinstance(observation, dict) else None)
-        if note:
+        if note and note not in bits:
             bits.append(note)
         if warning:
             bits.append(warning)

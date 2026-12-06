@@ -156,17 +156,30 @@ Minimal `config.json`:
 
 ```json
 {
-  "worker_order": ["claude", "codex", "grok-build", "cursor"],
+  "worker_order": ["codex", "grok-build", "cursor", "claude"],
   "never": [],
   "quota": {
-    "claude": {"enabled": true},
     "codex": {"enabled": true},
     "grok-build": {"enabled": true},
     "cursor": {"enabled": true}
   },
+  "unmetered_workers": ["claude"],
   "timezone": "local"
 }
 ```
+
+There is no default order: `worker_order` is empty until you set it, and the order above is only an
+example. This config meters `codex`, `grok-build` and `cursor`. Claude has no supported meter today
+(its experimental `/usage` reader is off and unverified), so `claude` is listed in `unmetered_workers`.
+If one of these CLIs is not installed, `status`, `select --explain` and `ALERTS.md` say
+`not installed (command 'codex' not found)` for it, it is not selected, and it raises no "meter unknown
+or stale" alert; `llm-router doctor` reports the missing binary once.
+
+**`unmetered_workers`** lists workers the router may pick without a meter reading. Use it for a worker
+that has no reliable meter (Claude today, a local model, or a custom CLI) but that you still want to
+route to. An unmetered worker is never paced: the router cannot see its quota, so it may run until the
+vendor itself refuses, and each dispatch carries an "unpaced" warning. Leave a worker out of the list
+when it has a working meter, so that an unknown or stale reading keeps it ineligible instead.
 
 Examples: [`examples/config.example.json`](examples/config.example.json),
 [`examples/repos.example.json`](examples/repos.example.json),
@@ -180,7 +193,7 @@ Examples: [`examples/config.example.json`](examples/config.example.json),
 | `codex` | `codex exec -C <cwd> -s workspace-write -c approval_policy=never -c notify=[] -` | stdin | `codex app-server` `account/rateLimits/read` (official) | no default order; meter enabled |
 | `grok-build` | `grok --prompt-file <0600 file> --cwd <cwd> --always-approve --no-subagents` | file | `/usage` screen of `grok dashboard` (experimental) | not ranked; meter off until enabled |
 | `cursor` | `cursor-agent -p --force --trust --workspace <cwd> <pointer>` | pointer | `/usage` screen of `cursor-agent` (experimental, consulted only as fallback) | not ranked; meter off until enabled |
-| `claude` | `claude -p --permission-mode acceptEdits` | stdin or pointer | `/usage` screen (experimental, unverified layout) | built-in, **off**, never auto-ranked; explicitly opt in |
+| `claude` | `claude -p --permission-mode acceptEdits` | stdin or pointer | none supported today (experimental `/usage` reader, unverified layout, off) | built-in, never auto-ranked; route to it via `unmetered_workers` |
 | `developer` | POST to an OpenAI-compatible endpoint (e.g. local LiteLLM/Ollama) | request body | none | **off**: drafts only, `developer.enabled` + `endpoint` |
 
 These flags give the worker autonomous write access inside the worktree. Review them in the config before
