@@ -1461,9 +1461,15 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
     summary['ok'] = True
     summary['status'] = 'committed'
     producer = last.get('worker')
+    # #337: classify every path that actually entered the commit. A path staged during the
+    # test command is outside `worker_paths` but still lands in the commit.
+    committed = _git(worktree, 'diff-tree', '--no-commit-id', '--name-only', '-r', '--no-renames',
+                     '-z', summary['base_sha'], sha, env=stage_env)
+    committed_paths = set(filter(None, committed.stdout.split('\0'))) if not committed.returncode else None
     summary['review_required'] = (
         any(review_required(w) for w in [producer, *summary['workers']] if w)
-        and not _review_artifact_commit(worktree, sha, worker_paths))
+        and not (committed_paths is not None
+                 and _review_artifact_commit(worktree, sha, committed_paths)))
     if summary['review_required']:
         summary['review'] = adapter.judge(_stronger_review, summary, worktree, worker_paths, reviewer, policy)
         if summary['review'].get('verdict') == 'reject':
