@@ -9,6 +9,7 @@ run-job and the approval commands. The runner never pushes and never opens a PR.
 
 Board reads, command runs and process starts are injectable so tests use fakes only.
 """
+import hashlib
 import json
 import re
 import subprocess
@@ -192,8 +193,12 @@ def task_text(item):
 
 
 def task_file_path(tasks_dir, item):
+    """One task file per (repository, issue). The readable slug alone is lossy (`example/a-b` and
+    `example-a/b` both slug to `example-a-b`), so a short stable hash of the exact owner/name keeps
+    repository identity and two repositories never share a file within a wave."""
     slug = re.sub(r'[^A-Za-z0-9]+', '-', item['repo']).strip('-').lower()
-    return Path(tasks_dir) / f"{slug}-{item['number']}.md"
+    digest = hashlib.sha256(item['repo'].encode('utf-8')).hexdigest()[:10]
+    return Path(tasks_dir) / f"{slug}-{digest}-{item['number']}.md"
 
 
 def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, start=default_start,
