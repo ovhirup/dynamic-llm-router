@@ -12,12 +12,14 @@ from unittest import mock
 from helpers import TERM, load_policy
 from llm_router import check as check_mod
 from llm_router import cli, handoff, job_dispatch, security, selection, unit_review
+import test_check
 from test_check import PLANTED_VALUE
 from test_task_dispatch import repo
 
 
 class SubmoduleCheckTests(unittest.TestCase):
     def setUp(self):
+        test_check.scrub_git_env()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
