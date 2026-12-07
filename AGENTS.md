@@ -2,6 +2,20 @@
 
 Whichever coding tool or agent receives the prompt (`cursor`, `claude`, `codex`, `grok-build`, or `grok-bot`) starts from this map so project context stays consistent without manual strategy rewrites.
 
+Never store secrets in shared repository memory.
+Monthly: cut lines no worker used; move settled Open lines to Decisions.
+
+## Decisions
+
+- 2026-12-07: No worker approves its own fix.
+- 2026-12-07: Tests must end with plain OK with 0 skipped.
+- 2026-12-07: Stop at the 3rd REVISE.
+- 2026-12-07: Never stage *.orig or *.rej files.
+
+## Open
+
+- Nothing open.
+
 ## Where things live
 
 - **Architecture & routing strategy:** [`docs/ROUTING_STRATEGY.md`](docs/ROUTING_STRATEGY.md), [`docs/STRATEGY_WORKERS_FALLBACK.md`](docs/STRATEGY_WORKERS_FALLBACK.md), [`docs/ROUTER_BRAIN.md`](docs/ROUTER_BRAIN.md)
