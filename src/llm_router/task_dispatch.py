@@ -25,6 +25,7 @@ import urllib.request
 
 from . import claude_handoff, config, cooldown, security, stackwich, worker_events
 from . import handoff as handoff_note
+from .adapters import structured_outputs
 
 # Set by run_task around a worker invocation: run_bounded passes every output line to it as it arrives
 # (#288 live events). A context variable, so injected runners keep their signatures.
@@ -1057,6 +1058,17 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         summary['ok'] = False
         summary['warnings'].append('leak check %s: %d finding(s); nothing was deleted, review before sharing'
                                    % (summary['leak_check']['status'], len(summary['leak_check']['findings'])))
+    if (summary.get('stackwich') or {}).get('status') == 'required':
+        # The worker writes optional memory_proposals into its structured report.
+        # Read after the leak scan, and validate before whole-result redaction can
+        # turn secret-shaped text into an apparently acceptable suggestion.
+        try:
+            report, _ = stackwich.load(cwd)
+        except (OSError, ValueError, RecursionError):
+            pass  # The job's existing report gate owns missing/invalid evidence.
+        else:
+            summary['memory_proposals'] = structured_outputs.memory_proposals(
+                report.get('memory_proposals', []), summary['warnings'])
     summary['blocked_worker_attempts'] = security.count_lines(block_log) - blocks_before
     if summary['blocked_worker_attempts']:
         summary['warnings'].append('a worker tried to start a denylisted CLI; the shim refused it')
