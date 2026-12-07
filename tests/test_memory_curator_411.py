@@ -1,0 +1,230 @@
+"""Deterministic, reviewable repository memory proposals (#411)."""
+import contextlib
+from datetime import date
+import importlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from llm_router import cli, security
+
+
+class MemoryCuratorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        subprocess.run(['git', 'init', '-q', str(self.root)], check=True,
+                       capture_output=True, env=security.leak_scan_git_env())
+        self.agents = self.root / 'AGENTS.md'
+        self.original = ('# Shared map\n\n## Decisions\n\n'
+                         '- 2026-12-01: Require independent review.\n\n'
+                         '## Open\n\n- 2026-12-02: Pick a release date.\n\n'
+                         '## Other\n\nKeep this section unchanged.\n')
+        self.agents.write_text(self.original)
+        self.proposals = self.root / 'proposals.json'
+
+    def command(self, proposals, apply=False):
+        self.proposals.write_text(json.dumps(proposals))
+        out, err = io.StringIO(), io.StringIO()
+        argv = ['memory', 'curate', '--proposals', str(self.proposals)]
+        if apply:
+            argv.append('--apply')
+        with mock.patch.object(Path, 'cwd', return_value=self.root), \
+                mock.patch.object(cli.config, 'load_policy', side_effect=AssertionError('config read')), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = cli.main(argv)
+            except SystemExit as error:
+                code = error.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_prints_diff_without_changing_disk_or_reading_config(self):
+        before = {p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        code, out, err = self.command([{'kind': 'decision', 'text': 'Use local fixtures.'}])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith('--- a/AGENTS.md\n+++ b/AGENTS.md\n'), out)
+        self.assertIn(f'+- {date.today().isoformat()}: Use local fixtures.\n', out)
+        for name, content in before.items():
+            self.assertEqual((self.root / name).read_bytes(), content)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {'.git', 'AGENTS.md', 'proposals.json'})
+
+    def curate(self, proposals, text=None):
+        curator = importlib.import_module('llm_router.memory_curator')
+        return curator.curate(self.original if text is None else text, proposals,
+                              today=date(2026, 12, 7))
+
+    def test_apply_writes_only_agents_and_is_idempotent(self):
+        proposals = [{'kind': 'decision', 'text': 'Use local fixtures.'},
+                     {'kind': 'open', 'text': 'Choose a release owner.'}]
+        code, out, err = self.command(proposals, apply=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn('Use local fixtures.', self.agents.read_text())
+        self.assertIn('Choose a release owner.', self.agents.read_text())
+        self.assertIn('Keep this section unchanged.', self.agents.read_text())
+        before = self.agents.read_bytes()
+        code, out, err = self.command(proposals, apply=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, '')
+        self.assertEqual(self.agents.read_bytes(), before)
+
+    def test_dates_deduplicates_and_collapses_multiline_text(self):
+        result = self.curate([
+            {'kind': 'decision', 'text': '2020-01-01: REQUIRE independent review.'},
+            {'kind': 'decision', 'text': 'Use local\n fixtures.\t'},
+            {'kind': 'decision', 'text': 'use LOCAL fixtures.'},
+            {'kind': 'open', 'text': '- 2024-01-01: Pick a release date.'},
+            {'kind': 'open', 'text': 'Choose\r\n an owner.\u2028Then review.'},
+        ])
+        self.assertEqual(result['text'].count('Require independent review.'), 1)
+        self.assertEqual(result['text'].count('Use local fixtures.'), 1)
+        self.assertIn('- 2026-12-07: Use local fixtures.\n', result['text'])
+        self.assertIn('- 2026-12-07: Choose an owner. Then review.\n', result['text'])
+        self.assertNotIn('2024-01-01', result['text'])
+        self.assertNotIn('REQUIRE independent', result['text'])
+        self.assertEqual(result, self.curate([
+            {'kind': 'decision', 'text': '2020-01-01: REQUIRE independent review.'},
+            {'kind': 'decision', 'text': 'Use local\n fixtures.\t'},
+            {'kind': 'decision', 'text': 'use LOCAL fixtures.'},
+            {'kind': 'open', 'text': '- 2024-01-01: Pick a release date.'},
+            {'kind': 'open', 'text': 'Choose\r\n an owner.\u2028Then review.'},
+        ]))
+
+    def test_rejects_secret_shapes_in_text_and_reason_without_echoing_them(self):
+        samples = ['sk-' + 'a' * 32, 'Bearer ' + 'b' * 24,
+                   'API_' + 'TOKEN' + '=' + 'synthetic-value']
+        for sample in samples:
+            for field in ('text', 'reason'):
+                with self.subTest(field=field, shape=sample[:3]):
+                    proposal = {'kind': 'decision', 'text': 'Keep fixtures local.'}
+                    proposal[field] = sample
+                    code, out, err = self.command([proposal], apply=True)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn('secret-shaped', err)
+                    self.assertNotIn(sample, out + err)
+                    self.assertEqual(self.agents.read_text(), self.original)
+
+    def test_secret_shapes_created_by_whitespace_normalization_are_rejected(self):
+        code, out, err = self.command([
+            {'kind': 'open', 'text': 'Bearer\u00a0' + 'c' * 24}], apply=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, '')
+        self.assertEqual(self.agents.read_text(), self.original)
+
+    def test_decision_edit_remove_or_unknown_fields_need_approval(self):
+        attempts = [
+            {'kind': 'decision', 'text': 'Allow self review.', 'action': 'edit',
+             'target': 'Require independent review.'},
+            {'kind': 'decision', 'text': 'Require independent review.', 'action': 'remove'},
+            {'kind': 'remove', 'text': 'Require independent review.'},
+            {'kind': 'decision', 'text': 'Allow self review.',
+             'replaces': 'Require independent review.'},
+            {'kind': 'open', 'text': 'Require independent review.', 'action': 'edit'},
+        ]
+        for proposal in attempts:
+            with self.subTest(proposal=proposal):
+                code, out, err = self.command([proposal], apply=True)
+                self.assertNotEqual(code, 0)
+                self.assertIn('needs approval', err)
+                self.assertEqual(out, '')
+                self.assertEqual(self.agents.read_text(), self.original)
+
+    def test_decision_proposal_moves_matching_open_line(self):
+        result = self.curate([{'kind': 'decision', 'text': 'PICK A RELEASE DATE.'}])
+        self.assertIn('- 2026-12-07: PICK A RELEASE DATE.\n', result['text'])
+        self.assertIn('-- 2026-12-02: Pick a release date.\n', result['diff'])
+        self.assertIn('move', ' '.join(result['messages']))
+        self.assertIn('Open', ' '.join(result['messages']))
+        self.assertIn('Decisions', ' '.join(result['messages']))
+        self.assertEqual(result['text'].count('Pick a release date.'), 0)
+        self.assertIn('- 2026-12-01: Require independent review.\n', result['text'])
+
+    def test_open_matching_settled_decision_proposes_move_and_keeps_decision(self):
+        text = self.original.replace('## Open\n\n',
+                                     '## Open\n\n- 2026-12-03: REQUIRE independent review.\n')
+        self.agents.write_text(text)
+        proposals = [{'kind': 'open', 'text': 'require independent review.'}]
+        code, out, err = self.command(proposals)
+        self.assertEqual(code, 0, err)
+        self.assertIn('-- 2026-12-03: REQUIRE independent review.', out)
+        self.assertIn('move', err)
+        self.assertEqual(self.agents.read_text(), text)
+        code, out, err = self.command(proposals, apply=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.agents.read_text(), self.original)
+
+    def test_open_cannot_duplicate_decision_even_in_same_batch(self):
+        for proposals in (
+            [{'kind': 'open', 'text': 'Keep fixtures local.'},
+             {'kind': 'decision', 'text': 'KEEP FIXTURES LOCAL.'}],
+            [{'kind': 'decision', 'text': 'Keep fixtures local.'},
+             {'kind': 'open', 'text': 'KEEP FIXTURES LOCAL.'}],
+        ):
+            with self.subTest(proposals=proposals):
+                result = self.curate(proposals)
+                decisions, opened = result['text'].split('## Open')
+                self.assertIn('fixtures local.', decisions.lower())
+                self.assertNotIn('fixtures local.', opened.lower())
+
+    def test_missing_sections_are_added_and_empty_open_placeholder_is_removed(self):
+        result = self.curate([{'kind': 'decision', 'text': 'Keep fixtures local.'}],
+                             text='# Shared map\n')
+        self.assertIn('## Decisions\n\n- 2026-12-07: Keep fixtures local.\n', result['text'])
+        result = self.curate([{'kind': 'open', 'text': 'Choose an owner.'}],
+                             text='## Decisions\n\n## Open\n\n- Nothing open.\n')
+        self.assertNotIn('Nothing open.', result['text'])
+        self.assertIn('- 2026-12-07: Choose an owner.\n', result['text'])
+
+    def test_preserves_existing_decisions_and_crlf_bytes(self):
+        text = self.original.replace('\n', '\r\n')
+        self.agents.write_bytes(text.encode())
+        code, out, err = self.command([{'kind': 'open', 'text': 'Choose an owner.'}], apply=True)
+        self.assertEqual(code, 0, err)
+        updated = self.agents.read_bytes()
+        self.assertIn(b'- 2026-12-01: Require independent review.\r\n', updated)
+        self.assertNotIn(b'\n', updated.replace(b'\r\n', b''))
+
+    def test_invalid_json_and_schema_fail_without_writes_or_payload_echo(self):
+        for payload in ('{invalid', '{}', '[null]', '[1]', '["text"]',
+                        '[{"kind":"open"}]', '[{"kind":"open","text":1}]',
+                        '[{"kind":"open","text":"  "}]',
+                        '[{"kind":"open","text":"safe","reason":1}]'):
+            with self.subTest(payload=payload):
+                self.proposals.write_text(payload)
+                with mock.patch.object(Path, 'cwd', return_value=self.root), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    curator = importlib.import_module('llm_router.memory_curator')
+                    code = curator.run(type('Args', (), {
+                        'proposals': str(self.proposals), 'apply': True})())
+                self.assertNotEqual(code, 0)
+                self.assertEqual(self.agents.read_text(), self.original)
+
+    def test_missing_files_symlinks_duplicate_sections_and_existing_secrets_fail_closed(self):
+        curator = importlib.import_module('llm_router.memory_curator')
+        self.proposals.write_text('[]')
+        self.agents.unlink()
+        with self.assertRaises(ValueError):
+            curator.curate_file(self.root, self.proposals, apply=True)
+        target = self.root / 'other.md'
+        target.write_text(self.original)
+        self.agents.symlink_to(target)
+        with self.assertRaises(ValueError):
+            curator.curate_file(self.root, self.proposals, apply=True)
+        self.assertEqual(target.read_text(), self.original)
+        self.agents.unlink()
+        self.agents.write_text(self.original)
+        with self.assertRaises(ValueError):
+            curator.curate_file(self.root, self.root / 'missing.json', apply=True)
+        for text in (self.original + '\n## Decisions\n',
+                     self.original + '\nsk-' + 'd' * 32 + '\n'):
+            with self.subTest(text=text[:10]), self.assertRaises(ValueError):
+                self.curate([], text=text)
+
+
+if __name__ == '__main__':
+    unittest.main()
