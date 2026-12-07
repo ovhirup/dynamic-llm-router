@@ -434,6 +434,7 @@ def doctor(policy):
     if not terms.exists():
         problems.append(f'private terms file missing ({terms}); leak checks are secret-shape only')
     report['cached_meters'] = {r['worker']: r['used'] + ' ' + r['freshness'] for r in quota_service.status_rows(policy)}
+    warnings.extend(doctor_hints.review_warnings(policy))
     report['warnings'] = warnings
     report['problems'] = problems
     hint = doctor_hints.next_step(policy)
