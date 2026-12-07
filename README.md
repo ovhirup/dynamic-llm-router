@@ -136,6 +136,10 @@ checks live sign-in and can invoke a small worker probe; `run-task` and `run-job
 need the configured worker to be usable. Custom local workers such as `demo`
 need no cloud sign-in. See the [demo guide](docs/demo.md) for details.
 
+For real AI work on Linux or a machine without a GPU, follow
+[Local models on Linux](docs/workers.md#local-models-on-linux): install Ollama and aider, choose
+the small model preset, check doctor, and run the demo task with a local model and human review.
+
 **What `tasks/` and `vault/` are.** `tasks/` holds worked examples from this project's own backlog
 (not required to run the router); the [demo guide](docs/demo.md) shows the small task-file shape
 `run-job --task-file` expects. `vault/` is a scaffold for your own notes — job outcomes, handoffs,

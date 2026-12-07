@@ -3,6 +3,7 @@ import argparse
 import functools
 import json
 import os
+import platform
 from datetime import datetime, timezone
 from pathlib import Path
 import shutil
@@ -318,18 +319,22 @@ def paths_report(policy):
 
 
 def init_config(force=False, workers=None, never='', meters='', non_interactive=False,
-                dry_run=False, input_fn=input, output_fn=print, which=shutil.which, is_tty=None):
+                dry_run=False, input_fn=input, output_fn=print, which=shutil.which, is_tty=None,
+                platform_fn=None):
     from importlib import resources
     known = {'codex': 'codex', 'grok-build': 'grok', 'cursor': 'cursor-agent',
              'claude': 'claude', 'aider': 'aider', 'opencode': 'opencode', 'aider-ollama': 'ollama',
              'nativ': 'nativ'}
     detected = [name for name, binary in known.items() if which(binary)]
+    linux = (platform_fn or platform.system)() == 'Linux'
     interactive = (sys.stdin.isatty() if is_tty is None else is_tty) and not non_interactive
     split = lambda value: [v.strip() for v in value.split(',') if v.strip()] if isinstance(value, str) else list(value)
     if workers is None and not interactive:
         raise config.ConfigError('--workers is required for non-interactive init; detected CLIs: ' + ','.join(detected))
     if workers is None:
-        output_fn('Detected CLIs: ' + ', '.join(detected))
+        output_fn('Detected CLIs: ' + ', '.join(
+            'nativ (macOS (Apple Silicon) only)' if linux and name == 'nativ' else name
+            for name in detected))
         default = ','.join(w for w in detected if w != 'claude')
         answer = input_fn(f'Enter workers in preference order, comma-separated [{default}]: ')
         chosen = split(answer or default)
@@ -357,6 +362,8 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
     fragment = {'worker_order': chosen, 'never': banned, 'workers': {}, 'quota': {}, 'unmetered_workers': []}
     examples = resources.files('llm_router').joinpath('examples')
     warnings = []
+    if linux and ('nativ' in chosen or 'nativ' in detected):
+        warnings.append('Nativ preset: macOS (Apple Silicon) only; on Linux use aider-ollama.')
     for name in chosen:
         if name in ('aider', 'aider-ollama', 'opencode', 'nativ'):
             preset = json.loads(examples.joinpath('workers', name + '.json').read_text())
@@ -401,7 +408,7 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
 
 
 def doctor(policy):
-    from . import doctor_hints, observers, quota_service
+    from . import doctor_hints, observers, quota_service, selection, task_dispatch
     report = paths_report(policy)
     problems = []
     warnings = []
@@ -415,7 +422,26 @@ def doctor(policy):
             for key in config.BINARY_DEFAULTS:
                 executable = executable.replace('{' + key + '}', config.binary(policy, key))
             if not shutil.which(executable):
-                problems.append(f'{worker}: binary {executable!r} not found on PATH')
+                problem = f'{worker}: binary {executable!r} not found on PATH'
+                if task_dispatch.is_local_model_worker(worker) or worker == 'aider':
+                    install = ('uv tool install aider-chat' if Path(executable).name == 'aider'
+                               else 'the configured local worker executable and add it to PATH')
+                    problem += f'; Install {install}; see docs/workers.md#local-models-on-linux'
+                problems.append(problem)
+        local = selection.local_model_config(policy, worker)
+        ollama_configured = worker == 'aider-ollama' and (
+            selection.configured_model(policy, worker) or os.environ.get('OLLAMA_API_BASE'))
+        if local.get('base_url') or ollama_configured:
+            ready, reason = selection.check_local_worker(policy, worker)
+            if not ready:
+                hint = 'start the local server and load the configured model'
+                if worker == 'aider-ollama':
+                    if reason == 'server_not_running':
+                        hint = 'start Ollama with ollama serve (install: https://ollama.com/download/linux)'
+                    elif reason == 'model_not_present':
+                        model = selection.configured_model(policy, worker)
+                        hint = f'run ollama pull {model}' if model else 'pull a model with ollama pull MODEL'
+                problems.append(f'{worker}: {reason}; {hint}')
         if policy['run_task'].get('prompt_delivery', {}).get(worker) == 'arg':
             warnings.append(f'{worker}: prompt passed in argv: visible to other local users in the process list')
         quota = config.quota_cfg(policy, worker)

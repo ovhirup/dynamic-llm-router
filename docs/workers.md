@@ -116,13 +116,120 @@ steps marked **macOS only** do not apply elsewhere.
 - **Hark (`com.harklabs.hark.mac`), macOS only:** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
 
+## Local models on Linux
+
+Ollama and aider provide a local coding path on Linux, including CPU-only machines with no GPU.
+Start with **`qwen2.5-coder:1.5b` on 8 GB RAM or less**; its roughly 1 GB model download leaves
+room for the OS and a short context. Keep other large applications closed, use small tasks and
+`concurrency: 1`; available RAM and context length still limit what fits. CPU generation can be slow.
+The 14B option needs about 9 GB for the model alone, so use at least 16 GB RAM for that option.
+Nativ's preset is **macOS (Apple Silicon) only**; use `aider-ollama` on Linux.
+
+### Install and choose a model
+
+After installing DLR as described in the [README](../README.md#install), install Ollama and aider.
+These commands download software; review the installers before running them. Install uv first if
+you do not already have it, then install aider as an isolated tool:
+
+```sh
+curl -fsSL https://ollama.com/install.sh | sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv tool install aider-chat
+```
+
+Open a new terminal if the installer added uv or aider to your shell path. Start the local server
+with `ollama serve` in a separate terminal if the installer did not already start its service.
+Pull the small default model:
+
+```sh
+ollama pull qwen2.5-coder:1.5b
+```
+
+Use the **small `aider-ollama` preset** below. `llm-router init --workers aider-ollama --non-interactive`
+creates the packaged 14B preset in your external router configuration directory; for the small
+model, replace its worker command with the following fragment. Merge the fragment into an existing
+configuration rather than overwriting it. This local-only example disables automatic Claude execution
+and leaves review to a human:
+
+```json
+{
+  "worker_order": ["aider-ollama"],
+  "never": ["claude"],
+  "unmetered_workers": ["aider-ollama"],
+  "workers": {
+    "aider-ollama": {
+      "command": ["aider", "--yes-always", "--no-auto-commits", "--no-gitignore",
+                  "--model", "ollama_chat/qwen2.5-coder:1.5b", "--message-file", "{prompt_file}"],
+      "prompt_delivery": "file"
+    }
+  },
+  "run_task": {"concurrency": {"aider-ollama": 1}}
+}
+```
+
+For a larger machine, pull the **14B option** instead:
+
+```sh
+ollama pull qwen2.5-coder:14b
+```
+
+Its matching preset is the packaged [aider-ollama.json](../src/llm_router/examples/workers/aider-ollama.json),
+selected by the same init command. It uses `--model ollama_chat/qwen2.5-coder:14b`.
+If you already applied the small preset, replace only that model argument to switch to 14B.
+Do not load both models at once. No cloud sign-in is needed for either preset.
+
+**Keep aider's history out of commits.** Aider writes its chat transcript and input history to
+`.aider*` files in the job worktree, and both presets pass `--no-gitignore`, so aider does not ignore
+them for you. `run-job` commits every untracked file that Git does not ignore. Before the first job in
+any repository, add `.aider*` to its `.gitignore` (and commit that) or to its local
+`.git/info/exclude`, which Git also applies to the router's job worktrees. The demo below does the latter.
+
+Run `ollama list` and `llm-router doctor` before dispatch. Doctor reports an install hint when a
+configured local worker's executable is missing. It also checks the Ollama endpoint (by default
+`http://127.0.0.1:11434/api/tags`) and the model named by `--model`: `server_not_running` means
+start Ollama with `ollama serve`; `model_not_present` means run the matching `ollama pull` above.
+An explicit worker `base_url`, or the parent shell's `OLLAMA_API_BASE`, can select another endpoint.
+
+### Run a local-only demo task
+
+From the DLR checkout, create the demo's tiny calculator repository in a fresh temporary directory.
+Use the normal setup mode below, which leaves the task for the real model to solve; the README's
+`--quickstart` mode already solves it with a deterministic worker. Setup also creates disposable
+local clones for the other demo examples; no cloud worker runs here. The second command keeps
+aider's history files out of the job's commit.
+
+```sh
+sh examples/demo/setup.sh /tmp/dlr-linux-demo/sample
+echo '.aider*' >> /tmp/dlr-linux-demo/sample/.git/info/exclude
+llm-router doctor
+llm-router run-job --repo /tmp/dlr-linux-demo/sample --task-file /tmp/dlr-linux-demo/sample/tasks/negate.md --worker aider-ollama --override-reason "local-only Linux demo" --size draft --test-cmd "python3 -m unittest discover -s tests -v"
+```
+
+The task asks the local model to add `negate(a)` and `test_negate`; `negate(3)` should return `-3`.
+Expected successful job output is JSON with `status: "committed"`, `tests_status: "passed"`,
+`leak_check.status: "clean"`, and a local `router/*` branch, commit and worktree path. Model output
+varies: a test failure or refusal is not a completed demo. Nothing is pushed.
+
+**Local output always requires review, so a reviewer must exist:** an independent configured
+worker/model or a human. For this local-only route, you are the human reviewer. With Claude disabled,
+a successful run exits 0 with `review_required: true` and `review.status: "pending"`; the process has
+finished and the change awaits your verdict. Read `review.prompt_file`, inspect the diff in `worktree`
+and the test evidence, then record your actual verdict using the
+[Reviewing without Claude](../README.md#reviewing-without-claude) human-review commands. A pending
+review does not permit publication; publication approval is a separate step.
+
+Open work remains visible in [#14](https://github.com/ovhirup/dynamic-llm-router/issues/14),
+[#16](https://github.com/ovhirup/dynamic-llm-router/issues/16),
+[#17](https://github.com/ovhirup/dynamic-llm-router/issues/17) and
+[#18](https://github.com/ovhirup/dynamic-llm-router/issues/18).
+
 ## 4. Packaged worker presets
 
 - [aider](../src/llm_router/examples/workers/aider.json): `aider --yes-always --no-auto-commits --no-gitignore --message-file {prompt_file}`;
   file delivery, explicitly unmetered.
 - [aider with Ollama](../src/llm_router/examples/workers/aider-ollama.json): adds `--model ollama_chat/qwen2.5-coder:14b`;
   allows parent `OLLAMA_API_BASE` plus essential environment variables, explicitly unmetered.
-- [Nativ](../src/llm_router/examples/workers/nativ.json) (**macOS only, Apple Silicon**): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
+- [Nativ](../src/llm_router/examples/workers/nativ.json) (**macOS (Apple Silicon) only**): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
   (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
   `aider ... --openai-api-base {base_url}/v1 --model openai/{model} --message-file {prompt_file}`;
   file delivery, `concurrency: 1`, explicitly unmetered. Worker fields:
