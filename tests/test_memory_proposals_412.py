@@ -7,6 +7,8 @@ import unittest
 import test_job_dispatch
 from llm_router import job_dispatch as jd
 from llm_router import task_dispatch as td
+from llm_router import stackwich
+from llm_router.adapters import structured_outputs as outputs
 
 
 def valid_job():
@@ -88,6 +90,26 @@ class ProposalValidationTests(unittest.TestCase):
                 self.assertNotIn(synthetic, json.dumps(job))
 
 
+class WorkerReportSchemaTests(unittest.TestCase):
+    def test_optional_proposals_preserve_existing_report_contract(self):
+        for fields in ({}, {'memory_proposals': []},
+                       {'memory_proposals': [{'kind': 'open', 'text': 'A synthetic question'}]},
+                       {'memory_proposals': [None]}, {'memory_proposals': 'invalid suggestion'}):
+            with self.subTest(fields=fields):
+                report = dict(stackwich.SCHEMA, **fields)
+                parsed = outputs.parse_json(json.dumps(report), outputs.WORKER_REPORT_V1,
+                                            outputs.MAX_REPORT_BYTES)
+                self.assertEqual(parsed, report)
+        for field in stackwich.SCHEMA:
+            report = dict(stackwich.SCHEMA, memory_proposals=[])
+            del report[field]
+            with self.subTest(missing=field), self.assertRaises(outputs.InvalidStructuredOutput):
+                outputs.parse_json(json.dumps(report), outputs.WORKER_REPORT_V1, outputs.MAX_REPORT_BYTES)
+        with self.assertRaises(outputs.InvalidStructuredOutput):
+            outputs.parse_json(json.dumps(dict(stackwich.SCHEMA, unrelated=[])),
+                               outputs.WORKER_REPORT_V1, outputs.MAX_REPORT_BYTES)
+
+
 class MemoryProposalJobTests(unittest.TestCase):
     def setUp(self):
         self.fixture = test_job_dispatch.JobTests(methodName='runTest')
@@ -105,16 +127,20 @@ class MemoryProposalJobTests(unittest.TestCase):
     def memory_warnings(self, result):
         return [line for line in result['warnings'] if 'AGENTS.md' in line and 'memory_proposals' in line]
 
+    def worker_report(self, **fields):
+        # Workers may add memory_proposals: a list of {kind: decision|open, text,
+        # optional reason}; text/reason are single lines of at most 500 characters.
+        self.fixture.policy['run_task'].setdefault('prompt_delivery', {})['grok-build'] = 'stdin'
+        self.fixture.policy['run_task']['commands']['grok-build'] = []
+        test_job_dispatch.StackwichJobTests.supported(
+            self.fixture, suffix=f'r.update({fields!r}); ', name='grok-build')
+
     def test_worker_proposals_reach_json_and_markdown_report(self):
         proposals = [{'kind': 'decision', 'text': 'Prefer synthetic fixtures'},
                      {'kind': 'open', 'text': 'Measure synthetic latency', 'reason': 'Fixture evidence'}]
 
-        def worker(*args, **kwargs):
-            result = td.run_task(*args, **kwargs)
-            result['memory_proposals'] = copy.deepcopy(proposals)
-            return result
-
-        result = self.job(run_task=worker)
+        self.worker_report(memory_proposals=proposals)
+        result = self.job()
         self.assertTrue(result['ok'], result)
         self.assertEqual(result.get('memory_proposals'), proposals)
         self.assertEqual(self.saved(result)['memory_proposals'], proposals)
@@ -128,21 +154,40 @@ class MemoryProposalJobTests(unittest.TestCase):
         self.assertFalse((self.fixture.repo / 'AGENTS.md').exists())
 
     def test_invalid_worker_items_do_not_reach_persisted_outputs(self):
-        synthetic = 'sk-' + 'Cd4y' * 9
-
-        def worker(*args, **kwargs):
-            result = td.run_task(*args, **kwargs)
-            result['memory_proposals'] = [{'kind': 'decision', 'text': synthetic},
-                                          {'kind': 'open', 'text': 'Safe question'}]
-            return result
-
-        result = self.job(run_task=worker)
+        self.worker_report(memory_proposals=[None, {'kind': 'decision', 'text': 'Two\nlines'},
+                                           {'kind': 'open', 'text': 'Safe question'}])
+        result = self.job()
         self.assertTrue(result['ok'], result)
-        self.assertEqual(result.get('memory_proposals'), [{'kind': 'open', 'text': 'Safe question'}])
-        self.assertTrue(any('memory_proposals' in line for line in result['warnings']))
-        for text in (json.dumps(result), json.dumps(self.saved(result)),
-                     Path(result['vault_note']).read_text()):
-            self.assertNotIn(synthetic, text)
+        proposals = [{'kind': 'open', 'text': 'Safe question'}]
+        self.assertEqual(result.get('memory_proposals'), proposals)
+        self.assertEqual(self.saved(result)['memory_proposals'], proposals)
+        self.assertIn('Safe question', Path(result['vault_note']).read_text())
+        self.assertEqual(len([line for line in result['warnings']
+                              if line.startswith('memory_proposals item ')]), 2)
+
+    def test_missing_empty_and_malformed_worker_proposals_do_not_fail_jobs(self):
+        for fields in ({}, {'memory_proposals': []}, {'memory_proposals': None}):
+            with self.subTest(fields=fields):
+                self.worker_report(**fields)
+                result = self.job()
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result.get('memory_proposals'), [])
+                warnings = [line for line in result['warnings'] if 'memory_proposals' in line]
+                self.assertEqual(bool(warnings), fields == {'memory_proposals': None})
+
+    def test_task_drops_secret_shaped_items_before_result_redaction(self):
+        synthetic = 'sk-' + 'Cd4y' * 9
+        for field in ('text', 'reason'):
+            with self.subTest(field=field):
+                item = {'kind': 'decision', 'text': 'A safe suggestion', field: synthetic}
+                self.worker_report(memory_proposals=[item, {'kind': 'open', 'text': 'Safe question'}])
+                result = td.run_task(self.fixture.task, self.fixture.repo, policy=self.fixture.policy,
+                                     worker='grok-build', select=self.fixture.select, allow_dirty=True)
+                self.assertEqual(result.get('memory_proposals'), [{'kind': 'open', 'text': 'Safe question'}])
+                self.assertTrue(any('secret-shaped' in line for line in result['warnings']))
+                self.assertNotIn(synthetic, json.dumps(result))
+                # A synthetic credential in a report must still trip the unchanged leak gate.
+                self.assertTrue(result['blocked_by_leak_check'])
 
     def test_persistence_and_report_validate_direct_callers(self):
         result = self.job()

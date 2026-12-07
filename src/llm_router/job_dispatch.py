@@ -384,38 +384,7 @@ def _record_check_result(summary, result, label):
 
 
 def _memory_proposals(value, warnings):
-    """Optional suggestions only: discard unsafe items without retaining their payloads.
-
-    Text and reason are each at most 500 characters on one line. This channel never
-    applies suggestions to shared memory; a curator can consume the job result later.
-    """
-    if not isinstance(value, list):
-        warnings.append('memory_proposals dropped: expected a list')
-        return []
-    accepted = []
-    for index, item in enumerate(value):
-        error = None
-        if (not isinstance(item, dict) or set(item) - {'kind', 'text', 'reason'}
-                or item.get('kind') not in ('decision', 'open')):
-            error = 'expected kind decision or open, text, and optional reason'
-        else:
-            for field in ('text', 'reason'):
-                if field == 'reason' and field not in item:
-                    continue
-                line = item.get(field)
-                if (not isinstance(line, str) or len(line) > 500
-                        or (field == 'text' and not line.strip())
-                        or (isinstance(line, str) and any(
-                            char in line for char in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'))):
-                    error = f'{field} must be one line of at most 500 characters'
-                    break
-            if error is None and security.redact_obj(item) != item:
-                error = 'secret-shaped content redacted and rejected'
-        if error:
-            warnings.append(f'memory_proposals item {index + 1} dropped: {error}')
-            continue
-        accepted.append({key: value.strip() for key, value in item.items()})
-    return accepted
+    return structured_outputs.memory_proposals(value, warnings)
 
 
 def _normalize_memory_proposals(job):
@@ -1398,6 +1367,8 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
         allocation_dispatch.merge_result(summary, result)
         summary['memory_proposals'].extend(_memory_proposals(
             result.get('memory_proposals', []), summary['warnings']))
+        summary['warnings'].extend(line for line in result.get('warnings', [])
+                                   if line.startswith('memory_proposals '))
         if result.get('status') == 'handoff_to_orchestrator':
             # Every worker is out: the job goes back to the orchestrator, not refused.
             summary.update(status='handoff_to_orchestrator', task_file=result.get('task_file'),
