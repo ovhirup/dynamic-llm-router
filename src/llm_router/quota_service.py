@@ -71,6 +71,12 @@ def failure_reason(observation):
     return security.redact(str(reason or 'observer_error'))
 
 
+def not_installed(policy, worker, state=None):
+    """True when the worker's latest meter attempt found its CLI missing (#356)."""
+    entry = (state if state is not None else load_state(policy)).get(worker) or {}
+    return common.is_not_installed(entry.get('last_failure_reason'))
+
+
 # Default cap while a run is active. A longer freshness window must not hide this age.
 DEFAULT_MAX_AGE_SECONDS = 1800
 
@@ -117,7 +123,11 @@ def over_max_age(evidence, now, limit, observation=None):
 
 
 def age_phrase(evidence, now, policy, worker, observation=None):
-    """read_at age for status and select --explain, plus the stale reason when over the cap."""
+    """read_at age for status and select --explain, plus the stale reason when over the cap.
+
+    A meter whose CLI is not installed explains that plainly instead (#356)."""
+    if evidence is None and isinstance(observation, dict) and common.is_not_installed(observation.get('reason')):
+        return failure_reason(observation)
     moment, kind = reading_clock(evidence, observation)
     if moment is None or kind != 'read_at':
         return None
@@ -162,6 +172,8 @@ def observe_meter(policy, worker, io, now=None):
     try:
         observation = io[worker]['observe'](policy)
     except FileNotFoundError:
+        # Only an injected observe callable can raise here: the real isolated observer reports a missing
+        # CLI itself as `not installed (command '...' not found)`.
         observation = common.unknown('cli_missing')
     except PermissionError:
         observation = common.unknown('auth_failed')
@@ -414,6 +426,10 @@ def evaluate_alerts(policy, now=None, io=None, state=None):
                     break  # the higher level implies the lower one
         if exhausted_until(evidence, now):
             continue  # a known-exhausted pool is not "stale"
+        if not_installed(policy, name, state):
+            # A missing CLI is a setup fact that doctor reports once, not a persistent meter alert (#356).
+            alerts.resolve(policy, name, 'stale', now=now)
+            continue
         last = _parse((state.get(name) or {}).get('last_success_at'))
         moment, _kind = reading_clock(evidence, loaded if isinstance(loaded, dict) else None)
         newest = max([t for t in (last, moment) if t], default=None)
@@ -524,10 +540,14 @@ def status_rows(policy, now=None, io=None, refresh_stale=False):
         limit = threshold(policy, name)
         quota = config.quota_cfg(policy, name)
         unavailable = unsupported_reason(policy, name)
-        if not quota.get('enabled', True) or name not in io:
+        if (not quota.get('enabled', True) or name not in io) and name in (policy.get('unmetered_workers') or []):
+            eligible = 'yes (unmetered)'
+        elif not quota.get('enabled', True) or name not in io:
             eligible = 'no (observer disabled)'
         elif until:
             eligible = 'no (exhausted)'
+        elif not fresh and common.is_not_installed((state.get(name) or {}).get('last_failure_reason')):
+            eligible = 'no (not installed)'
         elif not fresh:
             eligible = 'no (stale)' if evidence else 'no (unknown)'
         else:
@@ -537,7 +557,7 @@ def status_rows(policy, now=None, io=None, refresh_stale=False):
         bits = [value for value in (unavailable, refresh_errors.get(name), entry.get('last_failure_reason')) if value]
         warning = observation.get('version_warning') if isinstance(observation, dict) else None
         note = age_phrase(evidence, now, policy, name, observation if isinstance(observation, dict) else None)
-        if note:
+        if note and note not in bits:
             bits.append(note)
         if warning:
             bits.append(warning)
