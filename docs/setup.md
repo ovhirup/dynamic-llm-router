@@ -60,6 +60,10 @@ candidates, plus any pins you explicitly add.
 
 ## Run the wizard
 
+For Linux or CPU-only machines, start with [Local models on Linux](workers.md#local-models-on-linux).
+It includes Ollama and aider installation, a small model preset, doctor troubleshooting and a
+local-only demo with explicit human review. Nativ is macOS (Apple Silicon) only.
+
 Grok Bot (`grok-bot`) is an optional human-operated Grok chat assistant for orchestration and manual
 review, not a CLI or a required account. Answer no to its worker and orchestrator prompts if you do
 not use it; disabled tools are removed from every role list. For another configured worker as reviewer
