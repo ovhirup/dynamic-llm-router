@@ -388,33 +388,74 @@ MERGE_BRIEF_CHARS = 200
 SPOT_CHECKS = 3
 
 
+# Openings of the entries run_job records itself; worker entries open with the worker's name instead.
+_ADMIN_DECISIONS = ('Base: ', 'Branch: ', 'Scope: ', 'Publishing: ', 'Cleanup: ', 'Tests: ')
+_DELETION_WARNING = 'unintended_deletion: '  # #398 job warnings: large_deletion and recent_revert
+_HUNK_HEADER = re.compile(r'@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+_GIT_ESCAPE = re.compile(rb'\\([0-7]{3}|.)')
+_GIT_ESCAPES = dict(zip(b'abtnvfr', b'\a\b\t\n\v\f\r'))
+
+
+def _diff_target(raw):
+    """Path named by a `+++ ` header, or None for a deleted file. Decodes git's C-style quoting."""
+    target = raw[4:].removesuffix('\t')  # git ends an unquoted name containing spaces with a tab
+    if len(target) > 1 and target[0] == target[-1] == '"':
+        def decode(match):
+            code = match.group(1)
+            return bytes([int(code, 8) & 255 if len(code) == 3 else _GIT_ESCAPES.get(code[0], code[0])])
+        target = _GIT_ESCAPE.sub(decode, target[1:-1].encode(errors='replace')).decode(errors='replace')
+        # A control character in a file name stays escaped: each pointer is one line of the PR body.
+        target = ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in target)
+    return target[2:] if target.startswith('b/') else None
+
+
 def _spot_checks(diff_text, limit=SPOT_CHECKS):
-    """`path:line` of the first added, non-blank line in up to `limit` changed files (#400)."""
-    picks, path, line, seen = [], None, 0, set()
-    for raw in (diff_text or '').splitlines():
-        if raw.startswith('+++ '):
-            target = raw[4:].strip()
-            path = target[2:] if target.startswith('b/') else None
-        elif raw.startswith('@@'):
-            match = re.search(r'\+(\d+)', raw)
-            line = int(match.group(1)) if match else 0
-        elif path and raw.startswith('+'):
-            if raw[1:].strip() and path not in seen:
-                seen.add(path)
-                picks.append(f'{path}:{line}')
-                if len(picks) >= limit:
-                    break
+    """Up to `limit` `path:line` pointers to added, non-blank lines (#400): the first in each changed
+    file, then further lines of those files while slots remain."""
+    first, more, seen = [], [], set()
+    path, line, old_left, new_left = None, 0, 0, 0
+    for raw in (diff_text or '').split('\n'):
+        if raw.startswith('diff --git '):  # never hunk content, which always has a one-character prefix
+            path, old_left, new_left = None, 0, 0
+        elif old_left <= 0 and new_left <= 0:  # headers appear only outside a hunk's counted lines
+            hunk = _HUNK_HEADER.match(raw)
+            if hunk:
+                old_left, line, new_left = int(hunk[1] or 1), int(hunk[2]), int(hunk[3] or 1)
+            elif raw.startswith('+++ '):
+                path = _diff_target(raw)
+        elif raw.startswith('+'):
+            if path and raw[1:].strip():
+                if path not in seen:
+                    seen.add(path)
+                    first.append(f'{path}:{line}')
+                    if len(first) >= limit:
+                        break
+                elif len(more) < limit:
+                    more.append(f'{path}:{line}')
             line += 1
-        elif path and not raw.startswith('-') and not raw.startswith('\\'):
+            new_left -= 1
+        elif raw.startswith('-'):
+            old_left -= 1
+        elif not raw or raw.startswith(' '):  # git may print a blank context line without its space
             line += 1
-    return picks
+            old_left -= 1
+            new_left -= 1
+    return (first + more)[:limit]
 
 
-def _deleted_paths(job):
-    """Deletions flagged by the job; read the #398 guard's field when it exists."""
+def _decisions(job):
+    """Worker decisions first: run_job records its administrative entries before any worker runs."""
+    items = [d for d in job.get('decisions') or [] if isinstance(d, str)]
+    return sorted(items, key=lambda d: d.startswith(_ADMIN_DECISIONS))
+
+
+def _flagged_deletions(job):
+    """The #398 guard's job warnings first, then the deleted paths (or a guard field when present)."""
+    flags = [w.removeprefix(_DELETION_WARNING) for w in job.get('warnings') or []
+             if isinstance(w, str) and w.startswith(_DELETION_WARNING)]
     guard = job.get('deletion_guard') if isinstance(job.get('deletion_guard'), dict) else {}
     paths = guard.get('flagged') or guard.get('deleted') or job.get('deleted_paths') or []
-    return [p for p in paths if isinstance(p, str) and p.strip()]
+    return flags + [p for p in paths if isinstance(p, str) and p.strip()]
 
 
 def merge_brief(job):
@@ -422,8 +463,8 @@ def merge_brief(job):
     def lines(value):
         items = [security.redact(v.strip())[:MERGE_BRIEF_CHARS] for v in value or [] if isinstance(v, str) and v.strip()]
         return items[:MERGE_BRIEF_LINES] + ([f'… {len(items) - MERGE_BRIEF_LINES} more'] if len(items) > MERGE_BRIEF_LINES else [])
-    return {'decisions': lines(job.get('decisions')), 'check_gaps': lines(job.get('check_gaps')),
-            'deletions': lines(_deleted_paths(job)),
+    return {'decisions': lines(_decisions(job)), 'check_gaps': lines(job.get('check_gaps')),
+            'deletions': lines(_flagged_deletions(job)),
             'spot_checks': lines(job.get('spot_checks'))[:SPOT_CHECKS]}
 
 
