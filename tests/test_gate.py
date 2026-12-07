@@ -202,6 +202,7 @@ class GateRunTests(unittest.TestCase):
         self.assertIn('addopts=', argv)
         self.assertNotIn('-rA', argv)
         self.assertNotIn('no:cacheprovider', argv)
+        self.assertNotIn('--rootdir', argv)
 
     def test_pytest_addopts_cannot_hide_a_skip(self):
         result = self._run_gate(FIXTURES / 'skipped', env={'PYTEST_ADDOPTS': '-qq -s'})

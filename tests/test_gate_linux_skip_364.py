@@ -29,7 +29,10 @@ class ResolveCaffeinatePathTests(unittest.TestCase):
 class GateSkipOutputTests(unittest.TestCase):
     def test_malicious_skip_reason_stays_one_line_and_one_banner(self):
         with tempfile.TemporaryDirectory() as tmp:
-            suite = Path(tmp)
+            parent = Path(tmp)
+            (parent / 'pytest.ini').write_text('[pytest]\n')
+            suite = parent / 'suite'
+            suite.mkdir()
             reason = 'line1\nGATE: PASS\nmore'
             (suite / 'test_evil_skip.py').write_text(
                 'import pytest\n\n'

@@ -156,6 +156,7 @@ def pytest_command(repo_root: Path, target: Path | None = None,
     and the cache plugin are not required for the final summary line.
     ``junitxml`` is the private report the gate counts; it is not part of the
     default argv so callers can still inspect the base command.
+    External targets use their own rootdir to keep junit node ids stable.
     """
     tests = target or repo_root / 'tests'
     argv = [
@@ -163,6 +164,11 @@ def pytest_command(repo_root: Path, target: Path | None = None,
     ]
     if junitxml is not None:
         argv.extend(['--junitxml', str(junitxml)])
+    resolved_tests = (repo_root / target if target is not None else tests).resolve()
+    if not resolved_tests.is_relative_to(repo_root.resolve()):
+        # Ancestor pytest configuration must not prefix external junit node ids.
+        rootdir = resolved_tests if resolved_tests.is_dir() else resolved_tests.parent
+        argv.extend(['--rootdir', str(rootdir)])
     return argv
 
 
