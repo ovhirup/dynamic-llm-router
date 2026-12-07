@@ -60,6 +60,13 @@ candidates, plus any pins you explicitly add.
 
 ## Run the wizard
 
+Grok Bot (`grok-bot`) is an optional human-operated Grok chat assistant for orchestration and manual
+review, not a CLI or a required account. Answer no to its worker and orchestrator prompts if you do
+not use it; disabled tools are removed from every role list. For another configured worker as reviewer
+or human-only review, see [Reviewing without Claude](../README.md#reviewing-without-claude).
+Automatic review tries Claude; a judge role pin does not replace that dispatch. Without a runnable
+reviewer, a successful `run-job` returns a committed job with review pending instead of waiting.
+
 ```sh
 llm-router setup              # interactive; writes <config dir>/setup.json (backed up first)
 llm-router setup --dry-run    # detect and smoke-test, but write nothing
