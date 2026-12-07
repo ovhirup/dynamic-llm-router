@@ -52,6 +52,19 @@ def failure_reason(stderr, stdout='', limit=300):
     return None
 
 
+def grok_build_error(stdout, private_terms=()):
+    """Last top-level Grok error; failed tool calls can be recovered within the same run."""
+    fatal_lines = []
+    for line in (stdout or '').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('type') == 'error':
+            fatal_lines.append(line)
+    return worker_events.last_error('grok-build', '\n'.join(fatal_lines), private_terms)
+
+
 def stderr_tail(stderr, stdout='', limit=2000):
     """Redacted last `limit` chars of a failed worker's stderr (stdout tail when stderr is empty), or None.
 
@@ -991,9 +1004,11 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                           quota_error=quota, elapsed_seconds=result['elapsed_seconds'],
                           stalled=result.get('stalled', False))
             if not record['ok']:
-                # codex --json reports errors as JSONL events on stdout, not as stderr lines.
+                # Structured worker errors arrive on stdout. Grok tool failures are recoverable.
                 reason = ((worker_events.last_error(name, result.get('stdout', ''), private_terms(policy))
                            if name == 'codex' else None) or
+                          (grok_build_error(result.get('stdout', ''), private_terms(policy))
+                           if name == 'grok-build' else None) or
                           failure_reason(result.get('stderr', ''), result.get('stdout', '')) or
                           'no output captured')
                 record.update(failure_reason=reason, error=reason)

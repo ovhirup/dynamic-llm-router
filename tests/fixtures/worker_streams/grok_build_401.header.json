@@ -1,0 +1,11 @@
+{
+  "worker": "grok-build",
+  "recorded_success_fixture": "grok.jsonl",
+  "recorded_success_provenance": "grok.header.json",
+  "synthetic_error_fixtures": [
+    "grok_build_error_401.jsonl",
+    "grok_build_tool_failure_401.jsonl"
+  ],
+  "origin": "Error traces are synthetic, using the text, tool_call_update, usage and end event shapes from the recorded stream and the top-level error schema supported by the real parser. They are not live CLI captures.",
+  "privacy": "Synthetic messages and commands only; no credentials or account names. No network needed for replay."
+}
