@@ -66,6 +66,23 @@ class TaskTemplateTests(unittest.TestCase):
                 definition_of_verified='   ',
             )
 
+    def test_placeholder_text_in_a_field_is_copied_not_expanded(self):
+        text = jd.render_task_file(
+            title='Explain __BODY__',
+            body='Mentions __TITLE__ and __EXPECTED_OUTCOME__.',
+            definition_of_verified='The note file exists.',
+        )
+        self.assertIn('# Explain __BODY__\n', text)
+        self.assertIn('Mentions __TITLE__ and __EXPECTED_OUTCOME__.', text)
+
+    def test_failed_write_leaves_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'new-task.md'
+            with self.assertRaises(UnicodeEncodeError):
+                jd.write_task_file(path, title='Add a note', body='bad \ud800 text',
+                                   definition_of_verified='The note file exists.')
+            self.assertFalse(path.exists())
+
     def test_existing_tasks_are_not_rewritten(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

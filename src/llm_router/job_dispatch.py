@@ -229,19 +229,16 @@ def task_file_template():
     return (Path(__file__).resolve().parent / 'templates' / TASK_FILE_TEMPLATE).read_text(encoding='utf-8')
 
 
-def _task_field(value, label):
-    text = security.redact(str(value or '')).strip()
-    if any(token in text for token in _TASK_PLACEHOLDERS):
-        raise Refused(f'{label} must not contain a template placeholder')
-    return text
+def _task_field(value):
+    return security.redact(str(value or '')).strip()
 
 
 def _allowed_path_block(allowed_paths):
     if not allowed_paths:
-        return '(none declared)'
+        return '(none declared here; any paths listed above still apply)'
     lines = []
     for item in allowed_paths:
-        path = _task_field(item, 'allowed path')
+        path = _task_field(item)
         if not path or any(char in path for char in '\n\r'):
             raise Refused('invalid allowed path for a new task file')
         lines.append(f'- {path}')
@@ -250,24 +247,24 @@ def _allowed_path_block(allowed_paths):
 
 def render_task_file(title, body, definition_of_verified, expected_outcome=None, allowed_paths=None):
     """Fill the task-file template. Does not read or write an existing task file."""
-    heading = _task_field(title, 'title')
-    verified = _task_field(definition_of_verified, 'definition of verified')
+    heading = _task_field(title)
+    verified = _task_field(definition_of_verified)
     if not heading:
         raise Refused('task title is required')
     if not verified:
         raise Refused('Definition of verified is required')
     fields = {
         '__TITLE__': heading,
-        '__BODY__': _task_field(body, 'body'),
+        '__BODY__': _task_field(body),
         '__ALLOWED_PATHS__': _allowed_path_block(allowed_paths),
         '__DEFINITION_OF_VERIFIED__': verified,
-        '__EXPECTED_OUTCOME__': _task_field(expected_outcome, 'expected outcome'),
+        '__EXPECTED_OUTCOME__': _task_field(expected_outcome),
     }
     text = task_file_template()
-    for token, value in fields.items():
-        if text.count(token) != 1:
-            raise Refused('task file template is missing a placeholder')
-        text = text.replace(token, value)
+    if any(text.count(token) != 1 for token in _TASK_PLACEHOLDERS):
+        raise Refused('task file template is missing a placeholder')
+    # One pass: issue, log or comment text that mentions a placeholder is copied as is, never expanded.
+    text = re.sub('|'.join(_TASK_PLACEHOLDERS), lambda match: fields[match.group(0)], text)
     for name in (REQUIRED_TASK_SECTION, OPTIONAL_TASK_SECTION):
         if f'## {name}' not in text:
             raise Refused(f'task file template is missing {name}')
@@ -288,8 +285,12 @@ def write_task_file(path, title, body, definition_of_verified, expected_outcome=
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise Refused('refusing to rewrite an existing task file') from None
-    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-        handle.write(text)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+    except BaseException:
+        destination.unlink(missing_ok=True)  # a partial file would block every later attempt
+        raise
     return destination
 
 
