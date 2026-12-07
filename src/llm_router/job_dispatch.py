@@ -123,6 +123,7 @@ def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=N
         if verdict == 'reject':
             job['ok'] = False
             job['status'] = 'review_rejected'
+        _validate_job_result(job)
         path.write_text(json.dumps(job, indent=2))
     return job
 
@@ -367,6 +368,78 @@ def run_tests(policy, cwd, command, timeout, log_path, runner=td.run_bounded, *,
     return {'status': status, 'command': security.redact(command), 'returncode': result['returncode'],
             'elapsed_seconds': result['elapsed_seconds'], 'log': str(log_path),
             'tail': output[-policy['run_job'].get('test_output_tail_chars', 4000):]}
+
+
+def _record_check_result(summary, result, label):
+    """Reuse the router's captured command evidence, including failed and baseline runs."""
+    if not result.get('command'):
+        return
+    evidence = summary['evidence']
+    evidence['commands'].append(result['command'])
+    evidence['exit_codes'].append(result.get('returncode'))
+    evidence['output_tail'].append(result.get('tail'))
+    summary['check_gaps'].append(
+        f'{label}: covers the checks exercised by {result["command"]!r} '
+        f'({result.get("status")}); does not establish coverage beyond that command.')
+
+
+def _validate_job_result(job):
+    """An incomplete result cannot claim success, including after a review snapshot merge."""
+    errors = []
+    for field in ('decisions', 'check_gaps'):
+        value = job.get(field)
+        if not (isinstance(value, list) and value
+                and all(isinstance(line, str) and line.strip() for line in value)):
+            errors.append(f'{field} requires nonempty lines')
+    evidence = job.get('evidence')
+    if not isinstance(evidence, dict):
+        errors.append('evidence requires commands, exit_codes and output_tail')
+    else:
+        fields = [evidence.get(key) for key in ('commands', 'exit_codes', 'output_tail')]
+        if not all(isinstance(value, list) for value in fields):
+            errors.append('evidence requires command, exit code and output tail lists')
+        else:
+            commands, codes, tails = fields
+            if (len(commands) != len(codes) or len(commands) != len(tails)
+                    or not all(isinstance(command, str) and command.strip() for command in commands)
+                    or not all(type(code) is int for code in codes)
+                    or not all(isinstance(tail, str) for tail in tails)):
+                errors.append('evidence requires matching commands, integer exit codes and output tails')
+            if job.get('ok') and job.get('test_command') and not commands:
+                errors.append('evidence missing for the test command')
+            if isinstance(job.get('check_gaps'), list) and len(job['check_gaps']) < len(commands):
+                errors.append('check_gaps requires a line per command')
+    if errors:
+        job['result_errors'] = errors
+        if job.get('ok'):
+            job.update(ok=False, status='incomplete_result')
+    else:
+        job.pop('result_errors', None)
+    return job
+
+
+def _write_job_report(policy, summary):
+    """Keep the existing vault report and its scrubber, placing evidence before its summary."""
+    path = brain.write_job_outcome(policy, summary)
+    if path is None:
+        return None
+    scrub = brain._scrubber(policy)
+    evidence = summary.get('evidence') or {}
+    lines = ['## Evidence', '']
+    for command, code, tail in zip(evidence.get('commands', []), evidence.get('exit_codes', []),
+                                   evidence.get('output_tail', [])):
+        lines += ['Command:', '', *('    ' + line for line in command.splitlines()), '',
+                  f'Exit code: {code}', '', 'Output tail:', '',
+                  *('    ' + line for line in tail.splitlines()), '']
+    if not evidence.get('commands'):
+        lines += ['No check commands ran.', '']
+    for heading, field in (('Decisions', 'decisions'), ('Check gaps', 'check_gaps')):
+        lines += [f'## {heading}', '']
+        lines += [f'- {line}' for line in summary.get(field) or []] or ['- incomplete']
+        lines.append('')
+    text = path.read_text()
+    path.write_text(text.replace('## Summary\n', scrub('\n'.join(lines)) + '\n## Summary\n', 1))
+    return path
 
 
 def _is_bytecode_cache(path):
@@ -653,6 +726,15 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                'orchestrator': detected_orch['orchestrator'], 'orchestrator_reason': detected_orch['reason'],
                'started_at': started.isoformat(timespec='seconds'), 'finished_at': None,
                'ok': False, 'status': None, 'commit': None, 'diff_stat': '', 'tests': [],
+               'decisions': [
+                   f'Base: {base_ref!r} ' + ('explicitly requested.' if base else 'chosen by default.'),
+                   'Branch: ' + ('explicitly requested.' if requested_branch else 'router-generated by default.'),
+                   'Scope: ' + (f'limited to {scope!r}.' if scope else 'no allowed paths declared; existing scope policy applies.'),
+                   'Publishing: push, merge and PR creation are out of scope for run-job.',
+                   'Cleanup: ' + ('keep on success and prune on failure by default.' if keep is None
+                                  else 'explicitly keep the worktree.' if keep else 'explicitly prune the worktree.'),
+               ],
+               'check_gaps': [], 'evidence': {'commands': [], 'exit_codes': [], 'output_tail': []},
                'test_command': None, 'test_command_source': None, 'allow_no_tests': allow_no_tests,
                'tests_status': None, 'leak_check': None, 'blocked_by_leak_check': False, 'triage': None,
                'allowed_paths': scope, 'diff_scope': None,
@@ -700,6 +782,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 test_source = 'auto' if test_cmd else None
             summary['test_command'] = security.redact(test_cmd) if test_cmd else None
             summary['test_command_source'] = test_source
+            summary['decisions'].append(
+                f'Tests: command from {test_source or "none"}; explicit no-tests opt-in is {allow_no_tests}.')
             if test_cmd or allow_no_tests:
                 inner = NativeOrchestrator() if adapter is None else adapter
                 phase_runner = inner if isinstance(inner, TracingOrchestrator) else TracingOrchestrator(
@@ -730,6 +814,21 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             if after != before:
                 summary['ok'] = False
                 summary['warnings'].append('main checkout state changed during the job: review it')
+    for field, label, covers, gap in (
+            ('leak_check', 'Leak check', 'configured leak rules on the scanned changes', 'prove absence of every possible secret'),
+            ('diff_scope', 'Scope check', 'changed paths against declared allowed paths', 'verify behavior'),
+            ('stackwich', 'Stackwich', 'the required worker report and router verification', 'replace independent review'),
+            ('fail_first', 'Fail-first', 'the reproducer against base and changed product code', 'cover unrelated regressions')):
+        check = summary.get(field) or {}
+        if check and check.get('status') not in ('disabled', 'pending'):
+            summary['check_gaps'].append(
+                f'{label}: covers {covers} ({check.get("status")}); does not {gap}.')
+    summary['check_gaps'].append(
+        'Main checkout: covers HEAD, branch and worktree status before and after the job; '
+        'does not inspect other repositories or external services.')
+    if not summary['evidence']['commands']:
+        summary['check_gaps'].append('Tests: no check command ran; does not establish tested behavior.')
+    _validate_job_result(summary)
     if not summary['ok']:
         cause = td.failure_fields(summary['attempts'])
         for key in ('failure_reason', 'stderr_tail', 'error'):
@@ -772,7 +871,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                                    f'{security.redact(str(error))[:200]}')
     summary = _store_job(policy, summary)
     try:  # the vault note is a by-product: never fail the job over it
-        note_path = brain.write_job_outcome(policy, summary)
+        note_path = _write_job_report(policy, summary)
     except OSError as error:
         note_path = None
         summary['warnings'].append(f'vault note not written: {security.redact(str(error))[:200]}')
@@ -1055,6 +1154,11 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
             triage_info=triage_info or summary.get('triage'))
         summary['handoffs'].append({'path': str(path), 'worker': worker, 'source': note.get('source'),
                                     'switch_reason': reason})
+        if note.get('source') == 'worker':
+            for line in (note.get('sections', {}).get('Decisions') or '').splitlines():
+                decision = f'{worker}: {line.strip()}'
+                if line.strip() and decision not in summary['decisions']:
+                    summary['decisions'].append(decision)
         return note
 
     def hop(record, next_worker):
@@ -1305,8 +1409,11 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
                         run_tests, pol, cwd, cmd, tout, lpath, test_runner),
                     _git,
                 )
+                if ff_check.get('base_tests'):
+                    _record_check_result(summary, ff_check['base_tests'], f'Baseline tests {cycle}')
             tests = adapter.test(run_tests, policy, worktree, test_cmd, test_timeout,
                                  out_dir / f'{stamp}-a{cycle}-tests.log', test_runner)
+            _record_check_result(summary, tests, f'Tests {cycle}')
             tests['source'] = summary.get('test_command_source')
             test_artifacts |= changed_paths(worktree) - worker_paths - {stackwich.REPORT_PATH}
             if ff_check is not None:
@@ -1517,6 +1624,7 @@ def _store_job(policy, job):
             job['review'] = current['review']
             job['ok'] = current['ok']
             job['status'] = current['status']
+        _validate_job_result(job)
         path.write_text(json.dumps(job, indent=2))
     return job
 
