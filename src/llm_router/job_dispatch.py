@@ -383,8 +383,102 @@ def _record_check_result(summary, result, label):
         f'({result.get("status")}); does not establish coverage beyond that command.')
 
 
+def _memory_proposals(value, warnings):
+    """Optional suggestions only: discard unsafe items without retaining their payloads.
+
+    Text and reason are each at most 500 characters on one line. This channel never
+    applies suggestions to shared memory; a curator can consume the job result later.
+    """
+    if not isinstance(value, list):
+        warnings.append('memory_proposals dropped: expected a list')
+        return []
+    accepted = []
+    for index, item in enumerate(value):
+        error = None
+        if (not isinstance(item, dict) or set(item) - {'kind', 'text', 'reason'}
+                or item.get('kind') not in ('decision', 'open')):
+            error = 'expected kind decision or open, text, and optional reason'
+        else:
+            for field in ('text', 'reason'):
+                if field == 'reason' and field not in item:
+                    continue
+                line = item.get(field)
+                if (not isinstance(line, str) or len(line) > 500
+                        or (field == 'text' and not line.strip())
+                        or (isinstance(line, str) and any(
+                            char in line for char in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'))):
+                    error = f'{field} must be one line of at most 500 characters'
+                    break
+            if error is None and security.redact_obj(item) != item:
+                error = 'secret-shaped content redacted and rejected'
+        if error:
+            warnings.append(f'memory_proposals item {index + 1} dropped: {error}')
+            continue
+        accepted.append({key: value.strip() for key, value in item.items()})
+    return accepted
+
+
+def _normalize_memory_proposals(job):
+    job['memory_proposals'] = _memory_proposals(
+        job.get('memory_proposals', []), job.setdefault('warnings', []))
+
+
+def _warn_direct_memory_edits(summary, worktree, paths):
+    """Inspect both sides of complete diffs so removals and section renames count.
+
+    Context only establishes section boundaries; it never triggers a warning itself.
+    Fenced examples outside memory sections do not introduce memory headings.
+    """
+    def advance(line, state):
+        depth, fence = state
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
+        if fence:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence):
+                fence = None
+        elif marker:
+            fence = marker[1]
+        else:
+            heading = re.match(r'^(#{1,6})\s+(.+?)\s*#*\s*$', line)
+            if heading:
+                level, title = len(heading[1]), heading[2].casefold()
+                if title in ('decisions', 'open'):
+                    depth = min(depth, level) if depth else level
+                elif depth and level <= depth:
+                    depth = 0
+        return depth, fence
+
+    env = _isolated_git_env()
+    for path in sorted(paths):
+        if Path(path).name != 'AGENTS.md':
+            continue
+        options = ('--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=2147483647')
+        diff = _git(worktree, 'diff', *options, summary['base_sha'], '--', path, env=env).stdout
+        if not diff:  # An untracked AGENTS.md is absent from the normal diff.
+            diff = _git(worktree, 'diff', '--no-index', *options, '--', '/dev/null', path, env=env).stdout
+        old, new, in_hunk = (0, None), (0, None), False
+        for line in diff.splitlines():
+            if line.startswith('@@ '):
+                in_hunk = True
+                continue
+            if not in_hunk or not line or line[0] not in ' +-':
+                continue
+            prefix, text = line[0], line[1:]
+            if prefix in ' -':
+                old = advance(text, old)
+            if prefix in ' +':
+                new = advance(text, new)
+            if ((prefix == '-' and old[0])
+                    or (prefix == '+' and new[0])):
+                warning = (f'{path}: direct Decisions/Open edit; use memory_proposals '
+                           'in the job result for shared memory suggestions')
+                if warning not in summary['warnings']:
+                    summary['warnings'].append(warning)
+                break
+
+
 def _validate_job_result(job):
     """An incomplete result cannot claim success, including after a review snapshot merge."""
+    _normalize_memory_proposals(job)
     errors = []
     for field in ('decisions', 'check_gaps'):
         value = job.get(field)
@@ -420,6 +514,7 @@ def _validate_job_result(job):
 
 def _write_job_report(policy, summary):
     """Keep the existing vault report and its scrubber, placing evidence before its summary."""
+    _normalize_memory_proposals(summary)
     path = brain.write_job_outcome(policy, summary)
     if path is None:
         return None
@@ -437,6 +532,13 @@ def _write_job_report(policy, summary):
         lines += [f'## {heading}', '']
         lines += [f'- {line}' for line in summary.get(field) or []] or ['- incomplete']
         lines.append('')
+    lines += ['## Memory proposals', '']
+    for item in summary['memory_proposals']:
+        reason = f' (reason: {item["reason"]})' if item.get('reason') else ''
+        lines.append(f'- {item["kind"]}: {item["text"]}{reason}')
+    if not summary['memory_proposals']:
+        lines.append('- None proposed.')
+    lines.append('')
     text = path.read_text()
     path.write_text(text.replace('## Summary\n', scrub('\n'.join(lines)) + '\n## Summary\n', 1))
     return path
@@ -735,6 +837,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                                   else 'explicitly keep the worktree.' if keep else 'explicitly prune the worktree.'),
                ],
                'check_gaps': [], 'evidence': {'commands': [], 'exit_codes': [], 'output_tail': []},
+               'memory_proposals': [],
                'test_command': None, 'test_command_source': None, 'allow_no_tests': allow_no_tests,
                'tests_status': None, 'leak_check': None, 'blocked_by_leak_check': False, 'triage': None,
                'allowed_paths': scope, 'diff_scope': None,
@@ -1293,6 +1396,8 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
             return
         from . import allocation_dispatch
         allocation_dispatch.merge_result(summary, result)
+        summary['memory_proposals'].extend(_memory_proposals(
+            result.get('memory_proposals', []), summary['warnings']))
         if result.get('status') == 'handoff_to_orchestrator':
             # Every worker is out: the job goes back to the orchestrator, not refused.
             summary.update(status='handoff_to_orchestrator', task_file=result.get('task_file'),
@@ -1350,6 +1455,7 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
             return
         remove_bytecode_caches(worktree)
         worker_paths = changed_paths(worktree) - test_artifacts
+        _warn_direct_memory_edits(summary, worktree, worker_paths)
         if required:
             worker_paths.discard(stackwich.REPORT_PATH)
         if nav_result is not None and 'context_navigator' in summary:
