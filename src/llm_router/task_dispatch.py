@@ -24,6 +24,7 @@ import time
 import urllib.request
 
 from . import claude_handoff, config, cooldown, security, stackwich, worker_events
+from . import handoff as handoff_note
 
 # Set by run_task around a worker invocation: run_bounded passes every output line to it as it arrives
 # (#288 live events). A context variable, so injected runners keep their signatures.
@@ -911,18 +912,36 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                     if name != 'claude':
                         break
                     final = claude_handoff.inspect(result['stdout'], result['stderr'], result['returncode'])
+                    # Router decisions for this call, saved in the run log next to its output.
+                    call_notes = logs[-1]['router_notes'] = []
+                    if final['open_items']:
+                        # Stays on this attempt when a later continuation closes the list.
+                        record['checklist_open'] = True
+                        marker = f'{name}: checklist_open'
+                        call_notes.append(marker)
+                        if marker not in summary['warnings']:
+                            summary['warnings'].append(marker)
                     # A configured failure signal ends the attempt here; a continuation must not hide it.
                     fail_regex = policy['run_task'].get('success', {}).get(name, {}).get('fail_regex')
+                    limit = claude_handoff.continuation_limit(policy['run_task'])
+                    # Name a repair only when this call's note fails validation for Switch reason.
+                    repair = handoff_note.note_missing_switch_reason(handoff_note.peek_worker_note(cwd))
                     if (result['timed_out'] or result['returncode'] != 0 or final['failure'] or
                             (fail_regex and re.search(fail_regex, result['stdout'] + result['stderr'])) or
                             not final['open_items'] or elapsed >= timeout or
-                            continuation >= claude_handoff.continuation_limit(policy['run_task'])):
+                            continuation >= limit):
                         break
                     continuation += 1
+                    detail = f'{name}: continuing ({continuation} of {limit})'
+                    if repair:
+                        detail += '; repair missing ## Switch reason'
+                    call_notes.append(detail)
+                    summary['warnings'].append(detail)
                     invocation_prompt = claude_handoff.build_prompt(
                         task, chosen_effort, timeout, elapsed=round(elapsed, 1),
                         prefix=policy['run_task']['prompt_prefix'], extra=hop_extra,
-                        tail=claude_tail, open_items=final['open_items'])
+                        tail=claude_tail, open_items=final['open_items'],
+                        repair_switch_reason=repair)
                 if prompt_error is None:
                     if name == 'claude':
                         record['continuations'] = continuation
@@ -954,9 +973,11 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                 break
             record['prompt_delivery'] = mode
             path.write_text(security.redact_lines('\n'.join(
-                '$ exit=%s timed_out=%s elapsed=%ss\n--- stdout\n%s\n--- stderr\n%s\n' % (
+                '$ exit=%s timed_out=%s elapsed=%ss\n--- stdout\n%s\n--- stderr\n%s\n%s' % (
                     item['returncode'], item['timed_out'], item['elapsed_seconds'],
-                    item['stdout'], item['stderr']) for item in logs)))
+                    item['stdout'], item['stderr'],
+                    '--- router\n%s\n' % '\n'.join(item['router_notes']) if item.get('router_notes') else '')
+                for item in logs)))
             # A timeout is not a quota error even if the transcript happens to contain quota words.
             quota = (bool(quota_error.search(result['stderr'] + result['stdout'][-4000:])) and
                      result['returncode'] != 0 and not result['timed_out'])
