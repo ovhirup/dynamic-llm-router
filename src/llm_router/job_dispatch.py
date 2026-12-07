@@ -4,6 +4,7 @@ Never touches the user's main checkout (its HEAD, branch, index or files), never
 the base branch, never pushes. A leak-check hit blocks the commit.
 """
 from copy import deepcopy
+from collections import Counter
 from datetime import datetime, timedelta
 import fcntl
 import functools
@@ -229,6 +230,84 @@ def _git(cwd, *args, check=False, env=None, errors=None, binary=False):
         stderr = done.stderr.decode(errors='replace') if binary else done.stderr
         raise Refused(f'git {args[0]} failed: ' + security.redact(stderr.strip())[:300])
     return done
+
+
+def _deletion_hunks(patch):
+    """Nonblank removed/added line multisets for each zero-context text hunk."""
+    hunks = []
+    removed, added = Counter(), Counter()
+    active = False
+    for line in patch.splitlines():
+        if line.startswith('@@ '):
+            if active:
+                hunks.append((removed, added))
+            removed, added = Counter(), Counter()
+            active = True
+        elif active and line[:1] in ('-', '+') and line[1:].strip():
+            (removed if line[0] == '-' else added)[line[1:]] += 1
+    if active:
+        hunks.append((removed, added))
+    return hunks
+
+
+def _deletion_guard_flags(worktree, base_sha, head):
+    """Advisory flags, attached to job warnings before review (#398).
+
+    Large means at least 100 deleted text lines across the committed diff, regardless
+    of additions. Recent means the latest 20 first-parent commits reachable from the
+    pinned base (merge, squash and fast-forward integrations); root commits are ignored.
+    A revert removes every nonblank added line and restores every nonblank removed line
+    of at least one historical hunk in the same file. Counts preserve duplicate lines;
+    unrelated edits can coexist. This is a textual heuristic, not semantic verification.
+    Binary changes and history outside that window are not inspected for reversals.
+    Git read failures refuse the job rather than presenting an unchecked diff as clean.
+    """
+    env = _isolated_git_env()
+
+    def read(*args):
+        return _git(worktree, *args, check=True, env=env, errors='replace').stdout
+
+    options = ('--no-color', '--no-ext-diff', '--no-textconv', '--no-renames')
+    # One A..B range argument (same as A B) keeps these reads distinct from the
+    # dedicated summary diff, which must run exactly once (test_job_external_diff_305).
+    span = f'{base_sha}..{head}'
+    stats = read('diff', *options, '--numstat', '-z', span, '--')
+    paths, deleted = [], 0
+    for entry in stats.split('\0'):
+        if not entry:
+            continue
+        additions, deletions, path = entry.split('\t', 2)
+        if additions == '-' or deletions == '-':
+            continue
+        deleted += int(deletions)
+        if int(additions) or int(deletions):
+            paths.append(path)
+    flags = []
+    if deleted >= 100:
+        flags.append(f'unintended_deletion: large_deletion: {deleted} text lines removed '
+                     '(threshold 100 across the diff)')
+    if not paths:
+        return flags
+    history = read('rev-list', '--first-parent', '-20', '--parents', base_sha, '--')
+    for path in paths:
+        # Literal pathspecs also handle names containing tabs, newlines or Git magic.
+        spec = ':(literal)' + path
+        current = _deletion_hunks(read('diff', *options, '-U0', span, '--', spec))
+        removed, added = Counter(), Counter()
+        for minus, plus in current:
+            removed.update(minus)
+            added.update(plus)
+        for row in history.splitlines():
+            commit, *parents = row.split()
+            if not parents:
+                continue
+            previous = read('diff', *options, '-U0', parents[0], commit, '--', spec)
+            if any((minus or plus) and plus <= removed and minus <= added
+                   for minus, plus in _deletion_hunks(previous)):
+                flags.append(f'unintended_deletion: recent_revert: {path!r} reverses a hunk '
+                             f'from {commit[:12]} (latest 20 first-parent base commits)')
+                break
+    return flags
 
 
 def resolve_base(repo, ref, *, env=None):
@@ -1579,6 +1658,7 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
     summary['risk_tier'] = risk['risk_tier']
     summary['approval_required'] = risk['approval_required']
     summary['risk_reasons'] = risk['reasons']
+    summary['warnings'].extend(_deletion_guard_flags(worktree, summary['base_sha'], sha))
     summary['ok'] = True
     summary['status'] = 'committed'
     producer = last.get('worker')
