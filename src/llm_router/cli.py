@@ -145,6 +145,8 @@ def build_parser():
     unit_create.add_argument('--units-file', required=True,
                              help='unit list (one worker per unit in `workers`) or {"units": [...], "assign": {...}}')
     unit_create.add_argument('--base', default='HEAD')
+    unit_create.add_argument('--role', choices=('planner', 'coder', 'searcher', 'judge', 'advisor'),
+                             default=None, help='pin every unit to this role in the worktree manifests')
     unit_list = unit_cmds.add_parser('list', help='List unit batches')
     unit_list.add_argument('--repo')
     unit_remove = unit_cmds.add_parser('remove', help='Remove a batch: worktrees, and branches with no commits')
@@ -896,7 +898,13 @@ def main(argv=None, *, policy=None):
             elif args.units_command == 'queue-status':
                 result = merge_queue.queue_status(args.batch, policy=policy)
             elif args.units_command == 'create':
+                from . import task_dag
                 units, assignment = uw.load_units_file(args.units_file)
+                if args.role is not None:
+                    try:
+                        units = task_dag.parse_units([dict(unit, role=args.role) for unit in units])
+                    except task_dag.DagError as error:
+                        raise uw.Refused(f'bad units: {error}')
                 result = uw.create_batch(args.repo, units, assignment, base=args.base, policy=policy)
             elif args.units_command == 'run':
                 from . import wave_runner
