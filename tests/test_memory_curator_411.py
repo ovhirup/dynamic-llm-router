@@ -157,6 +157,34 @@ class MemoryCuratorTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.agents.read_text(), self.original)
 
+    def test_existing_settled_open_lines_move_with_empty_or_unrelated_proposals(self):
+        settled = self.original.replace(
+            '## Decisions\n\n',
+            '## Decisions\n\n- 2026-12-01: Use local fixtures.\n')
+        text = settled.replace(
+            '## Open\n\n',
+            '## Open\n\n- 2026-12-03: REQUIRE independent review.\n'
+            '- 2026-12-04: use LOCAL fixtures.\n')
+        for proposals in ([], [{'kind': 'open', 'text': 'Pick a release date.'}]):
+            with self.subTest(proposals=proposals):
+                self.agents.write_text(text)
+                before = self.agents.read_bytes()
+                code, out, err = self.command(proposals)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.agents.read_bytes(), before)
+                self.assertIn('-- 2026-12-03: REQUIRE independent review.\n', out)
+                self.assertIn('-- 2026-12-04: use LOCAL fixtures.\n', out)
+                self.assertIn('move', err)
+                self.assertIn('Open', err)
+                self.assertIn('Decisions', err)
+                code, out, err = self.command(proposals, apply=True)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.agents.read_text(), settled)
+                code, out, err = self.command(proposals, apply=True)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, '')
+                self.assertEqual(self.agents.read_text(), settled)
+
     def test_open_cannot_duplicate_decision_even_in_same_batch(self):
         for proposals in (
             [{'kind': 'open', 'text': 'Keep fixtures local.'},
