@@ -333,9 +333,18 @@ def check(policy, repo, base=None, review=False):
     result = {'ok': False, 'tests': None, 'leak_check': None, 'review': None}
     try:
         repo = Path(repo).expanduser().resolve()
-        git_vars = set(jobs._git(repo, 'rev-parse', '--local-env-vars', check=True).stdout.splitlines())
-        if review and git_vars.intersection(os.environ):
-            raise jobs.Refused('clear repository-local Git environment variables before using --review')
+        # Discover names without applying the caller's config or location overrides.
+        # Git's list includes GIT_CONFIG_COUNT but omits numbered keys and values.
+        git_vars = set(jobs._git(repo, 'rev-parse', '--local-env-vars', check=True,
+                                 env=jobs._isolated_git_env()).stdout.splitlines())
+        if review:
+            offending = sorted(name for name in os.environ
+                               if name in git_vars or name.startswith('GIT_CONFIG_'))
+            if offending:
+                raise jobs.Refused(
+                    'clear repository-local Git environment variables before using --review '
+                    '(location variables such as GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, '
+                    'and GIT_CONFIG_* overrides): ' + ', '.join(offending))
         env = {key: value for key, value in os.environ.items() if key not in git_vars}
         env.update(GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='file')
         leak_env = jobs._isolated_git_env(env)
