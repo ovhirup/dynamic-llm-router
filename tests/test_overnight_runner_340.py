@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from llm_router import cli, overnight_runner
+from llm_router import cli, job_dispatch, overnight_runner
 
 REPO = 'example-owner/example-repo'
 REPO_PATH = '/nonexistent/example-repo'
@@ -153,6 +153,23 @@ class JobCommandTests(unittest.TestCase):
         flat = [arg for call in runner.calls + starter.started for arg in call]
         for forbidden in ('push', 'merge', 'approve', '--worker'):
             self.assertNotIn(forbidden, flat)
+
+    def test_task_file_uses_the_template_and_a_later_wave_can_reuse_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for wording in ('First text.', 'Second text.'):
+                body = f'{wording}\n\n## Allowed paths\n- src/a.py'
+                runner = FakeRunner(preflight=preflight_json(claude=True), board=[board_item(65, body=body)])
+                starter = FakeStarter()
+                overnight_runner.run_wave(repo_paths={REPO: REPO_PATH}, tasks_dir=tmp, run=runner,
+                                          start=starter, dry_run=False)
+                self.assertEqual(len(starter.started), 1)
+                text = Path(starter.started[0][5]).read_text(encoding='utf-8')
+                self.assertTrue(text.startswith('# Item 65 (Related: #65)\n'), text)
+                self.assertIn(body, text)
+                verified = text.split('## Definition of verified', 1)[1].split('## Expected outcome', 1)
+                self.assertEqual(len(verified), 2)
+                self.assertIn('Every done-check in issue #65 is met', verified[0])
+                self.assertEqual(job_dispatch.parse_allowed_paths(text), ['src/a.py'])
 
     def test_dry_run_starts_nothing_and_writes_nothing(self):
         runner = FakeRunner(preflight=preflight_json(claude=True), board=[board_item(63)])
