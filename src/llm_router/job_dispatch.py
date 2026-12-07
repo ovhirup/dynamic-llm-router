@@ -212,6 +212,87 @@ def out_of_scope(paths, scope):
     return sorted(p for p in paths if not any(s == p or task_dag._covers(s, p) for s in scope))
 
 
+TASK_FILE_TEMPLATE = 'task_file.md'
+REQUIRED_TASK_SECTION = 'Definition of verified'
+OPTIONAL_TASK_SECTION = 'Expected outcome'
+_TASK_PLACEHOLDERS = (
+    '__TITLE__',
+    '__BODY__',
+    '__ALLOWED_PATHS__',
+    '__DEFINITION_OF_VERIFIED__',
+    '__EXPECTED_OUTCOME__',
+)
+
+
+def task_file_template():
+    """Packaged markdown skeleton used when DLR creates a new task file."""
+    return (Path(__file__).resolve().parent / 'templates' / TASK_FILE_TEMPLATE).read_text(encoding='utf-8')
+
+
+def _task_field(value, label):
+    text = security.redact(str(value or '')).strip()
+    if any(token in text for token in _TASK_PLACEHOLDERS):
+        raise Refused(f'{label} must not contain a template placeholder')
+    return text
+
+
+def _allowed_path_block(allowed_paths):
+    if not allowed_paths:
+        return '(none declared)'
+    lines = []
+    for item in allowed_paths:
+        path = _task_field(item, 'allowed path')
+        if not path or any(char in path for char in '\n\r'):
+            raise Refused('invalid allowed path for a new task file')
+        lines.append(f'- {path}')
+    return '\n'.join(lines)
+
+
+def render_task_file(title, body, definition_of_verified, expected_outcome=None, allowed_paths=None):
+    """Fill the task-file template. Does not read or write an existing task file."""
+    heading = _task_field(title, 'title')
+    verified = _task_field(definition_of_verified, 'definition of verified')
+    if not heading:
+        raise Refused('task title is required')
+    if not verified:
+        raise Refused('Definition of verified is required')
+    fields = {
+        '__TITLE__': heading,
+        '__BODY__': _task_field(body, 'body'),
+        '__ALLOWED_PATHS__': _allowed_path_block(allowed_paths),
+        '__DEFINITION_OF_VERIFIED__': verified,
+        '__EXPECTED_OUTCOME__': _task_field(expected_outcome, 'expected outcome'),
+    }
+    text = task_file_template()
+    for token, value in fields.items():
+        if text.count(token) != 1:
+            raise Refused('task file template is missing a placeholder')
+        text = text.replace(token, value)
+    for name in (REQUIRED_TASK_SECTION, OPTIONAL_TASK_SECTION):
+        if f'## {name}' not in text:
+            raise Refused(f'task file template is missing {name}')
+    if not text.endswith('\n'):
+        text += '\n'
+    return text
+
+
+def write_task_file(path, title, body, definition_of_verified, expected_outcome=None, allowed_paths=None):
+    """Create one new task file from the template. Never replaces a file that already exists."""
+    destination = Path(path)
+    if destination.exists() or destination.is_symlink():
+        raise Refused('refusing to rewrite an existing task file')
+    text = render_task_file(title, body, definition_of_verified, expected_outcome=expected_outcome,
+                            allowed_paths=allowed_paths)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise Refused('refusing to rewrite an existing task file') from None
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    return destination
+
+
 def _isolated_git_env(env=None):
     """Git environment for leak scans and job-tree reads: no ambient config or attribute drivers."""
     isolated = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
