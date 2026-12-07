@@ -1,0 +1,5 @@
+# Docs hygiene baseline (#359): public docs allowed to keep a home-directory path for now.
+# One entry per line: the file path, a vertical bar, then a one-line reason.
+# This list only shrinks. The check fails on an entry whose file no longer offends, on an entry
+# without a reason, and when the count exceeds the ceiling recorded in tests/test_docs_hygiene_359.py.
+# No entries: every known offender was fixed or moved to docs/maintainer/.

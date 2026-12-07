@@ -14,12 +14,12 @@ Keep this procedure under one page. DLR's **never-idle rule** guarantees a job i
    - If meters are stale rather than exhausted, refresh once: `llm-router quota refresh --once`.
    - If a worker is between `70%` and `85%` (or in the last 24h before reset when the week-curve reserve releases to `95%`), dispatch small wording tasks with `--size draft`.
 
-2. **Route `mechanical` and `draft` work to local models (M4, 16 GB RAM):**
-   - Ensure Ollama (`ollama list` showing `qwen2.5-coder:14b`) or Nativ (`/v1/models`) is running.
+2. **Route `mechanical` and `draft` work to local models (example machine: 16 GB RAM):**
+   - Ensure Ollama (`ollama list` showing `qwen2.5-coder:14b`, Linux or macOS) or Nativ (`/v1/models`, macOS only, Apple Silicon) is running.
    - Only **one** `>=14B` local model runs at a time (`concurrency: 1`) so RAM stays within 16 GB.
    - Dispatch with `--class mechanical` or `--class draft --size draft`:
      ```bash
-     llm-router run-job --repo ~/dev/<repo> --task-file task.md --class mechanical
+     llm-router run-job --repo /path/to/<repo> --task-file task.md --class mechanical
      ```
 
 3. **Hand off `feature`, `bugfix`, and `review` work to Grok Bot (or the active orchestrator):**
@@ -35,4 +35,4 @@ Keep this procedure under one page. DLR's **never-idle rule** guarantees a job i
 | **Grok Build (SuperGrok)** | 7-day rolling window (week-curve paced; 95% floor in last 24h) | `grok dashboard` -> `/usage` |
 | **Grok Bot (orchestrator)** | Weekly pool; resets **Saturdays 10:49 IST** | Settings -> Usage & Billing (`python -m llm_router.meters set grok-bot ...`) |
 | **Cursor Pro** | Monthly billing cycle (1st of month; on-demand cap = $0) | Cursor Settings -> Usage (`cursor-agent` `/usage`) |
-| **Local (`aider-ollama` / `nativ`)** | No token quota (16 GB RAM ceiling, concurrency = 1) | `ollama ps` / `curl http://127.0.0.1:8080/v1/models` |
+| **Local (`aider-ollama` / `nativ`)** | No token quota (example 16 GB RAM ceiling, concurrency 1; Nativ is macOS only) | `ollama ps` / `curl http://127.0.0.1:8080/v1/models` |
