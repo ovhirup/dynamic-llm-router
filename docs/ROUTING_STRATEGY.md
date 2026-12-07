@@ -44,6 +44,22 @@ Grok Bot is the orchestrator: it classifies and splits tasks, dispatches, review
 - Jobs are decomposed into a task DAG of independent units with explicit file scopes (#36). Units run in separate worktrees and are merged by the orchestrator.
 - Task class to worker matching: feature/bugfix go to strong workers; mechanical work goes to Codex, Cursor or local; drafts go to local; review goes to Grok Bot or Claude. A `design` class with design plugins comes later (#90).
 - A worker that is ahead of its weekly pace drops a rank rather than being banned.
+- **Refill windows first (Related: #342, #339).** Set `allocation.reset_rule.name` to
+  `recommend_before_expiry` and `allocation.reset_rule.within_hours` to the desired
+  positive cutoff (for example, 6 hours). Selection and unit scheduling first
+  prefer an already eligible, capable worker with fresh required 5-hour, weekly
+  or monthly allowance remaining and a known reset inside that cutoff. The
+  earliest reset wins; equal deadlines retain the existing ranking. Selection
+  uses the merged provider and routed pool evidence, including reserve gates.
+  Scheduler ties use its existing capability, headroom and pace score. This
+  explicit priority takes precedence over soft role-fit and pacing preferences,
+  while role exclusions, capability exclusions, thresholds and reserves remain
+  gates. Primary/session windows count as 5-hour allowances; included/auto/api
+  windows count as monthly. Missing reset times and unknown window kinds earn no
+  refill priority. A passed reset requires new evidence, never an assumed refill.
+  Without the rule, or when no window qualifies, existing ordering is preserved;
+  other workers retain their relative order. Grok Bot remains the serial fallback.
+  This uses fresh headroom and reset deadlines, not a guessed consumption rate.
 - **Grok Bot is not in the parallel pool.** Only the workers (Claude, Codex, Grok Build, Cursor, local) are dispatched in parallel. Grok Bot orchestrates, merges and reviews, and is selected as a worker for a unit only when no worker is both capable of that unit and has enough tokens left. When several units have no eligible worker, Grok Bot takes them one at a time.
 
 ```mermaid
