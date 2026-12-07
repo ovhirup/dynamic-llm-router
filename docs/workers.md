@@ -6,12 +6,17 @@ Flags must be checked against your installed CLI version before use.
 
 ## 1. Per-worker reference (meter source, cap, and class rank)
 
-Default fallback order when the preferred worker is out of quota:
+There is no default order: `worker_order` is empty until you set it (see the README's minimal config).
+One example order, used by the maintainer, is
 **Claude > Codex > Grok Build > Cursor > local (`nativ` / `aider-ollama`)**, with **Grok Bot** as the last-resort orchestrator fallback.
+
+Claude has no supported meter today. Its experimental `/usage` reader (`llm_router.observers.claude:observe`)
+is off by default and its screen layout is unverified, so list `claude` in `unmetered_workers` to route to
+it (unpaced). A worker whose CLI is not installed reports `not installed (command '<name>' not found)`.
 
 | Worker | Meter source | Default cap (`usage_threshold_percent`) | Concurrency cap | Class ranks (`feature` / `bugfix` / `review` / `mechanical` / `draft`) |
 |---|---|---|---|---|
-| `claude` | Claude Code `/usage` on personal Pro account (`llm_router.observers.claude:observe`) | 85% (session & weekly; 5h < 80%) | 2–3 | 1st `feature`, 1st `bugfix`, 2nd `review`, 3rd `draft` |
+| `claude` | None supported today (experimental Claude Code `/usage` reader, off; use `unmetered_workers`) | 85% if the experimental reader is enabled (session & weekly; 5h < 80%) | 2–3 | 1st `feature`, 1st `bugfix`, 2nd `review`, 3rd `draft` |
 | `codex` | ChatGPT Plus `codex app-server` `account/rateLimits/read` (`llm_router.observers.codex:observe`) | 85% (`primary` & `weekly`) | 2 | 4th `feature`, 3rd `bugfix`, 4th `review`, 2nd `mechanical` |
 | `grok-build` | SuperGrok `grok dashboard` `/usage` + week-curve pacing (`llm_router.observers.grok_build:observe`) | 85% weekly (week-curve paced; 95% in last 24h) | 2 | 2nd `feature`, 2nd `bugfix`, 3rd `review`, 1st `mechanical` |
 | `cursor` | Cursor Pro `cursor-agent` `/usage` (`llm_router.observers.cursor:observe`, `consult: "fallback"`) | 85% monthly (on-demand = $0) | 2 | 3rd `feature`, 4th `bugfix`, 3rd `mechanical` |

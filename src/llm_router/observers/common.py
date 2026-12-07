@@ -12,6 +12,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -30,6 +31,32 @@ def unknown(reason, **extra):
     """The single 'no usable reading' shape: selection treats it as ineligible, never as a guess."""
     return {'evidence': None, 'status': 'unknown', 'reason': reason, 'cli_version': None,
             'version_warning': None, **extra}
+
+
+NOT_INSTALLED_PREFIX = 'not installed ('
+
+
+def not_installed_reason(command):
+    """Plain reason for a meter whose CLI is missing: `not installed (command 'claude' not found)`."""
+    return f"{NOT_INSTALLED_PREFIX}command {os.path.basename(str(command)) or str(command)!r} not found)"
+
+
+def is_not_installed(reason):
+    return isinstance(reason, str) and reason.startswith(NOT_INSTALLED_PREFIX)
+
+
+def command_missing(path):
+    """True when `path` (a configured path or a bare name) is not an executable we can start."""
+    text = str(path or '')
+    if not text:
+        return True
+    if os.sep in text:
+        return not (os.path.isfile(text) and os.access(text, os.X_OK))
+    return shutil.which(text) is None
+
+
+def not_installed(command, **extra):
+    return unknown(not_installed_reason(command), **extra)
 
 
 def screen_text(raw):
