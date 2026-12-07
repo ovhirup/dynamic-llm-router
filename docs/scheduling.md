@@ -5,6 +5,18 @@
 alerts. It holds a lock, so overlapping runs are harmless. Run it every `quota_refresh.agent_period_seconds`
 (default 5 min). Without a scheduler the router still works: `select`/`run-task` read a stale meter live once.
 
+Only enabled collectors are refreshed. See the per-collector defaults in
+[observers](observers.md#enablement-and-defaults-matrix).
+
+## Quota refresh is not burn-down history
+
+This schedule keeps routing meters fresh. It does not collect history. Each pass replaces a meter's cached
+reading and appends nothing to the burn-down series. There is currently **no automatic burn-down snapshot** at
+any cadence. `burn_down.record_snapshot` exists, but it has no production caller, so `llm-router usage` reports
+an unknown burn rate until history recording is wired in. That is a follow-up in
+[burn-down gaps](burn-down-gaps-128.md) (#128). Do not shorten `quota_refresh.interval_seconds` expecting a finer
+burn-down. It only makes more meter reads.
+
 ## macOS (LaunchAgent)
 
 ```bash
