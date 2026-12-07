@@ -58,6 +58,16 @@ until you set it. With a setup profile, the budget-aware allocation from [#208](
 orders your chosen candidates from their live budgets; your choices only say which tools are
 candidates, plus any pins you explicitly add.
 
+## Install route and the `llm-router` name clash (Related: #361)
+
+The supported install today is from the repository URL: a clone with `python -m pip install -e .`,
+or `pipx install git+https://github.com/ovhirup/dynamic-llm-router`. DLR is not published on PyPI.
+A different project named `llm-router` exists on PyPI; installing both into one environment makes
+the two `llm-router` commands overwrite each other and can overwrite the same `llm_router` modules.
+**Remedy:** keep the two projects in **separate virtual environments** (or install DLR with **pipx**).
+In DLR's own environment, use the **`dlr`** command for this CLI (for example `dlr setup` instead
+of `llm-router setup`).
+
 ## Run the wizard
 
 For Linux or CPU-only machines, start with [Local models on Linux](workers.md#local-models-on-linux).
