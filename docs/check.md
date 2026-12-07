@@ -45,6 +45,12 @@ existing approve or reject verdict.
 Use `--json` to get a single result object on stdout. Leak findings identify
 their file and rule without including the matching value.
 
+When tests fail or time out, `tests.output_tail` contains the end of the test
+log's output, limited to the last 80 lines and 8,000 bytes. Credential-shaped
+values are redacted and configured private terms are masked. The same tail is
+shown in human-readable output on failure. Passing and absent tests do not add
+this field. The tail is read before the disposable check directory is removed.
+
 ## GitHub Actions
 
 Install DLR and the repository's test dependencies before the gate step.
