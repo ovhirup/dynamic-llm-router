@@ -32,6 +32,11 @@ Whichever coding tool receives the prompt starts from this map.
 ## Guardrails
 
 - Never push to `main`, merge, or touch secrets without human approval.
+
+## Decisions
+
+## Open
+
 """
 
 DEFAULT_CLAUDE_MD = """\
@@ -79,7 +84,7 @@ def init_map(repo_root, force=False):
 
 
 def load_repo_map(repo_root, max_chars=MAX_MAP_CHARS):
-    """Read `AGENTS.md` (plus `docs/decisions.md` and `docs/learnings.md` when present) for prompt injection."""
+    """Read `AGENTS.md`, including Decisions and Open, plus optional decisions/learnings files for prompt injection."""
     root = Path(repo_root).expanduser().resolve()
     parts = []
     for rel in ('AGENTS.md', 'docs/decisions.md', 'docs/learnings.md'):
