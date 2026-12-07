@@ -26,6 +26,8 @@ _QUIET_SUMMARY = re.compile(rf'^({_SUMMARY_BODY})$')
 _PASS_SPOOF = re.compile(r'\d+ passed\b')
 _PROGRESS_ONLY = re.compile(r'^[.sFxXpPeE]+$')
 _PERCENT = re.compile(r'\[\d+%\]')
+_SKIP_DETAIL_MAX = 200
+_BANNER_LINE = re.compile(r'^GATE: (?:PASS|FAIL)$')
 
 
 def _count(label: str, line: str) -> int:
@@ -154,6 +156,7 @@ def pytest_command(repo_root: Path, target: Path | None = None,
     and the cache plugin are not required for the final summary line.
     ``junitxml`` is the private report the gate counts; it is not part of the
     default argv so callers can still inspect the base command.
+    External targets use their own rootdir to keep junit node ids stable.
     """
     tests = target or repo_root / 'tests'
     argv = [
@@ -161,15 +164,24 @@ def pytest_command(repo_root: Path, target: Path | None = None,
     ]
     if junitxml is not None:
         argv.extend(['--junitxml', str(junitxml)])
+    resolved_tests = (repo_root / target if target is not None else tests).resolve()
+    if not resolved_tests.is_relative_to(repo_root.resolve()):
+        # Ancestor pytest configuration must not prefix external junit node ids.
+        rootdir = resolved_tests if resolved_tests.is_dir() else resolved_tests.parent
+        argv.extend(['--rootdir', str(rootdir)])
     return argv
 
 
-def parse_junit_counts(path: Path) -> dict | None:
-    """tests/skipped/failures/errors from a pytest junitxml file, or None.
+def _sanitize_junit_field(text: str) -> str:
+    """Collapse untrusted junit text to one safe line for gate output."""
+    cleaned = ''.join(ch if ch.isprintable() and ch not in '\t\r\n\f\v' else ' ' for ch in text)
+    collapsed = ' '.join(cleaned.split())
+    if len(collapsed) <= _SKIP_DETAIL_MAX:
+        return collapsed
+    return collapsed[:_SKIP_DETAIL_MAX - 3] + '...'
 
-    The file must be a regular non-symlink. A missing, huge, or malformed
-    report is not a summary.
-    """
+
+def _read_junit_root(path: Path) -> ET.Element | None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -182,8 +194,42 @@ def parse_junit_counts(path: Path) -> dict | None:
     if not raw or len(raw) > 8_000_000:
         return None
     try:
-        root = ET.fromstring(raw)
+        return ET.fromstring(raw)
     except ET.ParseError:
+        return None
+
+
+def parse_junit_skipped(path: Path) -> list[tuple[str, str]]:
+    """Skipped testcase node ids and reasons from junitxml."""
+    root = _read_junit_root(path)
+    if root is None:
+        return []
+    cases: list[tuple[str, str]] = []
+    for testcase in root.iter('testcase'):
+        skipped = testcase.find('skipped')
+        if skipped is None:
+            continue
+        classname = testcase.get('classname') or ''
+        name = testcase.get('name') or ''
+        node = f'{classname}::{name}' if classname else name
+        reason = skipped.get('message') or (skipped.text or '')
+        cases.append((_sanitize_junit_field(node), _sanitize_junit_field(reason)))
+    return cases
+
+
+def format_skipped_test_line(node: str, reason: str) -> str:
+    """Single-line gate output naming one skipped test and its reason."""
+    return f'skipped test: {node} ({reason})'
+
+
+def parse_junit_counts(path: Path) -> dict | None:
+    """tests/skipped/failures/errors from a pytest junitxml file, or None.
+
+    The file must be a regular non-symlink. A missing, huge, or malformed
+    report is not a summary.
+    """
+    root = _read_junit_root(path)
+    if root is None:
         return None
     suites = [root] if root.tag == 'testsuite' else list(root.findall('testsuite'))
     if not suites:
@@ -293,6 +339,8 @@ def run_gate(
     # stdout footer is the cross-check. Stderr is shown and never parsed, so
     # a test cannot forge a passing footer with capsys.disabled().
     directory = tempfile.mkdtemp()
+    junit = None
+    skipped_details: list[tuple[str, str]] = []
     try:
         os.chmod(directory, 0o700)
         junit_path = Path(directory) / 'results.xml'
@@ -302,6 +350,7 @@ def run_gate(
         _extend_streams(lines, pytest_step)
         verdict = evaluate_pytest(pytest_step['returncode'], pytest_step['stdout'])
         junit = parse_junit_counts(junit_path)
+        skipped_details = parse_junit_skipped(junit_path)
         if junit is None:
             verdict['reasons'].append('missing junitxml summary')
             verdict['ok'] = False
@@ -323,6 +372,9 @@ def run_gate(
         )
     elif verdict['reasons']:
         lines.append('reason: ' + '; '.join(verdict['reasons']))
+        if verdict.get('skipped') and skipped_details:
+            for node, reason in skipped_details:
+                lines.append(format_skipped_test_line(node, reason))
     return {
         'ok': ok,
         'banner': banner,

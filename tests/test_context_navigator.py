@@ -1,29 +1,21 @@
 """Tests for Repo context navigator (#115): hierarchical retrieval, grep fallback, and recall metrics."""
 import os
-from pathlib import Path
 import subprocess
 import unittest
 
 from llm_router import context_navigator
-from test_job_dispatch import (
-    git,
-    job_setup,
-    job_teardown,
-    job_select,
-    job_worker,
-    run_job_fixture,
-)
+import test_job_dispatch as job_fixtures
 
 
 class ContextNavigatorTests(unittest.TestCase):
-    setUp = job_setup
-    tearDown = job_teardown
-    select = job_select
-    worker = job_worker
-    job = run_job_fixture
+    setUp = job_fixtures.job_setup
+    tearDown = job_fixtures.job_teardown
+    select = job_fixtures.job_select
+    worker = job_fixtures.job_worker
+    job = job_fixtures.run_job_fixture
 
     def setUp(self):
-        job_setup(self)
+        job_fixtures.job_setup(self)
         for rel, content in [
             ('src/routing/selector.py', 'def select_worker(meters):\n    return "claude"\n'),
             ('src/routing/cooldown.py', 'def record_cooldown(worker, reset_at):\n    return reset_at\n'),
@@ -33,9 +25,9 @@ class ContextNavigatorTests(unittest.TestCase):
             path = self.repo / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        git(self.repo, 'add', '.')
-        git(self.repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
-            'commit', '-qm', 'seed tree')
+        job_fixtures.git(self.repo, 'add', '.')
+        job_fixtures.git(self.repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
+                         'commit', '-qm', 'seed tree')
 
     def test_hierarchical_navigation_and_grep_fallback_recover_pruned_folder(self):
         # top_folders=1 picks src/routing for the routing query, while grep_fallback recovers misc/hidden_helper.py
@@ -124,8 +116,22 @@ class ContextNavigatorTests(unittest.TestCase):
         self.assertIn('## Repo context navigator (DecisionRAG)', capture.read_text())
 
     def test_eval_recall_on_past_dlr_jobs_fixtures(self):
-        dlr_root = Path(__file__).resolve().parents[1]
-        tree = context_navigator.build_hierarchy(dlr_root)
+        # The check command runs tests in a snapshot without Git metadata.
+        # Keep the historical queries, but index a disposable Git fixture.
+        fixtures = {
+            'week_curve.py': 'def week_budget():\n    return 100\n\ndef pace():\n    return 1\n',
+            'merge_queue.py': 'def evaluate_unit():\n    return True\n\ndef out_of_scope():\n    return []\n',
+            'eval_corpus.py': 'def case_from_job():\n    return {}\n\ndef diff_paths():\n    return []\n',
+        }
+        source = self.repo / 'src' / 'llm_router'
+        source.mkdir()
+        for name, content in fixtures.items():
+            (source / name).write_text(content)
+        # Exceed the file budget so recall requires retrieving the relevant files.
+        for index in range(6):
+            (source / f'archive_{index}.py').write_text('def unrelated():\n    return None\n')
+        job_fixtures.git(self.repo, 'add', 'src/llm_router')
+        tree = context_navigator.build_hierarchy(self.repo)
         sample_tasks = [
             ('Update week_budget and pace in week_curve.py', ['src/llm_router/week_curve.py']),
             ('Fix evaluate_unit and out_of_scope in merge_queue.py', ['src/llm_router/merge_queue.py']),
@@ -133,7 +139,7 @@ class ContextNavigatorTests(unittest.TestCase):
         ]
         recalls = []
         for query, touched in sample_tasks:
-            nav = context_navigator.navigate(dlr_root, query, top_folders=2, top_files=5, hierarchy=tree)
+            nav = context_navigator.navigate(self.repo, query, top_folders=2, top_files=5, hierarchy=tree)
             recalls.append(context_navigator.compute_recall(nav['selected_files'], touched))
         self.assertEqual(recalls, [1.0, 1.0, 1.0])
 
