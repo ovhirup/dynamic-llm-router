@@ -752,9 +752,12 @@ def finished_gates(data, policy, approvals, now=None):
             if status['ok']:
                 approval = _gate('passed', f'{action} approved for {sha}', sha=sha, action=action)
             else:
+                # #400: the approval surface (Notch) shows the same merge brief the PR body carries.
+                from . import job_dispatch
                 approval = _gate('waiting', f'{action} approval needed for {sha}', sha=sha, action=action,
                                  reason=status['why'],
-                                 command=f'llm-router approve {job_id} --action {action} --sha {sha}')
+                                 command=f'llm-router approve {job_id} --action {action} --sha {sha}',
+                                 merge_brief=job_dispatch.merge_brief(data))
     return {'tests': tests, 'leak_check': leak_gate, 'review': review_gate, 'approval': approval}
 
 

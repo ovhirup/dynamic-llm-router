@@ -383,6 +383,94 @@ def _record_check_result(summary, result, label):
         f'({result.get("status")}); does not establish coverage beyond that command.')
 
 
+MERGE_BRIEF_LINES = 4
+MERGE_BRIEF_CHARS = 200
+SPOT_CHECKS = 3
+
+
+def _spot_checks(diff_text, limit=SPOT_CHECKS):
+    """`path:line` of the first added, non-blank line in up to `limit` changed files (#400)."""
+    picks, path, line, seen = [], None, 0, set()
+    for raw in (diff_text or '').splitlines():
+        if raw.startswith('+++ '):
+            target = raw[4:].strip()
+            path = target[2:] if target.startswith('b/') else None
+        elif raw.startswith('@@'):
+            match = re.search(r'\+(\d+)', raw)
+            line = int(match.group(1)) if match else 0
+        elif path and raw.startswith('+'):
+            if raw[1:].strip() and path not in seen:
+                seen.add(path)
+                picks.append(f'{path}:{line}')
+                if len(picks) >= limit:
+                    break
+            line += 1
+        elif path and not raw.startswith('-') and not raw.startswith('\\'):
+            line += 1
+    return picks
+
+
+def _deleted_paths(job):
+    """Deletions flagged by the job; read the #398 guard's field when it exists."""
+    guard = job.get('deletion_guard') if isinstance(job.get('deletion_guard'), dict) else {}
+    paths = guard.get('flagged') or guard.get('deleted') or job.get('deleted_paths') or []
+    return [p for p in paths if isinstance(p, str) and p.strip()]
+
+
+def merge_brief(job):
+    """Short human merge brief from the #397 job-result fields. Shared by the PR body and the live feed."""
+    def lines(value):
+        items = [security.redact(v.strip())[:MERGE_BRIEF_CHARS] for v in value or [] if isinstance(v, str) and v.strip()]
+        return items[:MERGE_BRIEF_LINES] + ([f'… {len(items) - MERGE_BRIEF_LINES} more'] if len(items) > MERGE_BRIEF_LINES else [])
+    return {'decisions': lines(job.get('decisions')), 'check_gaps': lines(job.get('check_gaps')),
+            'deletions': lines(_deleted_paths(job)),
+            'spot_checks': lines(job.get('spot_checks'))[:SPOT_CHECKS]}
+
+
+_PR_BODY_CLOSING = 'Merging needs a separate merge approval for the head SHA and green required checks.'
+
+
+def merge_brief_markdown(job):
+    """Markdown block for a PR body; wired into ``pr_gate.pr_body`` by ``_install_pr_body_merge_brief``."""
+    brief = merge_brief(job)
+    out = ['### Merge brief', '']
+    for heading, key, empty in (('Decisions', 'decisions', 'none recorded'),
+                                ('Gaps the checks do not cover', 'check_gaps', 'none recorded'),
+                                ('Deletions flagged', 'deletions', 'none'),
+                                ('Spot-check: can you explain this line?', 'spot_checks', 'no added lines')):
+        out += [f'**{heading}**', '']
+        out += [f'- `{item}`' if key == 'spot_checks' else f'- {item}' for item in brief[key]] or [f'- {empty}']
+        out.append('')
+    return '\n'.join(out).rstrip() + '\n'
+
+
+def _append_merge_brief_to_pr_body(body, job):
+    """Insert the merge brief before ``pr_gate``'s closing approval reminder (#400)."""
+    block = merge_brief_markdown(job)
+    stripped = (body or '').rstrip()
+    if stripped.endswith(_PR_BODY_CLOSING):
+        return stripped[:-len(_PR_BODY_CLOSING)].rstrip() + '\n\n' + block.rstrip() + '\n\n' + _PR_BODY_CLOSING
+    return stripped + '\n\n' + block.rstrip() + '\n'
+
+
+def _install_pr_body_merge_brief():
+    """``pr_gate`` is out of scope for #400; extend its body builder once ``job_dispatch`` loads."""
+    from . import pr_gate
+    original = pr_gate.pr_body
+    if getattr(original, '_merge_brief_installed', False):
+        return
+
+    @functools.wraps(original)
+    def pr_body(job, head, leak, policy):
+        return _append_merge_brief_to_pr_body(original(job, head, leak, policy), job)
+
+    pr_body._merge_brief_installed = True
+    pr_gate.pr_body = pr_body
+
+
+_install_pr_body_merge_brief()
+
+
 def _validate_job_result(job):
     """An incomplete result cannot claim success, including after a review snapshot merge."""
     errors = []
@@ -1575,6 +1663,9 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
     summary['diff_stat'] = _git(worktree, 'diff', '--stat', summary['base_sha'], sha).stdout.strip()
     diff_text = _git(worktree, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
                      summary['base_sha'], sha).stdout
+    summary['spot_checks'] = _spot_checks(diff_text)
+    deleted = _git(worktree, 'diff', '--name-only', '--diff-filter=D', '--no-renames', '-z', summary['base_sha'], sha)
+    summary['deleted_paths'] = sorted(filter(None, deleted.stdout.split('\0'))) if not deleted.returncode else []
     risk = risk_tiers.classify_diff(worker_paths, diff_text=diff_text, policy=policy)
     summary['risk_tier'] = risk['risk_tier']
     summary['approval_required'] = risk['approval_required']
