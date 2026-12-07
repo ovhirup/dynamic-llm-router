@@ -35,6 +35,14 @@ Reviewer rules (binding):
 4. A missing required input (diff, scope, test evidence) is a blocker: answer reject and name it. Never invent
    missing evidence. "Command exited 0" alone is not done; the tests must actually exercise the change.
 5. Approve only when the diff stays in scope, the tests cover the change, and you found no blocking defect.
+6. Check the raw evidence and the diff, not the worker's summary. Read the original task file and the diff
+   itself before you judge.
+7. Give at least one named gap for each check that ran (listed under "Check gaps" below): something that
+   check did not exercise. If you cannot name a gap for a check, ask for a deeper review
+   instead of approving: answer reject with a `DEEPER REVIEW NEEDED: <check>` line.
+8. Confirm each deletion the guard flagged (listed under "Deletions flagged by the guard" below) with one
+   `DELETION: <path> — intended|unintended — reason` line. If no deletions were flagged, write
+   `DELETION: none flagged`. An unconfirmed or unintended flagged deletion is a blocker: answer reject.
 
 Return exactly one JSON object and no surrounding prose. Set schema_version to the integer 1,
 verdict to "approve" or "reject", and notes to the findings as a string with one line per finding.
@@ -89,9 +97,17 @@ def review_prompt(packet):
     else:
         intro = (f"Review merge-queue unit `{packet['unit']}` (batch {packet['batch_id']}, produced by "
                  f"{packet['worker']}) at head {packet['head']} against base {packet['base_sha']}.")
+    # #399: the deletion guard and task-file recording live elsewhere; the template only renders them.
+    flagged = '\n'.join(f'- {p}' for p in packet.get('flagged_deletions') or ()) or \
+        '- (none flagged; write `DELETION: none flagged`)'
+    task_file = packet.get('task_file') or '(not recorded in this packet; name this as a gap)'
     return (f"{intro}\n\n"
             f"{REVIEW_RULES}\n"
+            f"## Original task file\n{task_file}\n\n"
             f"## Declared scope\n{scope}\n\n## Changed paths\n{changed}\n\n"
+            f"## Check gaps\nChecks that ran; name at least one gap for each:\n"
+            f"- `{tests['command']}`\n\n"
+            f"## Deletions flagged by the guard\n{flagged}\n\n"
             f"## Test evidence\ncommand: {tests['command']}\nstatus: {tests['status']} "
             f"(exit {tests['returncode']})\n```\n{tests['tail']}\n```\n\n"
             f"## Unit diff{note}\n```diff\n{packet['diff']}\n```\n")

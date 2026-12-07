@@ -44,6 +44,13 @@ DEFAULT_ROLE_ORDER = {
 JUDGE_INSTRUCTIONS = """\
 Assume the implementation is wrong until the evidence proves otherwise. Check edge cases, scope
 boundaries, and whether the tests genuinely fail without the fix.
+Check the raw evidence and the diff, not the worker's summary: read the original task file and the diff
+itself, and never take a stated result on trust.
+Name at least one named gap for each check that ran (something that check did not exercise), as
+`GAP: <check> — <what it missed>`. If you cannot name a gap for a check, ask for a deeper review
+instead of approving.
+Confirm each deletion the guard flagged, one line each, as `DELETION: <path> — intended|unintended — reason`.
+If no deletions were flagged, write `DELETION: none flagged`.
 Write one line per finding: `path/to/file:line — defect — concrete local fix`.
 """
 
