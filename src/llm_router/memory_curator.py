@@ -113,6 +113,15 @@ def curate(original, proposals, *, today=None):
             bodies['Open'] = [line for line in bodies['Open'] if _entry_key(line) != 'nothing open.']
             _append(bodies['Open'], f'- {stamp}: {text}', newline)
 
+    # Existing Open entries must be settled even when no proposal names them.
+    remaining_open = []
+    for line in bodies['Open']:
+        if _entry_key(line) in decisions:
+            messages.append('move Open to Decisions; already settled')
+        else:
+            remaining_open.append(line)
+    bodies['Open'] = remaining_open
+
     for name, (start, end) in sorted(sections.items(), key=lambda item: item[1][0], reverse=True):
         lines[start + 1:end] = bodies[name]
     updated = ''.join(lines)

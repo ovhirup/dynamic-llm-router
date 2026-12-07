@@ -33,10 +33,14 @@ human-reviewed change.
 
 A Decision proposal matching an Open line moves it into Decisions. An Open
 proposal already settled in Decisions removes the matching Open duplicate while
-keeping the original Decision, and reports the move. Decisions take precedence
-within a batch. Missing memory sections are appended when needed; the empty
-`Nothing open.` placeholder is removed when a real Open entry is added. Other
-sections are preserved. Symlinked maps and duplicate memory headings are refused.
+keeping the original Decision, and reports the move. Every run also checks all
+existing Open lines against Decisions and proposes removing settled duplicates,
+even when the proposals list is empty or unrelated. Preview writes nothing;
+`--apply` applies these moves while preserving the original Decisions.
+Decisions take precedence within a batch. Missing memory sections are appended
+when needed; the empty `Nothing open.` placeholder is removed when a real Open
+entry is added. Other sections are preserved. Symlinked maps and duplicate memory
+headings are refused.
 
 Standard error contains move notices and rejection diagnostics. Exit zero means
 all proposals were accepted or already present, exit one means some proposals
