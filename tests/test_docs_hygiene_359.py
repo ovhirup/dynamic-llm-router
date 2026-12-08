@@ -19,7 +19,9 @@ BASELINE_CEILING = 0
 _TEXT_SUFFIXES = {'.md', '.mmd', '.txt', '.rst'}
 _EXEMPT_ROOT_PREFIXES = ('CHANGELOG', 'COPYRIGHT', 'LICENSE')
 _EXEMPT_DIRS = ('docs/maintainer/',)
-_LEAD = r'(?:^|(?<=[\s`\'"(\[<:]))'
+# Any position except inside a longer path or URL (after a letter, digit or dot) or after a
+# <repo> placeholder. A deny-list, so '=', '|', '**' and 'file://' cannot hide a home path.
+_LEAD = r'(?<![A-Za-z0-9.])(?<!<repo>)'
 _NAME = r'[A-Za-z0-9_.-]'
 
 
@@ -183,6 +185,41 @@ class DocsHygieneScanTests(unittest.TestCase):
         (root / 'docs' / 'new.md').write_text(_sample_home_line(), encoding='utf-8')
         self.assertIn('~' + '/dev/', (root / 'docs' / 'new.md').read_text(encoding='utf-8'))
         self.assertNotEqual(scan(root), [])
+
+    def test_home_paths_after_operators_and_schemes_still_fail(self):
+        users = '/' + 'Users' + '/' + 'someone'
+        linux = '/' + 'home' + '/' + 'someone'
+        tilde = '~' + '/' + 'dev' + '/' + 'repo'
+        offenders = [
+            'opt=' + users,
+            'opt|' + users,
+            'see **' + users + '/x',
+            'file://' + users + '/x',
+            'opt=' + linux,
+            'opt|' + linux,
+            'see **' + linux + '/x',
+            'file://' + linux + '/x',
+            'opt=' + tilde,
+            'opt|' + tilde,
+            'see **' + tilde,
+            'note ' + tilde + ' end',
+        ]
+        for line in offenders:
+            root = self._tree()
+            (root / 'docs' / 'case.md').write_text(line + '\n', encoding='utf-8')
+            self.assertNotEqual(scan(root), [], msg=line)
+
+    def test_web_urls_and_repo_placeholders_pass(self):
+        safe = [
+            'Read https://example.com/' + 'Users' + '/guide for details.',
+            'Open <repo>/' + 'home' + '/index.md in the worktree.',
+            'Open <repo>/' + 'Users' + '/index.md in the worktree.',
+            'Join us at http://example.org/' + 'home' + '/docs.',
+        ]
+        for line in safe:
+            root = self._tree()
+            (root / 'docs' / 'ok.md').write_text(line + '\n', encoding='utf-8')
+            self.assertEqual(scan(root), [], msg=line)
 
 
 class DocsHygieneRepoTests(unittest.TestCase):
