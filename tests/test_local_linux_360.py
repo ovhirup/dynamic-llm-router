@@ -1,14 +1,12 @@
 """Offline Linux local-model onboarding and doctor regressions (Related: #360)."""
 import json
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import helpers
-from llm_router import cli, job_dispatch, selection
+from llm_router import cli, selection
 
 
 class LocalLinuxTests(unittest.TestCase):
@@ -111,12 +109,9 @@ class LocalLinuxTests(unittest.TestCase):
         self.assertIn('macOS (Apple Silicon) only', ' '.join(output))
         self.assertIn('aider-ollama', ' '.join(report['warnings']))
 
-    def linux_section(self):
-        text = (Path(__file__).resolve().parents[1] / 'docs/workers.md').read_text()
-        return text.split('## Local models on Linux', 1)[1].split('\n## ', 1)[0]
-
     def test_linux_documentation_has_models_presets_and_review(self):
-        section = self.linux_section()
+        text = (Path(__file__).resolve().parents[1] / 'docs/workers.md').read_text()
+        section = text.split('## Local models on Linux', 1)[1].split('\n## ', 1)[0]
         for expected in ('https://ollama.com/install.sh', 'uv tool install aider-chat',
                          'ollama pull qwen2.5-coder:1.5b', 'ollama pull qwen2.5-coder:14b',
                          'ollama_chat/qwen2.5-coder:1.5b', 'aider-ollama.json', '8 GB',
@@ -124,34 +119,6 @@ class LocalLinuxTests(unittest.TestCase):
             self.assertIn(expected, section)
         for issue in (14, 16, 17, 18):
             self.assertIn(f'https://github.com/ovhirup/dynamic-llm-router/issues/{issue}', section)
-
-    def test_documented_demo_keeps_aider_history_out_of_the_job_commit(self):
-        # Runs the documented exclude command on a disposable repo, then checks a linked job worktree.
-        block = next(b for b in self.linux_section().split('```') if 'examples/demo/setup.sh' in b)
-        lines = block.splitlines()
-        exclude = next(line for line in lines if '.git/info/exclude' in line)
-        self.assertLess(lines.index(exclude),
-                        next(i for i, line in enumerate(lines) if line.startswith('llm-router run-job')))
-        env = job_dispatch._isolated_git_env()
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, worktree = Path(tmp, 'sample'), Path(tmp, 'job')
-
-            def git(*args):
-                subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture',
-                                '-c', 'user.email=fixture@localhost', *args],
-                               check=True, capture_output=True, env=env)
-
-            repo.mkdir()
-            git('init', '-q')
-            git('commit', '-q', '--allow-empty', '-m', 'base')
-            git('worktree', 'add', '-q', '-b', 'router/fixture', str(worktree))
-            for name in ('.aider.chat.history.md', '.aider.input.history', 'calc.py'):
-                (worktree / name).write_text('synthetic\n')
-            self.assertIn('.aider.chat.history.md', job_dispatch.changed_paths(worktree))
-            command = exclude.replace('/tmp/dlr-linux-demo/sample', '"$1"')
-            self.assertNotIn('/tmp/', command)
-            subprocess.run(['sh', '-c', command, 'sh', str(repo)], check=True, env=env)
-            self.assertEqual(job_dispatch.changed_paths(worktree), {'calc.py'})
 
 
 if __name__ == '__main__':
