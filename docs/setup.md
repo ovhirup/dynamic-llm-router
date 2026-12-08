@@ -62,11 +62,9 @@ candidates, plus any pins you explicitly add.
 
 DLR is not yet on PyPI; install from the repository URL: a clone with `python -m pip install -e .`,
 or `pipx install git+https://github.com/ovhirup/dynamic-llm-router`.
-A different project named `llm-router` exists on PyPI; installing both into one environment makes
-the two `llm-router` commands overwrite each other and can overwrite the same `llm_router` modules.
-**Remedy:** keep the two projects in **separate virtual environments** (or install DLR with **pipx**).
-In DLR's own environment, use the **`dlr`** command for this CLI (for example `dlr setup` instead
-of `llm-router setup`).
+A different project named `llm-router` exists on PyPI. Both projects install the Python
+package `llm_router`. Keep them in **separate virtual environments**, or install DLR with
+**pipx** for an isolated CLI. In DLR's own environment, `dlr` and `llm-router` run the same CLI.
 
 ## Run the wizard
 

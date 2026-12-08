@@ -97,12 +97,9 @@ so pipx users also need to clone it and enter its directory.
 DLR is not yet on PyPI; install from the repository URL (a clone, or the `git+https://`
 URL above). A **different project named
 `llm-router` exists on PyPI**, and `pip install llm-router` installs that project,
-not this one. If both are installed into one environment, their `llm-router` commands
-overwrite each other and can overwrite the same `llm_router` Python modules. **Remedy:**
-keep this project and the PyPI package in **separate virtual environments** (or install
-DLR with **pipx** for an isolated CLI). In DLR's own environment, prefer the **`dlr`**
-command (for example `dlr --version`) so you run this CLI instead of the other project's
-`llm-router`.
+not this one. Both projects install the Python package `llm_router`. Keep them in
+**separate virtual environments**, or install DLR with **pipx** for an isolated CLI.
+In DLR's own environment, `dlr` and `llm-router` run the same CLI.
 
 The worker CLIs (`codex`, `grok`, `cursor-agent`, `claude`) are installed separately
 and found on `PATH`, or pinned with `binaries` in the config. Installing DLR needs
