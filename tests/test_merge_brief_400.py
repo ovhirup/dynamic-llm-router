@@ -1,13 +1,17 @@
 """#400: a short human merge brief for the PR body and the live jobs / approval surface."""
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import helpers
+import test_handoff
+import test_job_dispatch
 import test_live_feed_v2 as feedv2
-from llm_router import job_dispatch, live_jobs_feed, pr_gate
+from llm_router import handoff, job_dispatch, live_jobs_feed, pr_gate
 
 DIFF = '\n'.join([
     'diff --git a/src/app.py b/src/app.py',
@@ -46,6 +50,13 @@ JOB = {'decisions': ['Reused the existing evidence helper.', 'Kept the schema un
        'check_gaps': ['Tests: covers the focused module only; does not establish full-suite coverage.'],
        'deleted_paths': ['gone.txt'], 'spot_checks': ['src/app.py:11', 'docs/a.md:1', 'c.py:6', 'd.py:2']}
 
+# The job warnings written by the #398 deletion guard, next to an unrelated warning.
+FLAGGED = dict(JOB, warnings=[
+    'codex meter at 91%: handoff note written',
+    'unintended_deletion: large_deletion: 120 text lines removed (threshold 100 across the diff)',
+    "unintended_deletion: recent_revert: 'src/app.py' reverses a hunk from 0123456789ab "
+    '(latest 20 first-parent base commits)'])
+
 
 class SpotCheckTests(unittest.TestCase):
     def test_first_added_nonblank_line_per_file_capped_at_three(self):
@@ -54,6 +65,68 @@ class SpotCheckTests(unittest.TestCase):
 
     def test_empty_diff_has_no_pointers(self):
         self.assertEqual(job_dispatch._spot_checks(''), [])
+
+    def test_remaining_slots_use_more_lines_of_the_same_file(self):
+        one = ['diff --git a/a.py b/a.py', '--- a/a.py', '+++ b/a.py', '@@ -1,0 +2,4 @@', '+a', '+', '+b', '+c']
+        two = ['diff --git a/b.py b/b.py', '--- a/b.py', '+++ b/b.py', '@@ -7 +7 @@', '-old', '+new']
+        self.assertEqual(job_dispatch._spot_checks('\n'.join(one)), ['a.py:2', 'a.py:4', 'a.py:5'])
+        # Every changed file still gets its first pointer before any file gets a second one.
+        self.assertEqual(job_dispatch._spot_checks('\n'.join(one + two)), ['a.py:2', 'b.py:7', 'a.py:4'])
+
+    def test_content_that_looks_like_a_header_stays_content(self):
+        diff = '\n'.join(['diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt',
+                          '@@ -1,2 +1,3 @@', '--- a/old.txt', '+++ b/fake.txt', '+++ counter', ' keep',
+                          '\\ No newline at end of file'])
+        self.assertEqual(job_dispatch._spot_checks(diff), ['a.txt:1', 'a.txt:2'])
+
+    def test_quoted_control_characters_stay_on_one_line(self):
+        diff = '\n'.join(['diff --git "a/x\\ny" "b/x\\ny"', '--- /dev/null', '+++ "b/x\\ny\\"\\\\z"',
+                          '@@ -0,0 +1 @@', '+a'])
+        self.assertEqual(job_dispatch._spot_checks(diff), ['x\\ny"\\z:1'])
+
+
+class RealJobBriefTests(unittest.TestCase):
+    """The brief of a job produced by run_job with a fake worker in a disposable repository."""
+
+    def setUp(self):
+        self.fixture = test_job_dispatch.JobTests(methodName='runTest')
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.tearDown)
+
+    def run_worker(self, name, content, decisions):
+        sections = dict(test_handoff.VALID['sections'], Decisions=decisions, **{'Files touched': f'- {name}'})
+        note = handoff.render(dict(test_handoff.VALID, sections=sections))
+        self.fixture.worker(f'open({name!r}, "w", encoding="utf-8").write({content!r}); '
+                            f'open({handoff.NOTE_FILE!r}, "w", encoding="utf-8").write({note!r})')
+        result = self.fixture.job(test_cmd='true')
+        self.assertTrue(result['ok'], result)
+        return result
+
+    def test_worker_decisions_come_before_the_administrative_entries(self):
+        chosen = [f'choice {n}' for n in range(4)]
+        result = self.run_worker('out.txt', 'hi\n', '\n'.join(chosen))
+        expected = [f'codex: {line}' for line in chosen]
+        admin = result['decisions'][:-len(chosen)]
+        self.assertEqual(result['decisions'][-len(chosen):], expected)  # run_job appends them last
+        self.assertGreaterEqual(len(admin), 5)
+        # Fails if run_job gains an administrative entry that the brief would rank as a worker decision.
+        self.assertTrue(all(line.startswith(job_dispatch._ADMIN_DECISIONS) for line in admin), admin)
+        self.assertEqual(job_dispatch.merge_brief(result)['decisions'], expected + [f'… {len(admin)} more'])
+
+    def test_real_git_diff_with_quoted_path_and_plus_content(self):
+        name = 'café.txt'
+        with mock.patch.dict(os.environ):
+            for key in [k for k in os.environ if k.startswith('GIT_CONFIG')]:
+                del os.environ[key]
+            test_job_dispatch.git(self.fixture.repo, 'config', 'core.quotePath', 'true')
+            result = self.run_worker('out.txt', 'hi\n', 'none')
+            worktree = Path(result['worktree'])
+            worktree.joinpath(name).write_text('++ b/fake.txt\nsecond\nthird\n', encoding='utf-8')
+            test_job_dispatch.git(worktree, 'add', '-N', name)
+            diff = test_job_dispatch.git(worktree, 'diff', '--no-color', '--no-ext-diff')
+        self.assertIn('+++ "b/caf', diff)  # git really quoted the name
+        self.assertIn('\n+++ b/fake.txt', diff)
+        self.assertEqual(job_dispatch._spot_checks(diff), [f'{name}:{n}' for n in (1, 2, 3)])
 
 
 class PrBodyBriefTests(unittest.TestCase):
@@ -77,6 +150,17 @@ class PrBodyBriefTests(unittest.TestCase):
     def test_reads_deletion_guard_field_when_present(self):
         brief = job_dispatch.merge_brief({'deletion_guard': {'flagged': ['src/old.py']}, 'deleted_paths': ['x']})
         self.assertEqual(brief['deletions'], ['src/old.py'])
+
+    def test_deletion_guard_warnings_are_flagged_before_deleted_paths(self):
+        brief = job_dispatch.merge_brief(FLAGGED)
+        self.assertEqual(brief['deletions'], [
+            'large_deletion: 120 text lines removed (threshold 100 across the diff)',
+            "recent_revert: 'src/app.py' reverses a hunk from 0123456789ab (latest 20 first-parent base commits)",
+            'gone.txt'])
+        text = job_dispatch.merge_brief_markdown(FLAGGED)
+        for item in brief['deletions']:
+            self.assertIn(f'- {item}', text)
+        self.assertNotIn('meter at 91%', text)
 
     def test_long_lists_are_kept_short(self):
         brief = job_dispatch.merge_brief({'decisions': [f'decision {n}' for n in range(9)]})
@@ -138,6 +222,12 @@ class ApprovalSurfaceTests(unittest.TestCase):
         self.assertEqual(approval['merge_brief'], job_dispatch.merge_brief(JOB))
         self.assertEqual(approval['merge_brief']['deletions'], ['gone.txt'])
         self.assertEqual(len(approval['merge_brief']['spot_checks']), 3)
+
+    def test_waiting_approval_shows_deletion_guard_warnings(self):
+        self.finished('demo-20261112-174400', **FLAGGED)
+        brief = self.approval('demo-20261112-174400')['merge_brief']
+        self.assertEqual(brief, job_dispatch.merge_brief(FLAGGED))
+        self.assertTrue(brief['deletions'][0].startswith('large_deletion: '))
 
     def test_no_commit_has_no_brief(self):
         self.finished('demo-20261112-174300', commit=None, ok=False, status='failed', **JOB)
