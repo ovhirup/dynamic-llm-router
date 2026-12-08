@@ -82,9 +82,10 @@ them stripped). Pick one source for that variable:
 
 - **A file readable only by you.** Save the token alone in a file outside every repository, for example
   under `~/.config/` in a directory of its own. Make the directory mode 700 and the file mode 600, owned
-  by your user (`chmod 700` on the directory, then `chmod 600` on the file). In the shell, service unit
-  or wrapper script that starts the router, export the variable with the file's contents as its value.
-  A systemd user service can load it from that file with an `EnvironmentFile` line instead.
+  by your user (`chmod 700` on the directory, then `chmod 600` on the file). In the shell or
+  wrapper script that starts the router, export the variable with the file's contents as its value.
+  A systemd `EnvironmentFile` cannot read that token-only file. It needs a separate file, also mode 600,
+  with one line: the variable name, an equals sign, then the token.
 - **A secret service.** On a desktop with GNOME Keyring or KWallet, store it with `secret-tool store`
   and have the wrapper export the output of `secret-tool lookup` at start time. A password manager CLI
   (`pass`, 1Password `op read`, and similar) works the same way.
@@ -177,6 +178,12 @@ selected by the same init command. It uses `--model ollama_chat/qwen2.5-coder:14
 If you already applied the small preset, replace only that model argument to switch to 14B.
 Do not load both models at once. No cloud sign-in is needed for either preset.
 
+**Keep aider's history out of commits.** Aider writes its chat transcript and input history to
+`.aider*` files in the job worktree, and both presets pass `--no-gitignore`, so aider does not ignore
+them for you. `run-job` commits every untracked file that Git does not ignore. Before the first job in
+any repository, add `.aider*` to its `.gitignore` (and commit that) or to its local
+`.git/info/exclude`, which Git also applies to the router's job worktrees. The demo below does the latter.
+
 Run `ollama list` and `llm-router doctor` before dispatch. Doctor reports an install hint when a
 configured local worker's executable is missing. It also checks the Ollama endpoint (by default
 `http://127.0.0.1:11434/api/tags`) and the model named by `--model`: `server_not_running` means
@@ -188,10 +195,12 @@ An explicit worker `base_url`, or the parent shell's `OLLAMA_API_BASE`, can sele
 From the DLR checkout, create the demo's tiny calculator repository in a fresh temporary directory.
 Use the normal setup mode below, which leaves the task for the real model to solve; the README's
 `--quickstart` mode already solves it with a deterministic worker. Setup also creates disposable
-local clones for the other demo examples; no cloud worker runs here.
+local clones for the other demo examples; no cloud worker runs here. The second command keeps
+aider's history files out of the job's commit.
 
 ```sh
 sh examples/demo/setup.sh /tmp/dlr-linux-demo/sample
+echo '.aider*' >> /tmp/dlr-linux-demo/sample/.git/info/exclude
 llm-router doctor
 llm-router run-job --repo /tmp/dlr-linux-demo/sample --task-file /tmp/dlr-linux-demo/sample/tasks/negate.md --worker aider-ollama --override-reason "local-only Linux demo" --size draft --test-cmd "python3 -m unittest discover -s tests -v"
 ```
