@@ -123,6 +123,40 @@ class EventTriggersTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
 
+    def test_failed_state_write_can_be_retried_without_duplicate_dispatch(self):
+        calls = []
+        attempts = {'save': 0}
+
+        def fake_dispatch(**kwargs):
+            calls.append(kwargs)
+            return {'job_id': 'job-save-retry', 'status': 'committed', 'ok': True}
+
+        real_save = triggers._save_seen
+
+        def flaky_save(policy, state):
+            attempts['save'] += 1
+            if attempts['save'] == 1:
+                raise OSError('state write failed')
+            return real_save(policy, state)
+
+        event = self._issue_event()
+        with patch.object(triggers, '_save_seen', flaky_save):
+            with self.assertRaises(OSError):
+                triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertEqual(len(calls), 1)
+        path = self.policy['triggers']['tasks_dir'] + f'/issue_labeled-{triggers.event_fingerprint(event)}.md'
+        self.assertFalse(Path(path).is_file())
+        self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
+
+        with patch.object(triggers, '_save_seen', flaky_save):
+            retry = triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertTrue(retry['dispatched'])
+        self.assertEqual(retry['job_id'], 'job-save-retry')
+        self.assertEqual(len(calls), 1)
+        dup = triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertFalse(dup['dispatched'])
+        self.assertEqual(dup['reason'], 'duplicate_event')
+
     def test_failed_dispatch_can_be_retried(self):
         def failing(**kwargs):
             self.assertTrue(Path(kwargs['task_file']).is_file())

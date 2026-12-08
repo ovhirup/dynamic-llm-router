@@ -67,6 +67,10 @@ def load_seen(policy=None):
         return {'seen': {}, 'dispatched': []}
 
 
+# Events whose dispatch succeeded but whose state file write failed (keyed by state file path).
+_UNSAVED_SEEN = {}
+
+
 def _save_seen(policy, state):
     path = state_path(policy)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,6 +80,34 @@ def _save_seen(policy, state):
         json.dump(security.redact_obj(state), handle, indent=2, sort_keys=True)
         handle.write('\n')
     os.chmod(path, 0o600)
+
+
+def _state_key(policy):
+    return str(state_path(policy))
+
+
+def _finish_unsaved_seen(policy, eid):
+    """Persist a dispatch that succeeded while the state write failed; does not re-dispatch."""
+    record = _UNSAVED_SEEN.get(_state_key(policy), {}).get(eid)
+    if not record:
+        return None
+    state = load_seen(policy)
+    if eid in state['seen']:
+        _UNSAVED_SEEN.get(_state_key(policy), {}).pop(eid, None)
+        return {'dispatched': False, 'reason': 'duplicate_event', 'event_id': eid,
+                'job_id': state['seen'][eid].get('job_id')}
+    state['seen'][eid] = record
+    state.setdefault('dispatched', []).append(record)
+    _save_seen(policy, state)
+    _UNSAVED_SEEN.get(_state_key(policy), {}).pop(eid, None)
+    return {
+        'dispatched': True,
+        'reason': 'ok',
+        'event_id': eid,
+        'job_id': record.get('job_id'),
+        'task_file': record.get('task_file'),
+        'task_class': record.get('task_class'),
+    }
 
 
 def event_fingerprint(event):
@@ -164,6 +196,8 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
     if eid in state['seen']:
         return {'dispatched': False, 'reason': 'duplicate_event', 'event_id': eid,
                 'job_id': state['seen'][eid].get('job_id')}
+    if eid in _UNSAVED_SEEN.get(_state_key(policy), {}):
+        return _finish_unsaved_seen(policy, eid)
     task_path, task_class = _write_task_file(policy, eid, event)
     stamp = (now or datetime.now(timezone.utc)).isoformat(timespec='seconds')
     repo = event.get('repo') or '.'
@@ -188,7 +222,13 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
     }
     state['seen'][eid] = record
     state.setdefault('dispatched', []).append(record)
-    _save_seen(policy, state)
+    try:
+        _save_seen(policy, state)
+    except BaseException:
+        task_path.unlink(missing_ok=True)
+        if dispatch_fn is not None and job_result is not None:
+            _UNSAVED_SEEN.setdefault(_state_key(policy), {})[eid] = record
+        raise
     if isinstance(job_result, dict) and job_result.get('status') in ('handoff_to_orchestrator', 'blocked_by_leak_check'):
         alerts.raise_alert(
             policy,
