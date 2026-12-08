@@ -58,27 +58,33 @@ class ReadmeAccountTableTests(unittest.TestCase):
         self.assertIn('run-job', quickstart_row)
 
         routing_row = _row_for(rows, 'routing').casefold()
-        self.assertIn('chatgpt plus', routing_row)
-        self.assertIn('supergrok', routing_row)
-        self.assertIn('cursor pro', routing_row)
-        self.assertIn('consult: always', routing_row)
-        self.assertIn('consult: fallback', routing_row)
-        for plan in ('supergrok', 'cursor pro'):
-            self.assertIn('opt in', routing_row.split(plan, 1)[1].split('. ', 1)[0])
-        self.assertRegex(routing_row, r'codex.*on by default|on by default.*codex')
-        self.assertIn('unmetered_workers', routing_row)
-        self.assertIn('claude', routing_row)
-
-        run_job_row = _row_for(rows, 'run-job').casefold()
-        self.assertRegex(run_job_row, r'vendor|sign-in|signed in')
-        self.assertIn('demo', run_job_row)
-        self.assertIn('personal claude pro', run_job_row)
-        self.assertIn('employer', run_job_row)
-
-        review_row = _row_for(rows, 'review').casefold()
-        self.assertIn('personal', review_row)
-        self.assertIn('claude pro', review_row)
-        self.assertRegex(review_row, r'employer|enterprise|work account')
+        codex, grok, cursor, claude = (
+            routing_row.split('**chatgpt plus**', 1)[1].split('**supergrok**', 1)[0],
+            routing_row.split('**supergrok**', 1)[1].split('**cursor pro**', 1)[0],
+            routing_row.split('**cursor pro**', 1)[1].split('**claude code**', 1)[0],
+            routing_row.split('**claude code**', 1)[1],
+        )
+        for text, marker, consult in ((codex, 'on by default', 'always'),
+                                      (grok, 'opt in', 'always'),
+                                      (cursor, 'opt in', 'fallback')):
+            self.assertIn(marker, text)
+            self.assertIn('consult: ' + consult, text)
+        for marker in ('no supported meter', 'unmetered_workers', 'experimental reader off'):
+            self.assertIn(marker, claude)
+        for feature in ('run-job', 'review'):
+            row = _row_for(rows, feature).casefold()
+            for marker in ('personal claude pro', 'preflight', 'work or unknown',
+                           'claude_account_check.enabled', 'job-time'):
+                self.assertIn(marker, row)
+        self.assertIn('conditional', _row_for(rows, 'review').casefold())
+        self.assertIn('only with', _row_for(rows, 'run-job').casefold())
+        self.assertIn('demo', _row_for(rows, 'run-job').casefold())
+        self.assertIn('run-task', _row_for(rows, 'quota refresh').casefold())
+        for cells in rows:
+            with self.subTest(feature=cells[0]):
+                expected = 'required' if ('routing' in cells[0].casefold() or
+                                          'run-job' in cells[0].casefold()) else 'optional'
+                self.assertIn(expected, cells[2].casefold())
 
         quickstart_section = readme.split(
             '## Quickstart (no AI account needed)\n', 1)[1].split('\n## ', 1)[0]
