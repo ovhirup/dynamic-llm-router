@@ -82,10 +82,9 @@ them stripped). Pick one source for that variable:
 
 - **A file readable only by you.** Save the token alone in a file outside every repository, for example
   under `~/.config/` in a directory of its own. Make the directory mode 700 and the file mode 600, owned
-  by your user (`chmod 700` on the directory, then `chmod 600` on the file). In the shell or
-  wrapper script that starts the router, export the variable with the file's contents as its value.
-  A systemd `EnvironmentFile` cannot read that token-only file. It needs a separate file, also mode 600,
-  with one line: the variable name, an equals sign, then the token.
+  by your user (`chmod 700` on the directory, then `chmod 600` on the file). In the shell, service unit
+  or wrapper script that starts the router, export the variable with the file's contents as its value.
+  A systemd user service can load it from that file with an `EnvironmentFile` line instead.
 - **A secret service.** On a desktop with GNOME Keyring or KWallet, store it with `secret-tool store`
   and have the wrapper export the output of `secret-tool lookup` at start time. A password manager CLI
   (`pass`, 1Password `op read`, and similar) works the same way.
