@@ -207,6 +207,27 @@ class MemoryCuratorTests(unittest.TestCase):
         self.assertNotIn('Nothing open.', result['text'])
         self.assertIn('- 2026-12-07: Choose an owner.\n', result['text'])
 
+    def test_apply_to_unterminated_final_heading_is_idempotent(self):
+        for section, kind in [('Open', 'open'), ('Decisions', 'decision')]:
+            for newline in ['\n', '\r\n']:
+                with self.subTest(section=section, newline=newline):
+                    original = newline.join(['# Shared map', '', f'## {section}'])
+                    self.agents.write_bytes(original.encode())
+                    proposals = [{'kind': kind, 'text': 'Keep fixtures local.'}]
+                    code, preview, err = self.command(proposals)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(f'+## {section}{newline}', preview)
+                    self.assertEqual(self.agents.read_bytes(), original.encode())
+                    code, _, err = self.command(proposals, apply=True)
+                    self.assertEqual(code, 0, err)
+                    expected = (original + newline
+                                + f'- {date.today().isoformat()}: Keep fixtures local.{newline}')
+                    self.assertEqual(self.agents.read_bytes(), expected.encode())
+                    code, diff, err = self.command(proposals, apply=True)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(diff, '')
+                    self.assertEqual(self.agents.read_bytes(), expected.encode())
+
     def test_preserves_existing_decisions_and_crlf_bytes(self):
         text = self.original.replace('\n', '\r\n')
         self.agents.write_bytes(text.encode())

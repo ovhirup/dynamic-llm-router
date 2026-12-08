@@ -123,6 +123,8 @@ def curate(original, proposals, *, today=None):
     bodies['Open'] = remaining_open
 
     for name, (start, end) in sorted(sections.items(), key=lambda item: item[1][0], reverse=True):
+        if bodies[name] and not lines[start].endswith('\n'):
+            lines[start] += newline
         lines[start + 1:end] = bodies[name]
     updated = ''.join(lines)
     for name in ('Decisions', 'Open'):
