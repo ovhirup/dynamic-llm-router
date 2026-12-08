@@ -75,11 +75,25 @@ class ScanDiffTests(unittest.TestCase):
 
 class CheckQuotedPathIntegration(unittest.TestCase):
     def check_decoded_path(self, case, name, header, term):
-        with mock.patch.object(security, 'decode_git_path', wraps=security.decode_git_path) as decode:
+        parsed = []
+        parse_added_lines = security._parse_added_lines
+
+        def capture_added_lines(patch):
+            added = parse_added_lines(patch)
+            parsed.append(added)
+            return added
+
+        # check passes independent path names into scan_diff; empty that list so
+        # assertions bind to decoded +++ headers only.
+        with (mock.patch.object(security, 'decode_git_path', wraps=security.decode_git_path) as decode,
+              mock.patch.object(security, '_parse_added_lines', side_effect=capture_added_lines),
+              mock.patch.object(security, 'changed_paths', return_value=[])):
             result, stdout = case.check_json(1)
         # Only the check ran under the spy, so a direct pin cannot satisfy this.
         decode.assert_any_call(header)
-        self.assertEqual(security.decode_git_path(header), f'b/{name}')
+        self.assertEqual(security._diff_path_name(header), name)
+        parsed_paths = {path for added in parsed for path in added}
+        self.assertIn(name, parsed_paths)
         self.assertTrue((case.target / name).is_file())
         shown = name.replace(term, security.mask(term))
         self.assertIn({'file': f'{shown} (path)', 'kind': 'private_term'},
