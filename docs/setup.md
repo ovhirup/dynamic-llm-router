@@ -58,6 +58,14 @@ until you set it. With a setup profile, the budget-aware allocation from [#208](
 orders your chosen candidates from their live budgets; your choices only say which tools are
 candidates, plus any pins you explicitly add.
 
+## Install route and the `llm-router` name clash (Related: #361)
+
+DLR is not yet on PyPI; install from the repository URL: a clone with `python -m pip install -e .`,
+or `pipx install git+https://github.com/ovhirup/dynamic-llm-router`.
+A different project named `llm-router` exists on PyPI. Both projects install the Python
+package `llm_router`. Keep them in **separate virtual environments**, or install DLR with
+**pipx** for an isolated CLI. In DLR's own environment, `dlr` and `llm-router` run the same CLI.
+
 ## Run the wizard
 
 Grok Bot (`grok-bot`) is an optional human-operated Grok chat assistant for orchestration and manual

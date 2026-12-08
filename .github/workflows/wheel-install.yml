@@ -1,0 +1,48 @@
+name: Wheel install
+
+# Build the wheel, install the BUILT WHEEL (not the source tree) into a clean
+# virtual environment, and run the CLI entry points plus the README zero-account
+# quickstart against it (Related: #361). Nothing is uploaded anywhere.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        run: python -m pip wheel . --no-deps --wheel-dir "$RUNNER_TEMP/dist"
+      - name: Install the built wheel into a clean virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl
+      - name: Entry points come from the wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          . "$RUNNER_TEMP/wheel-venv/bin/activate"
+          llm-router --version
+          dlr --version
+          python -c "import llm_router, sys; p = llm_router.__file__; print(p); sys.exit(0 if 'site-packages' in p else 'llm_router was not imported from the installed wheel')"
+      - name: README zero-account quickstart against the wheel
+        run: |
+          # Run the demo from a copy outside the checkout so it cannot import
+          # the source tree; only the installed wheel provides llm_router.
+          mkdir -p "$RUNNER_TEMP/qs/examples"
+          cp -R examples/demo "$RUNNER_TEMP/qs/examples/demo"
+          cd "$RUNNER_TEMP/qs"
+          . "$RUNNER_TEMP/wheel-venv/bin/activate"
+          sh examples/demo/setup.sh --quickstart /tmp/dlr-quickstart
