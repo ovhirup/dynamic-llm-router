@@ -94,8 +94,8 @@ Alternatively, use `pipx install git+https://github.com/ovhirup/dynamic-llm-rout
 for an isolated CLI install. The quickstart below uses files from the checkout,
 so pipx users also need to clone it and enter its directory.
 
-Installing from the repository URL (a clone, or the `git+https://` URL above) is the
-supported install today. DLR is not published on PyPI. A **different project named
+DLR is not yet on PyPI; install from the repository URL (a clone, or the `git+https://`
+URL above). A **different project named
 `llm-router` exists on PyPI**, and `pip install llm-router` installs that project,
 not this one. If both are installed into one environment, their `llm-router` commands
 overwrite each other and can overwrite the same `llm_router` Python modules. **Remedy:**

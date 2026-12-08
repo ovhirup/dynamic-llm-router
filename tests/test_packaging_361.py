@@ -37,7 +37,7 @@ def _run_lines(workflow):
 class PackagingNameClashDocsTests(unittest.TestCase):
     def _assert_clash_note(self, text, where):
         flat = _flat(text)
-        self.assertIn('supported install today', flat, where)
+        self.assertIn('not yet on PyPI', flat, where)
         self.assertIn('repository URL', flat, where)
         self.assertRegex(flat, r'different project named `llm-router` exists on PyPI', where)
         self.assertRegex(flat, r'overwrite each other', where)

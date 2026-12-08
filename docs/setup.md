@@ -60,8 +60,8 @@ candidates, plus any pins you explicitly add.
 
 ## Install route and the `llm-router` name clash (Related: #361)
 
-The supported install today is from the repository URL: a clone with `python -m pip install -e .`,
-or `pipx install git+https://github.com/ovhirup/dynamic-llm-router`. DLR is not published on PyPI.
+DLR is not yet on PyPI; install from the repository URL: a clone with `python -m pip install -e .`,
+or `pipx install git+https://github.com/ovhirup/dynamic-llm-router`.
 A different project named `llm-router` exists on PyPI; installing both into one environment makes
 the two `llm-router` commands overwrite each other and can overwrite the same `llm_router` modules.
 **Remedy:** keep the two projects in **separate virtual environments** (or install DLR with **pipx**).
