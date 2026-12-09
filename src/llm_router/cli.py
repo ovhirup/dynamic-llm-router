@@ -3,6 +3,7 @@ import argparse
 import functools
 import json
 import os
+import platform
 from datetime import datetime, timezone
 from pathlib import Path
 import shutil
@@ -369,6 +370,8 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
             warnings.append(f'{name} is unmetered: not paced')
         if name == 'opencode':
             warnings.append('prompt passed in argv: visible to other local users in the process list')
+        if name == 'nativ' and platform.system() == 'Linux':
+            warnings.append('Nativ runs locally on macOS (Apple Silicon) only; on Linux use aider-ollama for a local model.')
     config.validate(config.deep_merge(config.defaults(), fragment))
     target = config.config_dir()
     path = target / 'config.json'
