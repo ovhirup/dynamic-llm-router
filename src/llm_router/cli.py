@@ -21,9 +21,10 @@ def build_parser():
     parser.add_argument('--version', action='version', version=f'llm-router {__version__}')
     parser.add_argument('--config', help='config JSON file (default: $LLM_ROUTER_CONFIG or <config dir>/config.json)')
     commands = parser.add_subparsers(dest='command', required=True)
-    from . import allocation_cli, batch_runner
+    from . import allocation_cli, batch_runner, memory_curator
     allocation_cli.register(commands)
     batch_runner.register(commands)
+    memory_curator.register(commands)
     from . import gate as quality_gate
     quality_gate.register_parser(commands)
 
@@ -538,6 +539,9 @@ def main(argv=None, *, policy=None):
     if args.command == 'plan':
         from . import allocation_cli
         return allocation_cli.run(args)
+    if args.command == 'memory':
+        from . import memory_curator
+        return memory_curator.run(args)
     if args.command == 'overnight':
         from . import overnight_runner, security
         if args.live and args.dry_run:
