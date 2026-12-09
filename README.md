@@ -120,10 +120,11 @@ overwrite it. This creates a tiny calculator Git repository at
 It does not change your normal router settings or Git identity.
 
 The script configures an explicitly **unmetered custom worker** called `demo`,
-runs `doctor` and `preflight --worker demo`, then runs `run-job` on the committed
-`tasks/negate.md` task. The worker is a deterministic Python script that adds
-`negate(3)` returning `-3` and a test. It demonstrates the job lifecycle; it does
-not call an AI model or demonstrate quota selection or cross-model review.
+runs `doctor` and `preflight --worker demo`, then runs the same **`llm-router run-job`**
+lifecycle as a real AI job on the committed `tasks/negate.md` task. The worker is a
+deterministic Python script that adds `negate(3)` returning `-3` and a test. It
+demonstrates the job lifecycle; it does not call an AI model or demonstrate quota
+selection or cross-model review.
 
 Success ends with “Committed locally” and a JSON job whose `status` is `committed`,
 `tests_status` is `passed`, and `leak_check.status` is `clean`. Its `commit` identifies
@@ -140,6 +141,22 @@ For real AI work, install and sign in to each chosen worker CLI first, then run
 checks live sign-in and can invoke a small worker probe; `run-task` and `run-job`
 need the configured worker to be usable. Custom local workers such as `demo`
 need no cloud sign-in. See the [demo guide](docs/demo.md) for details.
+
+## What needs which account
+
+Installing DLR needs **no AI account**. Each row below is what else a feature expects beyond that. See
+[configuration](docs/configuration.md), [workers](docs/workers.md), and [observers](docs/observers.md).
+
+| Feature | Account / sign-in | Optional or required |
+|---------|-------------------|----------------------|
+| [Zero-account quickstart](docs/demo.md#start-without-an-ai-account) | **No account** — `sh examples/demo/setup.sh --quickstart <dir>` runs the same `llm-router run-job` path with the deterministic `demo` worker only; no cloud worker CLI sign-in | Optional path (recommended first run) |
+| [Routing](docs/ROUTING_STRATEGY.md) and [quota meters](docs/observers.md#enablement-and-defaults-matrix) | **ChatGPT Plus** — `codex` signed in; official `codex app-server` meter **on by default** (`consult: always`). **SuperGrok** — `grok` signed in; experimental `/usage` screen reader **opt in** (`quota.grok-build.enabled`, `consult: always`). **Cursor Pro** — `cursor-agent` signed in; experimental `/usage` screen reader **opt in** (`quota.cursor.enabled`, `consult: fallback`). **Claude Code** — no supported meter today; list `claude` in `unmetered_workers` (experimental reader off). Other workers in `unmetered_workers` need no meter | **Required** for paced automatic `select` on a metered worker; unmetered workers do not require a reading; forcing a worker does not bypass full-size pacing |
+| [`run-job`](docs/demo.md) | Cloud workers (**Codex**, **Grok Build**, **Cursor**, **Claude**) need that worker's vendor CLI installed and signed in (`preflight` and per-job checks). Claude preflight always requires a personal profile (email/domain classification; rejects work or unknown); the job-time check runs only with `claude_account_check.enabled`. The recommended plan is personal Claude Pro; the classifier does not verify the plan. The quickstart uses the same `run-job` command via `setup.sh` with the local `demo` worker (no cloud sign-in) | **Required** vendor sign-in for real AI jobs; not required for the quickstart |
+| [Cross-worker review](#reviewing-without-claude) | Automatic review tries **Claude Code** when allowed — the recommended setup is personal Claude Pro; Claude preflight rejects work or unknown profiles, and job-time account checks are conditional on `claude_account_check.enabled`. Otherwise an **independent configured worker** for manual `run-task` review, or **human** review with no model sign-in | Optional automatic review — `run-job` can return `committed` with review pending without any reviewer signed in |
+| [Quota refresh](docs/scheduling.md) | No DLR account; refresh runs **enabled observers** against installed, signed-in worker CLIs (same as meters) | Optional scheduler — without a timer, `select` / `run-task` still read stale meters on demand |
+| [Local models](docs/workers.md) (`developer`, `aider-ollama`, `nativ`) | No cloud subscription — local HTTP endpoint or Ollama; register local custom workers in `unmetered_workers` (`developer` is always unmetered) | Optional workers (`developer` off by default) |
+| [Stackwich verification](#optional-stackwich-verification) | No separate sign-in — same worker CLI you already use for the job | Optional (`stackwich.enabled` and `supported` default false) |
+| [Notch](docs/allocation-policy.md#dispatch-records-and-notch) / `jobs --live-feed` | **No sign-in** for DLR; Notch UI rendering is **not shipped** in this repo (feed fields only; see [demo](docs/demo.md)) | Optional external UI |
 
 ## Configuration
 
