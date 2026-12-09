@@ -48,6 +48,23 @@ class ClaudePreflightPolicyTests(unittest.TestCase):
         self.assertIn("- fail: Claude is not installed (command 'claude' not found)\n", output.getvalue())
         profile_reader.assert_not_called()
 
+    def test_resolved_cli_checks_account_before_live_probe(self):
+        self.policy['run_task']['commands']['claude'] = ['claude', '-p']
+        self.sign_in_as('person@company.example')
+        calls = []
+
+        def fake_runner(argv, *args, **kwargs):
+            calls.append(argv)
+            return fixtures.FakeProc(1, stderr='Not logged in')
+
+        with patch.object(preflight, 'check_worker', preflight._real_check_worker), \
+                patch.object(preflight.shutil, 'which', return_value='/synthetic/bin/claude'):
+            self.assertEqual(self.check(fake_runner)['reason'], 'claude_account_work')
+            self.assertEqual(calls, [])
+            self.policy['claude_account_check'] = {'preflight': False}
+            self.assertEqual(self.check(fake_runner)['reason'], 'sign_in_expired')
+            self.assertEqual(calls, [['/synthetic/bin/claude', 'auth', 'status', '--text']])
+
     def test_default_policy_accepts_personal_domains(self):
         for domain in ('gmail.com', 'proton.me'):
             with self.subTest(domain=domain):
