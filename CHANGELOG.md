@@ -5,6 +5,17 @@ versions follow [SemVer](https://semver.org/) (0.x: minor versions may break con
 
 ## [Unreleased]
 
+- Honour a `--role` pin in `units run`, including units that already have a role in the file (#333, related: #135), with visible override reporting and `units create --role` support (#336).
+- Refresh quota meters during `run-job` (not during batch or eval) so mid-run handoff can see a fresher reading (#334, related: #324), with a bounded refresh-thread join (#338).
+- Stop `run-job` meta-review from false-rejecting Cursor (and other reviewed-worker) review-artifact commits (#335), with the exemption checked against committed paths (#337).
+- Accept a same-day Cursor meter reset after midnight (#332).
+- Add token burn-down (`llm-router usage` / `burn-down`) and a proactive mid-run switch before exhaustion (#329, related: #128, #9, #120). Refill-window preference is shipped (#342); remaining acceptance gaps are in `docs/burn-down-gaps-128.md`.
+- Treat stale meters as ineligible for routing instead of trusting them (#328, #324).
+- Use raw Git diffs in batch verifier prompts (#316).
+- Isolate leak-scan Git calls and handle staged binary files in `llm-router check` (#317, related: #294, #314).
+- Show the waiting-approval label at narrow `llm-router watch` widths (#319).
+- Land role-routing slices and a U6 diff-suppression fix (#326, related: #135, #305).
+
 - Add `llm-router preflight` (#330): a live sign-in check for each worker, including Claude's
   personal-account check and a 48-hour warning from `claude auth status --text`. `run-job` /
   `run-task` skip a worker that fails. When the macOS keychain item `claude-code-oauth-token`
