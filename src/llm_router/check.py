@@ -401,7 +401,7 @@ def check(policy, repo, base=None, review=False):
             _staged_patch, staged_paths = patches[1]
             for name in staged_paths:
                 path = repo / name
-                if not path.is_file() or path.stat().st_size > max_bytes:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
                     continue
                 shown = security.mask_private_terms(name, terms)
                 data = path.read_bytes()
