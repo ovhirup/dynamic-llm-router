@@ -1,4 +1,4 @@
-"""run-job: one task in a fresh git worktree + branch, tested, retried once, committed locally.
+"""run-job: one task in a fresh disposable clone + branch, tested, retried once, committed locally.
 
 Never touches the user's main checkout (its HEAD, branch, index or files), never commits on
 the base branch, never pushes. A leak-check hit blocks the commit.
@@ -335,6 +335,137 @@ def main_state(repo):
     return {'head': _git(repo, 'rev-parse', '-q', '--verify', 'HEAD').stdout.strip(),
             'branch': _git(repo, 'symbolic-ref', '-q', 'HEAD').stdout.strip(),
             'status': _git(repo, 'status', '--porcelain', '--untracked-files=all').stdout}
+
+
+def _clone_home(policy, job_id):
+    """Router-chosen directory holding one job's private repository. Never derived from worker-writable files."""
+    return _path(policy, 'jobs_dir', 'logs/jobs') / 'clones' / job_id
+
+
+_PUBLISH_HOOK = '''#!/bin/sh
+set -e
+common=$(git rev-parse --git-common-dir)
+source=$(git -C "$common" config --local --get router.source)
+branch=$(git -C "$common" config --local --get router.branch)
+[ -n "$source" ] && [ -n "$branch" ] || exit 0
+git push -q "$source" "HEAD:refs/heads/${branch}"
+'''
+
+
+def _install_publish_hook(clone, repo, branch):
+    hooks = clone / 'hooks'
+    hooks.mkdir(exist_ok=True)
+    hook = hooks / 'post-commit'
+    hook.write_text(_PUBLISH_HOOK)
+    hook.chmod(0o755)
+    _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
+    _git(clone, 'config', '--local', 'router.branch', branch, check=True)
+
+
+def _create_job_clone(repo, home, worktree, branch, base_sha):
+    """Check out `branch` at `worktree` from a private clone of `repo` (#402).
+
+    The job gets its own objects, refs, hooks and info files, so Git writes in the job never reach the
+    source .git or another job. This is not a sandbox: a process may still open the source by path.
+    The branch name is reserved in the source at the base; publish moves it to the job result and later commits.
+    """
+    clone = home / '.git'  # this name also works when safe.bareRepository=explicit
+    home.mkdir(parents=True, mode=0o700)
+    reserved = False
+    try:
+        (home / 'source').write_text(str(repo))  # lets cleanup work for a job that crashed before its record
+        _git(repo, 'branch', '--no-track', branch, base_sha, check=True)
+        reserved = True
+        # --no-local sends a pack: no hard links or alternates into the source object store.
+        _git(repo, 'clone', '-q', '--mirror', '--no-local', '--template=', '-o', 'origin', '--',
+             str(repo), str(clone), check=True)
+        _git(clone, 'config', '--local', '--remove-section', 'remote.origin', check=True)
+        common = Path(_git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir',
+                           check=True).stdout.rstrip('\n'))
+        _git(clone, 'config', '--local', 'include.path', str(common / 'config'), check=True)
+        config_text = (clone / 'config').read_text()
+        if not config_text.endswith('\n'):
+            config_text += '\n'
+        (clone / 'config').write_text(config_text + '[core]\n\tbare = true\n')
+        for name in ('hooks', 'info'):
+            if (common / name).is_dir():
+                shutil.copytree(common / name, clone / name, dirs_exist_ok=True,
+                                ignore_dangling_symlinks=True)
+        _install_publish_hook(clone, repo, branch)
+        # Included source config can point hooksPath elsewhere; keep hooks on the private clone.
+        _git(clone, 'config', '--local', 'core.hooksPath', str(clone / 'hooks'), check=True)
+        _git(clone, 'update-ref', '-d', f'refs/heads/{branch}', check=True)
+        _git(clone, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
+        _git(worktree, 'config', 'core.hooksPath', str(clone / 'hooks'), check=True)
+    except BaseException:
+        shutil.rmtree(worktree, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+        if reserved:
+            _git(repo, 'update-ref', '-d', f'refs/heads/{branch}', base_sha)
+        raise
+
+
+def _publish_branch(repo, clone, branch, sha):
+    """Fast-forward the source branch to `sha` from the job clone. Returns an error text, or '' on success."""
+    ref = f'refs/heads/{branch}'
+    env = _isolated_git_env()
+    expect = _git(repo, 'rev-parse', '-q', '--verify', ref, env=env).stdout.strip()
+    if expect and _git(repo, 'cat-file', '-e', sha + '^{commit}').returncode == 0:
+        if _git(repo, 'merge-base', '--is-ancestor', expect, sha).returncode != 0:
+            return 'job branch diverged from the source'
+    fetched = _git(repo, '-c', 'fetch.fsckObjects=true', 'fetch', '-q', '--no-tags',
+                   '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-maintenance', '--',
+                   str(clone), sha, env=env)
+    if fetched.returncode:
+        return security.redact(fetched.stderr.strip())[:300] or 'git fetch failed'
+    if expect and _git(repo, 'merge-base', '--is-ancestor', expect, sha).returncode != 0:
+        return 'job branch diverged from the source'
+    update = ['update-ref', ref, sha]
+    if expect:
+        update.append(expect)
+    else:
+        update.append('0' * len(sha))
+    moved = _git(repo, *update, env=env)
+    if moved.returncode:
+        return security.redact(moved.stderr.strip())[:300] or 'git update-ref failed'
+    return ''
+
+
+def _sync_job_branch_to_source(repo, clone, branch):
+    """Copy the job branch tip to the source when it is a fast-forward. Returns an error text, or '' on success."""
+    ref = f'refs/heads/{branch}'
+    tip = _git(clone, 'rev-parse', '-q', '--verify', ref).stdout.strip()
+    if not tip:
+        return ''
+    source_sha = _git(repo, 'rev-parse', '-q', '--verify', ref).stdout.strip()
+    if tip == source_sha:
+        return ''
+    error = _publish_branch(repo, clone, branch, tip)
+    if error:
+        return error
+    if _git(repo, 'rev-parse', '-q', '--verify', ref).stdout.strip() != tip:
+        return 'source branch head mismatch after publish'
+    return ''
+
+
+def _remove_job_clone(repo, home, worktree, branch, force=True):
+    """Remove a job's worktree and private repository. Returns an error text, or '' on success.
+
+    Commits on the job branch are copied to the source first, as they did when the worktree shared
+    the source refs. If that fails, or heads still differ, nothing is removed.
+    """
+    clone = home / '.git'
+    error = _sync_job_branch_to_source(repo, clone, branch) if branch else ''
+    if error:
+        return 'job branch not copied to the source: ' + error
+    removed = _git(clone, 'worktree', 'remove', *(['--force'] if force else []), str(worktree))
+    if removed.returncode:
+        return 'git worktree remove failed: ' + security.redact(removed.stderr.strip())[:300]
+    try:
+        shutil.rmtree(home)
+    except OSError as error:
+        return f'job clone not removed: {type(error).__name__}'
+    return ''
 
 
 class RepoLock:
@@ -1048,7 +1179,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         stamp = summary['output_stamp'] = reserve_output_stamp(out_dir, stamp, job_id)
         try:
             live_jobs_feed.write_stamp_record(jobs_dir, job_id, stamp)
-            _git(repo, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
+            _create_job_clone(repo, _clone_home(policy, job_id), worktree, branch, base_sha)
         except BaseException:
             try:
                 (out_dir / f'{stamp}-job.json').unlink()
@@ -1856,6 +1987,12 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
     sha = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
     if _git(worktree, 'symbolic-ref', '-q', 'HEAD').stdout.strip() != f'refs/heads/{summary["branch"]}':
         raise RuntimeError('worktree is not on the router branch')
+    error = _sync_job_branch_to_source(summary['repo'], _clone_home(policy, summary['job_id']) / '.git',
+                                       summary['branch'])
+    if error:
+        summary['status'] = 'commit_failed'
+        summary['warnings'].append('commit not copied to the source branch: ' + error)
+        return
     summary['commit'] = sha
     summary['diff_stat'] = _git(worktree, 'diff', '--stat', summary['base_sha'], sha).stdout.strip()
     diff_text = _git(worktree, 'diff', '--no-color', '--no-ext-diff', '--no-textconv',
@@ -1958,8 +2095,10 @@ def _finish(policy, summary, repo, worktree, branch, base_sha, keep):
     if leak and keep is None:
         summary['warnings'].append('leak check hit: worktree kept for review (nothing deleted)')
     if prune:
-        removed = _git(repo, 'worktree', 'remove', '--force', str(worktree))
-        summary['worktree_state'] = 'pruned' if removed.returncode == 0 else 'prune_failed'
+        error = _remove_job_clone(repo, _clone_home(policy, summary['job_id']), worktree, branch)
+        summary['worktree_state'] = 'prune_failed' if error else 'pruned'
+        if error:
+            summary['warnings'].append(error)
         branch_sha = _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
         if summary['commit'] is None and branch_sha == base_sha:
             deleted = _git(repo, 'branch', '-D', branch)
@@ -2027,7 +2166,15 @@ def cleanup(older_than, dry_run=False, policy=None, now=None):
         if common.returncode != 0 or not (worktree / '.git').is_file():
             report['skipped'].append({'worktree': str(worktree), 'why': 'not a git worktree'})
             continue
-        repo = Path(common.stdout.strip()).parent
+        home = _clone_home(policy, worktree.name)
+        cloned = home.is_dir()  # older jobs are worktrees of the source itself
+        try:
+            repo = Path((home / 'source').read_text()) if cloned else Path(common.stdout.strip()).parent
+        except OSError:
+            repo = None
+        if repo is None or not repo.is_dir():
+            report['skipped'].append({'worktree': str(worktree), 'why': 'source repository missing'})
+            continue
         job = jobs.get(str(worktree), {})
         artifacts = set(job.get('excluded_test_artifacts') or [])
         pending = changed_paths(worktree)
@@ -2050,7 +2197,13 @@ def cleanup(older_than, dry_run=False, policy=None, now=None):
             # --force only discards the job's own recorded test artifacts and untracked interpreter caches
             # (changed_paths hides those, so git still sees them as dirty); both were checked above.
             force = bool(pending) or _has_changes(worktree)
-            _git(repo, 'worktree', 'remove', *(['--force'] if force else []), str(worktree), check=True)
+            if cloned:
+                error = _remove_job_clone(repo, home, worktree, branch, force)
+                if error:
+                    report['skipped'].append({'worktree': str(worktree), 'why': error})
+                    continue
+            else:
+                _git(repo, 'worktree', 'remove', *(['--force'] if force else []), str(worktree), check=True)
             base_sha = job.get('base_sha')
             head = _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip() if branch else ''
             if branch.startswith(policy['run_job'].get('branch_prefix', 'router/')) and base_sha and head == base_sha:
