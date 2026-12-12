@@ -342,20 +342,45 @@ def _clone_home(policy, job_id):
     return _path(policy, 'jobs_dir', 'logs/jobs') / 'clones' / job_id
 
 
+# The source's own post-commit (#459) runs first, from a full copy of its hooks folder, under its real
+# name, so hooks that dispatch on basename "$0" or source siblings from dirname "$0" still work.
+# Publishing happens even when it fails; its status is then the hook's exit status (Git only reports it).
 _PUBLISH_HOOK = '''#!/bin/sh
-set -e
-common=$(git rev-parse --git-common-dir)
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+status=0
+if [ -x "$common/source-hooks/post-commit" ]; then
+    "$common/source-hooks/post-commit" "$@" || status=$?
+fi
 source=$(git -C "$common" config --local --get router.source)
 branch=$(git -C "$common" config --local --get router.branch)
-[ -n "$source" ] && [ -n "$branch" ] || exit 0
-git push -q "$source" "HEAD:refs/heads/${branch}"
+if [ -n "$source" ] && [ -n "$branch" ]; then
+    git push -q "$source" "HEAD:refs/heads/${branch}" || exit $?
+fi
+exit $status
 '''
+
+
+def _source_hooks_dir(repo, common):
+    """The hooks folder Git runs for `repo`: core.hooksPath when set (relative paths resolve against the
+    worktree top level, as Git does when it runs a hook), otherwise <git-common-dir>/hooks."""
+    top = _git(repo, 'rev-parse', '--show-toplevel').stdout.rstrip('\n') or str(repo)
+    found = _git(top, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks').stdout.rstrip('\n')
+    return Path(found) if found else common / 'hooks'
+
+
+def _copy_hooks(source, target):
+    if source.is_dir():
+        shutil.copytree(source, target, dirs_exist_ok=True, ignore_dangling_symlinks=True)
 
 
 def _install_publish_hook(clone, repo, branch):
     hooks = clone / 'hooks'
     hooks.mkdir(exist_ok=True)
     hook = hooks / 'post-commit'
+    if hook.is_file() and os.access(hook, os.X_OK):
+        # Keep the whole folder so the source hook finds its siblings; Git ignores non-executable hooks.
+        _copy_hooks(hooks, clone / 'source-hooks')
+    hook.unlink(missing_ok=True)  # never write through a copied symlink
     hook.write_text(_PUBLISH_HOOK)
     hook.chmod(0o755)
     _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
@@ -387,10 +412,9 @@ def _create_job_clone(repo, home, worktree, branch, base_sha):
         if not config_text.endswith('\n'):
             config_text += '\n'
         (clone / 'config').write_text(config_text + '[core]\n\tbare = true\n')
-        for name in ('hooks', 'info'):
-            if (common / name).is_dir():
-                shutil.copytree(common / name, clone / name, dirs_exist_ok=True,
-                                ignore_dangling_symlinks=True)
+        # Copy the hooks Git actually runs for the source, including a core.hooksPath folder (#459).
+        _copy_hooks(_source_hooks_dir(repo, common), clone / 'hooks')
+        _copy_hooks(common / 'info', clone / 'info')
         _install_publish_hook(clone, repo, branch)
         # Included source config can point hooksPath elsewhere; keep hooks on the private clone.
         _git(clone, 'config', '--local', 'core.hooksPath', str(clone / 'hooks'), check=True)
