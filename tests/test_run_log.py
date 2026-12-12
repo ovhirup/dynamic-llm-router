@@ -70,6 +70,43 @@ class OvernightCompletionTests(unittest.TestCase):
                     self.assertNotIn(text, body)
                 self.assertIn('[REDACTED]', body)
 
+    def test_top_level_failure_reason_survives_final_refused_attempt(self):
+        github = FakeGitHub()
+        credential = 'ghp_' + 'q7' * 18
+        result = completed(
+            status='failed', ok=False, commit=None,
+            failure_reason=' Worker timed out; ' + credential +
+                           ' /home/synthetic/work; PrivateDevice ',
+            attempts=[{'status': 'failed', 'failure_reason': 'Earlier attempt failed'},
+                      {'status': 'refused'}],
+            warnings=['Eligible workers exhausted'])
+        before = copy.deepcopy(result)
+        report = record(result, github, private_terms=('PrivateDevice',))
+        self.assertEqual(report['status'], 'written')
+        self.assertEqual(result, before)
+        body = github.issues[0]['body']
+        self.assertIn('**Outcome:** failed', body)
+        self.assertIn('**Reason:** Worker timed out; [REDACTED] [REDACTED]; [REDACTED]', body)
+        for text in (credential, '/home/synthetic/work', 'PrivateDevice',
+                     'Eligible workers exhausted', 'Earlier attempt failed'):
+            self.assertNotIn(text, body)
+
+    def test_top_level_reason_precedes_failure_reasons(self):
+        github = FakeGitHub()
+        record(completed(status='failed', ok=False, reason='Explicit reason',
+                         failure_reason='Top-level failure',
+                         attempts=[{'failure_reason': 'Attempt failure'}]), github)
+        self.assertIn('**Reason:** Explicit reason', github.issues[0]['body'])
+        self.assertNotIn('Top-level failure', github.issues[0]['body'])
+
+    def test_missing_top_level_failure_reason_uses_last_attempt_failure(self):
+        github = FakeGitHub()
+        record(completed(status='failed', ok=False,
+                         attempts=[{'failure_reason': 'Earlier failure'},
+                                   {'failure_reason': 'Last attempt failure'}],
+                         warnings=['Eligible workers exhausted']), github)
+        self.assertIn('**Reason:** Last attempt failure', github.issues[0]['body'])
+
     def test_missing_top_level_reason_uses_run_job_warning(self):
         github = FakeGitHub()
         record(completed(status='refused', ok=False, warnings=['Dependency missing']), github)
