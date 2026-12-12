@@ -13,7 +13,10 @@ import hashlib
 import json
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
+
+from . import run_log
 
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
@@ -201,17 +204,78 @@ def task_file_path(tasks_dir, item):
     return Path(tasks_dir) / f"{slug}-{digest}-{item['number']}.md"
 
 
+def record_job_result(result, *, repository, title, issues, github, private_terms=(), dry_run=False):
+    """Record one completed run-job JSON object using the caller's GitHub transport.
+
+    Pass the decoded saved result, not process stdout or worker output. PID-only and
+    unfinished run-job snapshots return pending without calling GitHub. This is the
+    completion path for asynchronous waves: supply the repository, issue references
+    and run_log_title from the plan once run-job has saved its final result JSON.
+
+    The input result is never changed. Publication status is separate from job status;
+    a privacy block returns a fixed safe reason, never scanner or exception text.
+    Transport errors propagate for caller retry, as in write_run_log. Serialize calls
+    for a shared title; replaying a completed result appends another entry.
+    """
+    if dry_run:
+        return {'status': 'dry_run'}
+    status = _text(result.get('status'))
+    if status in ('finished', 'failed', 'blocked'):
+        outcome = status
+    elif not result.get('finished_at'):
+        return {'status': 'pending'}
+    elif status == 'committed' and result.get('ok'):
+        outcome = 'finished'
+    elif status.startswith('blocked_') or status in (
+            'refused', 'no_tests', 'diff_out_of_scope', 'handoff_to_orchestrator', 'review_rejected'):
+        outcome = 'blocked'
+    elif result.get('ok') is False:
+        outcome = 'failed'
+    else:
+        raise ValueError('Unrecognized completed run-job outcome')
+
+    workers = result.get('workers') or []
+    tests = result.get('tests') or []
+    attempts = result.get('attempts') or []
+    warnings = result.get('warnings') or []
+    reason = (_text(result.get('reason'))
+              or (_text(attempts[-1].get('failure_reason')) if attempts else '')
+              or (_text(warnings[-1]) if warnings else '') or status)
+    entry = run_log.RunEntry(
+        started_at=_text(result.get('started_at')),
+        finished_at=_text(result.get('finished_at')),
+        worker=_text(result.get('worker')) or (_text(workers[-1]) if workers else '') or 'not selected',
+        job_id=_text(result.get('job_id')), issues=issues,
+        commit=_text(result.get('commit')) or 'none',
+        test_result=(_text(result.get('tests_status'))
+                     or (_text(tests[-1].get('status')) if tests else '') or 'not run'),
+        outcome=outcome, reason=reason,
+    )
+    try:
+        number = run_log.write_run_log(repository, title, entry, github, private_terms=private_terms)
+    except run_log.RunLogBlocked:
+        return {'status': 'blocked', 'reason': 'Run log publication blocked by privacy scan'}
+    return {'status': 'written', 'issue_number': number}
+
+
 def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, start=default_start,
-             limit=DEFAULT_LIMIT, dry_run=True, executable='llm-router'):
+             limit=DEFAULT_LIMIT, dry_run=True, executable='llm-router', github=None,
+             run_log_title=None, private_terms=()):
     """Plan (and unless dry_run, start) one overnight wave. Returns the plan dict.
 
     Order of work: preflight first, then the board read, then selection. No job starts if no
     worker passed preflight. The wave size is capped by both `limit` and the number of
     workers that passed preflight, so a failed sign-in removes that worker's slot.
+
+    Terminal results supplied by start are logged when github is configured. The
+    default starter returns only a PID: retain dispatch metadata and mark the log
+    pending for record_job_result rather than inventing a completed outcome.
     """
+    wave_started_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
     preflight = run_preflight(run, executable)
     plan = {'dry_run': bool(dry_run), 'preflight': preflight, 'jobs': [], 'skipped': [],
-            'started': [], 'ok': True}
+            'started': [], 'ok': True,
+            'run_log_title': run_log_title or f'Overnight {wave_started_at[:10]}'}
     usable = preflight['usable']
     if not usable:
         plan['ok'] = False
@@ -246,8 +310,17 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
         return plan
     if not tasks_dir:
         raise ValueError('tasks_dir is required to start jobs')
+    private_terms = tuple(private_terms)
     Path(tasks_dir).mkdir(parents=True, exist_ok=True)
     for job, item in zip(plan['jobs'], planned):
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
-        plan['started'].append(start(job['argv']))
+        job['started_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        result = start(job['argv'])
+        plan['started'].append(result)
+        snapshot = {'started_at': job['started_at'], **result}
+        job['run_log'] = record_job_result(
+            snapshot, repository=job['repo'], title=plan['run_log_title'],
+            issues=(job['number'],), github=github, private_terms=private_terms,
+        ) if github is not None else {'status': 'pending', 'reason':
+                                     'Record saved run-job JSON with record_job_result and a GitHub transport'}
     return plan
