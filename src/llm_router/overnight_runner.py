@@ -15,6 +15,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from . import job_dispatch
+
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
 READY = 'ready'
@@ -186,10 +188,15 @@ def job_argv(repo_path, task_file, executable='llm-router'):
 
 
 def task_text(item):
-    return (f"# {item['title']} (Related: #{item['number']})\n\n"
-            f"Issue: {item['repo']}#{item['number']}\n\n"
-            f"{item['body']}\n\n"
-            f"Commit text: conventional style, Related: #{item['number']}, never Closes/Fixes/Resolves.\n")
+    """The item's task file, rendered from the shared task-file template."""
+    return job_dispatch.render_task_file(
+        title=f"{item['title']} (Related: #{item['number']})",
+        body=(f"Issue: {item['repo']}#{item['number']}\n\n"
+              f"{item['body']}\n\n"
+              f"Commit text: conventional style, Related: #{item['number']}, never Closes/Fixes/Resolves."),
+        definition_of_verified=(
+            f"Every done-check in issue #{item['number']} is met, a test that covers the requested behavior "
+            'passes, and the repository test command passes with 0 skipped.'))
 
 
 def task_file_path(tasks_dir, item):
@@ -248,6 +255,8 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
         raise ValueError('tasks_dir is required to start jobs')
     Path(tasks_dir).mkdir(parents=True, exist_ok=True)
     for job, item in zip(plan['jobs'], planned):
+        # Replaced, not exclusively created: the path is stable per issue, so a later wave that reuses
+        # tasks_dir must be able to start the same issue again with its current text.
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
         plan['started'].append(start(job['argv']))
     return plan

@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from helpers import load_policy
-from llm_router import alerts, cli, triggers
+from llm_router import alerts, cli, job_dispatch, triggers
 
 
 class EventTriggersTests(unittest.TestCase):
@@ -75,6 +76,66 @@ class EventTriggersTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 3)
         self.assertEqual(alerts.open_alerts(self.policy), [])  # least-attention: quiet on success
+
+    def _issue_event(self, **extra):
+        return {'kind': 'issue_labeled', 'author': 'ovhirup', 'labels': ['dlr'],
+                'issue_number': 42, 'title': 'Add feature X', 'body': 'Do X', **extra}
+
+    def test_every_event_kind_writes_the_task_template(self):
+        branch = 'cursor/42-feature-x'
+        for event, heading, body, check in [
+            (self._issue_event(), '# Issue #42: Add feature X\n', 'Do X', 'requested in issue #42 passes'),
+            ({'kind': 'ci_failed', 'author': 'ovhirup', 'branch': branch, 'run_id': 1, 'check_name': 'pytest',
+              'log_tail': 'AssertionError'},
+             f'# Fix CI failure on `{branch}`\n', '```\nAssertionError\n```',
+             f'failed CI check `pytest` passes when its command is re-run on `{branch}`'),
+            ({'kind': 'pr_comment', 'author': 'ovhirup', 'branch': branch, 'pr_number': 150, 'comment_id': 5,
+              'body': '@dlr also update docs'},
+             f'# PR #150 follow-up on `{branch}`\n', '@dlr also update docs',
+             f'comment on PR #150 is in the diff on `{branch}`'),
+        ]:
+            with self.subTest(kind=event['kind']):
+                path = Path(triggers.handle_event(self.policy, event)['task_file'])
+                text = path.read_text(encoding='utf-8')
+                self.assertTrue(text.startswith(heading), text)
+                self.assertIn(body, text)
+                verified = text.split('## Definition of verified', 1)[1].split('## Expected outcome', 1)
+                self.assertEqual(len(verified), 2)
+                self.assertIn(check, verified[0])
+                self.assertIsNone(job_dispatch.parse_allowed_paths(text))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_blank_definition_of_verified_is_refused(self):
+        with patch.dict(triggers.DEFINITION_OF_VERIFIED, issue_labeled='  '):
+            with self.assertRaises(job_dispatch.Refused):
+                triggers.handle_event(self.policy, self._issue_event())
+        self.assertFalse((self.base / 'tasks').exists())
+
+    def test_existing_task_file_is_refused_not_overwritten(self):
+        path = self.base / 'tasks' / 'issue_labeled-evt-1.md'
+        path.parent.mkdir()
+        path.write_text('keep me', encoding='utf-8')
+        calls = []
+        with self.assertRaises(job_dispatch.Refused):
+            triggers.handle_event(self.policy, self._issue_event(event_id='evt-1'),
+                                  dispatch_fn=lambda **kwargs: calls.append(kwargs))
+        self.assertEqual(path.read_text(encoding='utf-8'), 'keep me')
+        self.assertEqual(calls, [])
+        self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
+
+    def test_failed_dispatch_can_be_retried(self):
+        def failing(**kwargs):
+            self.assertTrue(Path(kwargs['task_file']).is_file())
+            raise RuntimeError('transient')
+
+        event = self._issue_event()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'transient'):
+                triggers.handle_event(self.policy, event, dispatch_fn=failing)
+        retry = triggers.handle_event(self.policy, event, dispatch_fn=lambda **kwargs: {'job_id': 'job-1'})
+        self.assertTrue(retry['dispatched'])
+        self.assertEqual(retry['job_id'], 'job-1')
+        self.assertTrue(Path(retry['task_file']).is_file())
 
     def test_cli_triggers_status_outputs_json(self):
         out = io.StringIO()

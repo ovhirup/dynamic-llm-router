@@ -22,10 +22,19 @@ import os
 from pathlib import Path
 import re
 
-from . import alerts, config, security, selection
+from . import alerts, config, job_dispatch, security, selection
 
 EVENT_KINDS = ('issue_labeled', 'ci_failed', 'pr_comment')
 MENTION_RE = re.compile(r'(?i)(?:^|\s)(?:@dlr|/dlr|\bdlr\b)')
+# Default "Definition of verified" per event kind: the check that proves the event was handled.
+DEFINITION_OF_VERIFIED = {
+    'issue_labeled': ('A test that covers the behavior requested in issue #{issue_number} passes, and the '
+                      'repository test command passes with 0 skipped.'),
+    'ci_failed': ('The failed CI check `{check_name}` passes when its command is re-run on `{branch}`, and the '
+                  'repository test command passes with 0 skipped.'),
+    'pr_comment': ('The change requested in the comment on PR #{pr_number} is in the diff on `{branch}`, and the '
+                   'repository test command passes with 0 skipped.'),
+}
 
 
 def triggers_config(policy=None):
@@ -119,31 +128,29 @@ def validate_event(policy, event):
 
 
 def _write_task_file(policy, event_id, event):
+    """Create the event's task file from the template. Refuses a path that already exists."""
     kind = event['kind']
-    directory = tasks_dir(policy)
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f'{kind}-{event_id}.md'
+    path = tasks_dir(policy) / f'{kind}-{event_id}.md'
+    branch = security.redact(str(event.get('branch') or ''))
+    check_name = security.redact(str(event.get('check_name') or 'ci'))
     if kind == 'issue_labeled':
-        title = security.redact(str(event.get('title') or f"Issue #{event.get('issue_number')}"))
-        body = security.redact(str(event.get('body') or ''))
-        text = f"# Issue #{event.get('issue_number')}: {title}\n\n{body}\n"
+        issue = f"Issue #{event.get('issue_number')}"
+        title = f"{issue}: {security.redact(str(event.get('title') or issue))}"
+        body = event.get('body')
         task_class = 'feature'
     elif kind == 'ci_failed':
-        branch = security.redact(str(event.get('branch') or ''))
         log_tail = security.redact(str(event.get('log_tail') or ''))
-        text = (f"# Fix CI failure on `{branch}`\n\n"
-                f"CI check `{security.redact(str(event.get('check_name') or 'ci'))}` failed.\n\n"
-                f"## Failure log\n```\n{log_tail[:2000]}\n```\n")
+        title = f'Fix CI failure on `{branch}`'
+        body = f'CI check `{check_name}` failed.\n\n## Failure log\n```\n{log_tail[:2000]}\n```'
         task_class = 'bugfix'
     else:
-        branch = security.redact(str(event.get('branch') or ''))
-        comment = security.redact(str(event.get('body') or ''))
-        text = f"# PR #{event.get('pr_number')} follow-up on `{branch}`\n\n{comment}\n"
+        title = f"PR #{event.get('pr_number')} follow-up on `{branch}`"
+        body = event.get('body')
         task_class = 'feature'
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as handle:
-        handle.write(text)
-    os.chmod(path, 0o600)
+    verified = DEFINITION_OF_VERIFIED[kind].format(
+        issue_number=event.get('issue_number'), pr_number=event.get('pr_number'),
+        branch=branch, check_name=check_name)
+    job_dispatch.write_task_file(path, title, body, verified)
     return path, task_class
 
 
@@ -163,7 +170,12 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
     base = event.get('branch') if event['kind'] in ('ci_failed', 'pr_comment') else event.get('base')
     job_result = None
     if dispatch_fn is not None:
-        job_result = dispatch_fn(repo=repo, task_file=str(task_path), base=base, task_class=task_class)
+        try:
+            job_result = dispatch_fn(repo=repo, task_file=str(task_path), base=base, task_class=task_class)
+        except BaseException:
+            # The event is not recorded as seen, so drop the file this call created or a retry is refused.
+            task_path.unlink(missing_ok=True)
+            raise
     job_id = (job_result or {}).get('job_id') or f'trigger-{eid}'
     record = {
         'event_id': eid,
