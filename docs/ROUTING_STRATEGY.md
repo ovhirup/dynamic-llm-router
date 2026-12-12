@@ -128,7 +128,7 @@ Diffed against `grok-bot-token-saver`, `crew-contract`, and `grok-bot-profiles`:
 
 ## 8. Overnight runner [Shipped; #340 / #353, live opt-in]
 
-Unattended waves should keep work moving without a human pasting prompts, and without leaving refill windows unused (#339). Dispatch (#340), the standalone run-log module (#341), and refill-window preference (#342) are on main; automatic run-log integration remains a gap.
+Unattended waves should keep work moving without a human pasting prompts, and without leaving refill windows unused (#339). Dispatch (#340), the run-log writer (#341), and refill-window preference (#342) are on main. Overnight waves retain dispatch metadata and provide completion recording as described below.
 
 - `src/llm_router/overnight_runner.py` reads the roadmap board without changing it. It keeps open, well-scoped issues whose status is Ready: each needs a title and body, and must not carry an epic, needs-design or blocked label. P1 bugs come first, then the rest by priority.
 - An issue that is In progress anywhere on the board is never started or reassigned.
@@ -149,7 +149,7 @@ entry. Later entries become comments; a closed matching issue is reused.
 The caller supplies `github(method, path, **kwargs)`, returning decoded GitHub REST
 JSON: GET issue lists receive `params` with state, page and per_page; POST issue
 creation and comments receive `json`. There is no built-in transport, credential
-lookup or run-job integration. Callers must serialize concurrent writers for a
+lookup in the writer. Callers must serialize concurrent writers for a
 title because GitHub cannot atomically look up and create an issue by title.
 
 Title and entry fields pass through router credential redaction, then email,
@@ -160,3 +160,27 @@ outcome reason belong in the entry. The final sanitized title and body pass thro
 fixed safe message and blocks publication. Failed and blocked jobs still record
 their sanitized reason when the privacy gate passes. Transport errors propagate
 to the caller rather than reporting a successful post.
+
+### Overnight result recording (Related: #339)
+
+`overnight_runner.run_wave(..., github=transport, run_log_title=title)` sends
+terminal job results through the writer. The default live CLI starts jobs
+asynchronously, so its plan retains each issue, dispatch start time, PID and a
+`pending` run-log status, plus a stable `run_log_title` for completion. Dispatch
+does not publish a terminal entry. Dry plans never call the log transport.
+
+After run-job saves its final result JSON, the caller decodes it and calls
+`overnight_runner.record_job_result(result, repository=repository, title=title,
+issues=issues, github=transport, private_terms=())`, using the repository, issue
+number and log title retained in the plan. This explicit completion function
+requires no board read or live worker invocation. It maps a committed job to
+`finished`, preserves failed and blocked outcomes and reasons, and records the
+selected worker, job id, start time, commit and test status. Missing commits or
+tests are recorded as `none` or `not run`; worker selection that never occurred
+is recorded as `not selected`.
+
+The result object is unchanged. The function returns the log issue number on
+success or a separate `blocked` publication status with a fixed safe reason
+when the privacy scan refuses the entry. It never returns finding text.
+Redaction and scanning remain in the writer. Callers must serialize completion
+writes and avoid replaying a result, since repeated calls append another entry.
