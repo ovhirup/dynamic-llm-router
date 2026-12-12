@@ -239,6 +239,7 @@ def record_job_result(result, *, repository, title, issues, github, private_term
     attempts = result.get('attempts') or []
     warnings = result.get('warnings') or []
     reason = (_text(result.get('reason'))
+              or _text(result.get('failure_reason'))
               or (_text(attempts[-1].get('failure_reason')) if attempts else '')
               or (_text(warnings[-1]) if warnings else '') or status)
     entry = run_log.RunEntry(
