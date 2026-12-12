@@ -452,7 +452,7 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
         if cached:
             for name in changed_paths(cwd, base, cached=True):
                 path = Path(cwd) / name
-                if not path.is_file() or path.stat().st_size > max_bytes:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
                     continue
                 shown = mask_private_terms(name, terms)
                 data = path.read_bytes()
