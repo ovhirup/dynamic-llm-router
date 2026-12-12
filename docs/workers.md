@@ -89,6 +89,89 @@ or claude.ai connectors.
 - **Hark (`com.harklabs.hark.mac`):** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
 
+## Local models on Linux
+
+For a small draft on a Linux machine without a GPU, try Aider with a local Ollama
+model. No AI provider sign-in is needed for this route. This is separate from the
+[deterministic quickstart](../README.md#quickstart-no-ai-account-needed), which
+does not download or run a model. Nativ is for macOS on Apple Silicon, not Linux.
+
+### Install and choose a model
+
+1. Install DLR from the [README](../README.md#install) and keep its virtual
+   environment active.
+2. Install Ollama using the [official Linux instructions](https://docs.ollama.com/linux).
+   Run `ollama list` to check that the server is reachable. If you did not start
+   a service, run `ollama serve` in another terminal.
+3. Install Aider in its own tool environment using the
+   [Aider installation guide](https://aider.chat/docs/install.html). For example,
+   with uv installed: `uv tool install --python 3.12 aider-chat`.
+   Check that `aider --version` works in the same terminal as DLR.
+4. Pull the small model first:
+
+   ```sh
+   ollama pull qwen2.5-coder:1.5b
+   ```
+
+   The [Ollama catalog](https://ollama.com/library/qwen2.5-coder) lists this
+   download at about 1 GB. That is disk size, not a RAM or speed guarantee.
+   `ollama pull qwen2.5-coder:14b` is the larger option (about 9 GB on disk)
+   and matches the packaged Aider/Ollama preset without a model-name edit.
+
+### Run one local draft
+
+Use a fresh terminal so the temporary router settings do not replace your normal
+ones. Start in the DLR source checkout with its virtual environment active.
+The commands below use the small model. On a new machine, make sure Git can
+create a commit with your configured name and email.
+
+```sh
+demo_dir="$(mktemp -d)"
+unset LLM_ROUTER_CONFIG
+export LLM_ROUTER_CONFIG_DIR="$demo_dir/router-config"
+export LLM_ROUTER_STATE_DIR="$demo_dir/router-state"
+export OLLAMA_API_BASE=http://127.0.0.1:11434
+
+llm-router init --workers aider-ollama --non-interactive
+python3 - "$LLM_ROUTER_CONFIG_DIR/config.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+policy = json.loads(path.read_text())
+command = policy["workers"]["aider-ollama"]["command"]
+command[command.index("--model") + 1] = "ollama_chat/qwen2.5-coder:1.5b"
+command.extend(["--no-analytics", "--no-check-update"])
+path.write_text(json.dumps(policy, indent=2) + "\n")
+PY
+llm-router doctor
+ollama list
+
+sh examples/demo/setup.sh "$demo_dir/sample"
+printf '%s\n' '.aider*' >> "$demo_dir/sample/.git/info/exclude"
+llm-router run-job --repo "$demo_dir/sample" \
+  --task-file "$demo_dir/sample/tasks/negate.md" --size draft \
+  --test-cmd 'python3 -m unittest discover -s tests -v'
+```
+
+For 14B, change the model in the snippet to `ollama_chat/qwen2.5-coder:14b`;
+leave the two Aider flags in place. If the first job works, expect a passing test
+result and a local `router/*` commit. Keep Aider's local history out of the
+commit using the sample's exclude rule above. A small model can fail to produce
+the requested edit; inspect the job result and test output rather than assuming
+success. First-run time depends on the download, model load and CPU. If DLR
+reports `local_busy`, wait for the other local-model job to finish before retrying.
+
+Inspect the diff and test output yourself. The local worker does not supply an
+independent review; follow [Reviewing without Claude](#reviewing-without-claude)
+where a recorded verdict is required. This example does not push anything.
+
+Related work: [Aider/Ollama reliability](https://github.com/ovhirup/dynamic-llm-router/issues/14),
+and issues [#16](https://github.com/ovhirup/dynamic-llm-router/issues/16),
+[#17](https://github.com/ovhirup/dynamic-llm-router/issues/17) and
+[#18](https://github.com/ovhirup/dynamic-llm-router/issues/18).
+
 ## 4. Packaged worker presets
 
 - [aider](../src/llm_router/examples/workers/aider.json): `aider --yes-always --no-auto-commits --no-gitignore --message-file {prompt_file}`;
