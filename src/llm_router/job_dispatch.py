@@ -334,7 +334,8 @@ def main_state(repo):
     """Fingerprint of the user's checkout: HEAD sha, branch, index/worktree status."""
     return {'head': _git(repo, 'rev-parse', '-q', '--verify', 'HEAD').stdout.strip(),
             'branch': _git(repo, 'symbolic-ref', '-q', 'HEAD').stdout.strip(),
-            'status': _git(repo, 'status', '--porcelain', '--untracked-files=all').stdout}
+            'status': _git(repo, 'status', '--porcelain', '--untracked-files=all',
+                           env=_isolated_git_env()).stdout}
 
 
 def _clone_home(policy, job_id):
@@ -909,7 +910,8 @@ def changed_paths(cwd):
 
 
 def _has_changes(cwd):
-    return bool(_git(cwd, 'status', '--porcelain', '--untracked-files=all').stdout.strip())
+    return bool(_git(cwd, 'status', '--porcelain', '--untracked-files=all',
+                     env=_isolated_git_env()).stdout.strip())
 
 
 def _report_leak_check(policy, worktree, base_sha):
