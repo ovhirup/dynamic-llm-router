@@ -337,6 +337,59 @@ class MemoryCuratorTests(unittest.TestCase):
             with self.subTest(text=text[:10]), self.assertRaises(ValueError):
                 self.curate([], text=text)
 
+    def test_apply_fsyncs_parent_directory_after_replace(self):
+        import os
+
+        events = []
+        replace = Path.replace
+        parent_status = self.root.stat()
+
+        def record_replace(source, destination):
+            result = replace(source, destination)
+            events.append('replace')
+            return result
+
+        def record_fsync(descriptor):
+            status = os.fstat(descriptor)
+            if stat.S_ISDIR(status.st_mode):
+                self.assertEqual((status.st_dev, status.st_ino),
+                                 (parent_status.st_dev, parent_status.st_ino))
+                events.append('directory fsync')
+            else:
+                events.append('file fsync')
+            return mock.DEFAULT
+
+        with mock.patch('os.fsync', wraps=os.fsync) as fsync, \
+                mock.patch.object(Path, 'replace', autospec=True, side_effect=record_replace):
+            fsync.side_effect = record_fsync
+            code, out, err = self.command(
+                [{'kind': 'decision', 'text': 'Use local fixtures.'}], apply=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(events, ['file fsync', 'replace', 'directory fsync'])
+        self.assertIn('Use local fixtures.', self.agents.read_text())
+
+    def test_directory_fsync_failure_keeps_successful_apply(self):
+        import os
+
+        directories = []
+
+        def fail_directory_fsync(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                self.assertIn('Use local fixtures.', self.agents.read_text())
+                directories.append(descriptor)
+                raise OSError('synthetic directory fsync failure')
+            return mock.DEFAULT
+
+        with mock.patch('os.fsync', wraps=os.fsync) as fsync:
+            fsync.side_effect = fail_directory_fsync
+            code, out, err = self.command(
+                [{'kind': 'decision', 'text': 'Use local fixtures.'}], apply=True)
+        self.assertEqual(len(directories), 1)
+        self.assertEqual(code, 0, err)
+        self.assertIn('Use local fixtures.', self.agents.read_text())
+        self.assertEqual({p.name for p in self.root.iterdir()},
+                         {'.git', 'AGENTS.md', 'proposals.json'})
+
 
 if __name__ == '__main__':
     unittest.main()
