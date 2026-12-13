@@ -141,6 +141,9 @@ def _copy_files(repo, scratch, env, populated=None, prefix='', submodule_roots=N
         src, dest = repo / name, scratch / name
         if not src.is_relative_to(repo) or '..' in Path(name).parts or '.git' in Path(name).parts:
             raise jobs.Refused('unsafe path in the checkout')
+        # Skip parent links before resolving or copying; validate direct links below.
+        if not security.repo_relative_path_safe_to_read(repo, Path(name).parent):
+            continue
         if not src.parent.resolve().is_relative_to(repo):
             raise jobs.Refused('checkout path points outside the repository')
         if src.is_symlink():

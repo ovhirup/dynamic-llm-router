@@ -523,6 +523,10 @@ def scan_tree(root, terms, allow=(), max_bytes=1_000_000, history=False):
     else:
         names = [n for n in listed.stdout.split('\0') if n]
     for name in names:
+        shown_name = mask_private_terms(name, terms)
+        hits = [t for t in terms or [] if t.lower() in name.lower()]
+        if hits:
+            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
         path = root / name
         if (not repo_relative_path_safe_to_read(root, name) or path.is_symlink()
                 or not path.is_file() or path.stat().st_size > max_bytes):
@@ -530,12 +534,8 @@ def scan_tree(root, terms, allow=(), max_bytes=1_000_000, history=False):
         data = path.read_bytes()
         if b'\0' in data[:8192]:
             continue
-        shown_name = mask_private_terms(name, terms)
         for number, kind, masked in scan_text(data.decode('utf-8', 'replace'), terms, allow):
             findings.append({'file': f'{shown_name}:{number}', 'kind': kind, 'match': masked})
-        hits = [t for t in terms or [] if t.lower() in name.lower()]
-        if hits:
-            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
     if history and listed.returncode == 0:
         log = _leak_git(root, 'log', '--all', '-p', '--no-color', '--no-textconv',
                         '--format=%H%n%an <%ae>%n%B',

@@ -99,45 +99,55 @@ class ParentSymlinkLeakScanTests(unittest.TestCase):
         self.assertEqual(result['status'], 'clean')
         self.assertEqual(result['findings'], [])
 
-    def _staged_path_findings(self, checkout, base):
-        staged_paths = security.changed_paths(checkout, base, cached=True)
-        max_bytes = 1_000_000
-        terms, allow = None, ()
-        findings = []
-        for name in staged_paths:
-            path = checkout / name
-            if (not security.repo_relative_path_safe_to_read(checkout, name) or path.is_symlink()
-                    or not path.is_file() or path.stat().st_size > max_bytes):
-                continue
-            shown = security.mask_private_terms(name, terms)
-            data = path.read_bytes()
-            if b'\0' in data[:8192]:
-                continue
-            for number, kind, _masked in security.scan_text(
-                    data.decode('utf-8', 'replace'), terms, allow):
-                findings.append({'file': f'{shown}:{number}', 'kind': kind})
-        return findings
+    def test_scan_tree_reports_private_path_behind_parent_symlink(self):
+        self._seed_sub_file()
+        (self.repo / 'sub' / 'JuniperInternal.txt').write_text('clean index line\n')
+        self.commit(self.repo)
+        (self.outside / 'JuniperInternal.txt').write_text(self.secret_outside)
+        shutil.rmtree(self.repo / 'sub')
+        (self.repo / 'sub').symlink_to(self.outside, target_is_directory=True)
+        result = security.scan_tree(self.repo, ['JuniperInternal'])
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['findings'], [
+            {'file': 'sub/Ju***l.txt (path)', 'kind': 'private_term', 'match': 'Ju***l'},
+        ])
 
     def test_check_staged_paths_loop_skips_secret_behind_parent_symlink(self):
         scrub_git_env()
         target = self.root / 'worktree'
         self.git(self.repo, 'worktree', 'add', '-b', 'feature', str(target))
-        (target / '.gitignore').write_text('outside/\n')
-        in_repo_outside = target / 'outside'
-        (in_repo_outside / 'sub').mkdir(parents=True)
-        (in_repo_outside / 'sub' / 'f.txt').write_text(self.secret_outside)
+        (target / '.gitignore').write_text('')
+        (self.outside / 'sub').mkdir()
+        (self.outside / 'sub' / 'f.txt').write_text(self.secret_outside)
         tracked = target / 'dir' / 'sub'
         tracked.mkdir(parents=True)
         (tracked / 'f.txt').write_text('index line\n')
         self.git(target, 'add', 'dir/sub/f.txt', '.gitignore')
         self.git(target, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'add dir')
-        base = self.git(target, 'rev-parse', 'HEAD').strip()
         (tracked / 'f.txt').write_text('staged clean\n')
         self.git(target, 'add', 'dir/sub/f.txt')
-        (target / '.gitignore').write_text('outside/\ndir\n')
+        (target / '.gitignore').write_text('dir\n')
         shutil.rmtree(target / 'dir')
-        (target / 'dir').symlink_to('outside', target_is_directory=True)
-        self.assertEqual(self._staged_path_findings(target, base), [])
+        (target / 'dir').symlink_to(self.outside, target_is_directory=True)
+        policy = load_policy()
+        policy['run_task']['private_terms_file'] = str(self.root / 'missing-terms.txt')
+        settings = {'test_cmd': 'true', 'allow_no_tests': True}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (mock.patch.object(cli.config, 'load_policy', return_value=policy),
+              mock.patch.object(job_dispatch, 'repo_settings',
+                                side_effect=lambda _policy, path: settings if path == self.repo else {}),
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+            try:
+                code = cli.main(['check', '--repo', str(target), '--json'])
+            except SystemExit as error:
+                code = error.code
+        self.assertEqual(code, 0, (stdout.getvalue(), stderr.getvalue()))
+        self.assertEqual(stderr.getvalue(), '')
+        result = json.loads(stdout.getvalue())
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['tests']['status'], 'passed')
+        self.assertEqual(result['leak_check'], {'status': 'clean', 'findings': [],
+                                               'note': 'private terms file missing; secret scan only'})
 
     def test_check_staged_loop_skips_worktree_behind_parent_symlink(self):
         scrub_git_env()
