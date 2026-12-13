@@ -70,7 +70,8 @@ class JobCloneHooksTests(unittest.TestCase):
         # Hooks that dispatch on their own name (husky style) must still see "post-commit"; a sibling
         # helper next to the hook must still be found.
         self.hook(self.git_dir / 'hooks', 'helper.sh', f'echo "$(basename "$1")" >> "{log}"\n')
-        self.hook(self.git_dir / 'hooks', 'post-commit', '. "$(dirname "$0")/helper.sh" "$0"\n')
+        # dash does not pass arguments to sourced scripts; set the hook's parameters first.
+        self.hook(self.git_dir / 'hooks', 'post-commit', 'set -- "$0"\n. "$(dirname "$0")/helper.sh"\n')
         before = self.snapshot()
         self.worker(EDIT)
         result = self.job(test_cmd='true', keep=True)
