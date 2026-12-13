@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -71,6 +72,68 @@ class MemoryCuratorTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(out, '')
         self.assertEqual(self.agents.read_bytes(), before)
+
+    def test_failed_apply_preserves_original_and_removes_temporary_file(self):
+        def fail_replace(source, destination):
+            self.assertEqual(Path(source).parent, self.root)
+            self.assertNotEqual(Path(source), self.agents)
+            self.assertEqual(Path(destination), self.agents)
+            self.assertIn(b'Use local fixtures.', Path(source).read_bytes())
+            self.assertEqual(self.agents.read_bytes(), self.original.encode())
+            raise OSError('synthetic failure')
+
+        for operation in ('replace', 'fsync'):
+            self.agents.write_text(self.original)
+            failure = (mock.patch.object(Path, 'replace', autospec=True, side_effect=fail_replace)
+                       if operation == 'replace' else
+                       mock.patch('os.fsync', side_effect=OSError('synthetic failure')))
+            with self.subTest(operation=operation), failure:
+                code, out, err = self.command(
+                    [{'kind': 'decision', 'text': 'Use local fixtures.'}], apply=True)
+                self.assertEqual(self.agents.read_bytes(), self.original.encode())
+                self.assertEqual({p.name for p in self.root.iterdir()},
+                                 {'.git', 'AGENTS.md', 'proposals.json'})
+                self.assertEqual(code, 2, err)
+                self.assertEqual(out, '')
+
+    def test_apply_replaces_file_and_preserves_mode(self):
+        self.agents.chmod(0o640)
+        # An existing reader must retain the complete old file after replacement.
+        with self.agents.open('rb') as reader:
+            code, out, err = self.command(
+                [{'kind': 'decision', 'text': 'Use local fixtures.'}], apply=True)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(reader.read(), self.original.encode())
+        expected = self.original.replace(
+            '\n\n## Open', f'\n- {date.today().isoformat()}: Use local fixtures.\n\n## Open')
+        self.assertEqual(self.agents.read_bytes(), expected.encode())
+        self.assertEqual(stat.S_IMODE(self.agents.stat().st_mode), 0o640)
+        self.assertEqual({p.name for p in self.root.iterdir()},
+                         {'.git', 'AGENTS.md', 'proposals.json'})
+
+    def test_preview_preserves_content_metadata_and_directory_entries(self):
+        curator = importlib.import_module('llm_router.memory_curator')
+        self.proposals.write_text(json.dumps([
+            {'kind': 'decision', 'text': 'Use local fixtures.'}]))
+        before = self.agents.stat()
+        entries = set(self.root.iterdir())
+        result = curator.curate_file(self.root, self.proposals)
+        after = self.agents.stat()
+        self.assertIn('Use local fixtures.', result['text'])
+        self.assertEqual(self.agents.read_bytes(), self.original.encode())
+        self.assertEqual((after.st_ino, after.st_mode, after.st_mtime_ns),
+                         (before.st_ino, before.st_mode, before.st_mtime_ns))
+        self.assertEqual(set(self.root.iterdir()), entries)
+
+    def test_apply_refuses_directory_as_agents(self):
+        self.agents.unlink()
+        self.agents.mkdir()
+        code, out, err = self.command(
+            [{'kind': 'decision', 'text': 'Use local fixtures.'}], apply=True)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, '')
+        self.assertTrue(self.agents.is_dir())
+        self.assertEqual(list(self.agents.iterdir()), [])
 
     def test_dates_deduplicates_and_collapses_multiline_text(self):
         result = self.curate([
