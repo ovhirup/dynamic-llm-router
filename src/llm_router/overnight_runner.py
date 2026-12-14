@@ -167,6 +167,41 @@ def preflight_command(executable='llm-router'):
     return [executable, 'preflight', '--json']
 
 
+class _SkipReason(str):
+    """Machine reason for JSON and equality; human preflight message hangs off `.message`."""
+
+    __slots__ = ('message',)
+
+    def __new__(cls, reason, message=''):
+        obj = str.__new__(cls, reason or 'sign_in_failed')
+        obj.message = _text(message)
+        return obj
+
+
+def _skip_reason(row):
+    reason = _text((row or {}).get('reason')) or 'sign_in_failed'
+    return _SkipReason(reason, (row or {}).get('message'))
+
+
+def sign_out_notice(skipped):
+    """One-line summary naming each skipped worker and why (reason only, no secrets)."""
+    if not skipped:
+        return ''
+    parts = []
+    for name in sorted(skipped):
+        entry = skipped[name]
+        reason = entry if isinstance(entry, str) else _text(entry)
+        parts.append(f'{name} ({reason})')
+    return 'Preflight skipped: ' + ', '.join(parts) + '.'
+
+
+def wave_run_log_text(plan):
+    """Wave run-log title and comment; comment carries the sign-out notice when present."""
+    title = _text(plan.get('run_log_title'))
+    comment = _text(plan.get('sign_out_notice'))
+    return {'title': title, 'comment': comment}
+
+
 def run_preflight(run=default_run, executable='llm-router'):
     """Run `llm-router preflight --json` once. Returns {ran, usable, skipped}. Fails closed."""
     result = run(preflight_command(executable))
@@ -175,11 +210,10 @@ def run_preflight(run=default_run, executable='llm-router'):
         workers = report.get('workers') or {}
         if not isinstance(workers, dict):
             raise ValueError('workers is not a mapping')
-    except (ValueError, AttributeError):
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
         return {'ran': True, 'usable': [], 'skipped': {}, 'error': 'preflight output unreadable'}
     usable = [name for name, row in workers.items() if (row or {}).get('ok')]
-    skipped = {name: (row or {}).get('reason') or 'sign_in_failed'
-               for name, row in workers.items() if not (row or {}).get('ok')}
+    skipped = {name: _skip_reason(row) for name, row in workers.items() if not (row or {}).get('ok')}
     return {'ran': True, 'usable': usable, 'skipped': skipped}
 
 
@@ -277,6 +311,13 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     plan = {'dry_run': bool(dry_run), 'preflight': preflight, 'jobs': [], 'skipped': [],
             'started': [], 'ok': True,
             'run_log_title': run_log_title or f'Overnight {wave_started_at[:10]}'}
+    notice = sign_out_notice(preflight.get('skipped') or {})
+    if notice:
+        plan['sign_out_notice'] = notice
+    if preflight.get('error'):
+        plan['ok'] = False
+        plan['stopped'] = 'preflight_unreadable'
+        return plan
     usable = preflight['usable']
     if not usable:
         plan['ok'] = False
@@ -312,6 +353,16 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     if not tasks_dir:
         raise ValueError('tasks_dir is required to start jobs')
     private_terms = tuple(private_terms)
+    if github is not None and notice and plan['jobs']:
+        log_repo = plan['jobs'][0]['repo']
+        wave = wave_run_log_text(plan)
+        record_job_result(
+            {'started_at': wave_started_at, 'finished_at': wave_started_at, 'status': 'blocked',
+             'ok': False, 'reason': wave['comment'], 'worker': 'preflight', 'job_id': 'wave-preflight',
+             'workers': ['preflight'], 'commit': 'none', 'tests_status': 'not run'},
+            repository=log_repo, title=wave['title'], issues=tuple(),
+            github=github, private_terms=private_terms,
+        )
     Path(tasks_dir).mkdir(parents=True, exist_ok=True)
     for job, item in zip(plan['jobs'], planned):
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
