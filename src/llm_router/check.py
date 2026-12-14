@@ -14,6 +14,11 @@ DONE_CHECK = 'DONE_CHECK.md'
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 
+def _index_has_unmerged(repo, env):
+    listed = jobs._git(repo, 'ls-files', '-u', '-z', check=True, env=env).stdout
+    return any(filter(None, listed.split('\0')))
+
+
 def _base(repo, head, ref, env):
     if ref is not None:
         sha = jobs.resolve_base(repo, ref, env=env)
@@ -362,6 +367,8 @@ def check(policy, repo, base=None, review=False):
         timeout = settings.get('test_timeout_seconds', policy['run_job']['test_timeout_seconds'])
         # Refuse on submodule evidence before tests or review. Roots are computed once.
         sub_roots = _submodule_roots_for_evidence(repo, base_sha, head, leak_env)
+        if _index_has_unmerged(repo, leak_env):
+            raise jobs.Refused('index has unmerged paths; resolve the merge first')
         leak_opts = tasks.leak_options(policy)
         terms, allow = tasks.private_terms(policy), leak_opts['allow']
         max_bytes = leak_opts['max_bytes']
