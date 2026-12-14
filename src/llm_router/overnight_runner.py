@@ -16,7 +16,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import run_log
+from . import run_log, security
 
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
@@ -167,32 +167,29 @@ def preflight_command(executable='llm-router'):
     return [executable, 'preflight', '--json']
 
 
-class _SkipReason(str):
-    """Machine reason for JSON and equality; human preflight message hangs off `.message`."""
-
-    __slots__ = ('message',)
-
-    def __new__(cls, reason, message=''):
-        obj = str.__new__(cls, reason or 'sign_in_failed')
-        obj.message = _text(message)
-        return obj
-
-
 def _skip_reason(row):
-    reason = _text((row or {}).get('reason')) or 'sign_in_failed'
-    return _SkipReason(reason, (row or {}).get('message'))
+    return _text((row or {}).get('reason')) or 'sign_in_failed'
 
 
-def sign_out_notice(skipped):
-    """One-line summary naming each skipped worker and why (reason only, no secrets)."""
+def _skip_message(row):
+    """The human preflight message as plain, redacted, single-line text ('' if absent)."""
+    message = (row or {}).get('message')
+    if not isinstance(message, str):
+        return ''
+    return ' '.join(security.redact(message).split())
+
+
+def sign_out_notice(skipped, messages=None):
+    """One-line summary naming each skipped worker, its reason and its preflight message."""
     if not skipped:
         return ''
+    messages = messages or {}
     parts = []
     for name in sorted(skipped):
-        entry = skipped[name]
-        reason = entry if isinstance(entry, str) else _text(entry)
-        parts.append(f'{name} ({reason})')
-    return 'Preflight skipped: ' + ', '.join(parts) + '.'
+        reason = _text(skipped[name])
+        message = _text(messages.get(name))
+        parts.append(f'{name} ({reason}: {message})' if message else f'{name} ({reason})')
+    return 'Preflight skipped: ' + '; '.join(parts) + '.'
 
 
 def wave_run_log_text(plan):
@@ -203,7 +200,12 @@ def wave_run_log_text(plan):
 
 
 def run_preflight(run=default_run, executable='llm-router'):
-    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped}. Fails closed."""
+    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped, messages}.
+
+    `skipped[worker]` is the machine reason; `messages[worker]` is the redacted human
+    preflight message, both plain strings so they survive json.dumps and redact_obj.
+    Fails closed.
+    """
     result = run(preflight_command(executable))
     try:
         report = json.loads(result.get('stdout') or '')
@@ -211,10 +213,13 @@ def run_preflight(run=default_run, executable='llm-router'):
         if not isinstance(workers, dict):
             raise ValueError('workers is not a mapping')
     except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
-        return {'ran': True, 'usable': [], 'skipped': {}, 'error': 'preflight output unreadable'}
+        return {'ran': True, 'usable': [], 'skipped': {}, 'messages': {},
+                'error': 'preflight output unreadable'}
     usable = [name for name, row in workers.items() if (row or {}).get('ok')]
-    skipped = {name: _skip_reason(row) for name, row in workers.items() if not (row or {}).get('ok')}
-    return {'ran': True, 'usable': usable, 'skipped': skipped}
+    failed = {name: row for name, row in workers.items() if not (row or {}).get('ok')}
+    skipped = {name: _skip_reason(row) for name, row in failed.items()}
+    messages = {name: _skip_message(row) for name, row in failed.items() if _skip_message(row)}
+    return {'ran': True, 'usable': usable, 'skipped': skipped, 'messages': messages}
 
 
 def job_argv(repo_path, task_file, executable='llm-router'):
@@ -311,7 +316,7 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     plan = {'dry_run': bool(dry_run), 'preflight': preflight, 'jobs': [], 'skipped': [],
             'started': [], 'ok': True,
             'run_log_title': run_log_title or f'Overnight {wave_started_at[:10]}'}
-    notice = sign_out_notice(preflight.get('skipped') or {})
+    notice = sign_out_notice(preflight.get('skipped') or {}, preflight.get('messages') or {})
     if notice:
         plan['sign_out_notice'] = notice
     if preflight.get('error'):

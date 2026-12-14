@@ -4,7 +4,7 @@ import re
 import tempfile
 import unittest
 
-from llm_router import overnight_runner, run_log
+from llm_router import overnight_runner, run_log, security
 from test_overnight_runner_340 import FakeRunner, board_item
 from test_run_log_341 import FakeGitHub, entry
 
@@ -45,12 +45,50 @@ class PreflightNotice469Tests(unittest.TestCase):
         plan = overnight_runner.run_wave(repo_paths={REPO: REPO_PATH}, run=runner,
                                          start=lambda argv: {'pid': 1, 'argv': argv})
         row = plan['preflight']['skipped']['claude']
+        self.assertIs(type(row), str)
         self.assertEqual(row, 'sign_in_ending')
-        self.assertEqual(row.message, CLAUDE_MSG)
+        self.assertEqual(plan['preflight']['messages']['claude'], CLAUDE_MSG)
+        self.assertNotIn('codex', plan['preflight']['messages'])
         notice = plan['sign_out_notice']
         self.assertIn('claude', notice)
         self.assertIn('sign_in_ending', notice)
+        self.assertIn(CLAUDE_MSG, notice)
         self.assertNotRegex(json.dumps(plan), FORBIDDEN_IN_PLAN)
+
+    def test_message_survives_json_and_redaction(self):
+        runner = FakeRunner(
+            preflight=preflight_workers(
+                claude={'ok': False, 'reason': 'sign_in_ending', 'message': CLAUDE_MSG},
+                codex=True,
+            ),
+            board=[board_item(469)],
+        )
+        plan = overnight_runner.run_wave(repo_paths={REPO: REPO_PATH}, run=runner,
+                                         start=lambda argv: {'pid': 1, 'argv': argv})
+        redacted = security.redact_obj(plan)
+        for text in (json.dumps(plan), json.dumps(redacted)):
+            shown = json.loads(text)
+            self.assertEqual(shown['preflight']['skipped']['claude'], 'sign_in_ending')
+            self.assertEqual(shown['preflight']['messages']['claude'], CLAUDE_MSG)
+            self.assertIn(CLAUDE_MSG, shown['sign_out_notice'])
+            self.assertIn('sign_in_ending', shown['sign_out_notice'])
+            self.assertNotRegex(text, FORBIDDEN_IN_PLAN)
+        self.assertIn(CLAUDE_MSG, overnight_runner.wave_run_log_text(redacted)['comment'])
+
+    def test_secret_like_message_is_redacted_in_printed_plan(self):
+        leaky = 'Renew it with /login. ' + 'sk-' + 'A' * 24
+        runner = FakeRunner(
+            preflight=preflight_workers(
+                claude={'ok': False, 'reason': 'sign_in_ending', 'message': leaky},
+                codex=True,
+            ),
+            board=[board_item(469)],
+        )
+        plan = overnight_runner.run_wave(repo_paths={REPO: REPO_PATH}, run=runner,
+                                         start=lambda argv: {'pid': 1, 'argv': argv})
+        printed = json.dumps(security.redact_obj(plan))
+        self.assertIn('Renew it with /login.', printed)
+        self.assertNotRegex(printed, FORBIDDEN_IN_PLAN)
 
     def test_wave_run_log_text_contains_notice(self):
         runner = FakeRunner(
@@ -76,6 +114,9 @@ class PreflightNotice469Tests(unittest.TestCase):
         posted = github.issues[0]['body']
         self.assertIn('claude', posted)
         self.assertIn('sign_in_ending', posted)
+        self.assertIn(CLAUDE_MSG, wave['comment'])
+        # run_log redacts path-like text (`/login`) on its own; the human sentence survives.
+        self.assertIn("Claude's sign-in ends in 20 hours.", posted)
 
     def test_unreadable_preflight_stops_as_preflight_unreadable(self):
         runner = FakeRunner(preflight='not json', board=[board_item(470)])
@@ -104,6 +145,10 @@ class PreflightNotice469Tests(unittest.TestCase):
         self.assertIn('sign_in_ending', notice)
         self.assertIn('codex', notice)
         self.assertIn('sign_in_failed', notice)
+        self.assertIn(CLAUDE_MSG, notice)
+        self.assertIn('Codex sign-in failed.', notice)
+        self.assertEqual(plan['preflight']['messages'],
+                         {'claude': CLAUDE_MSG, 'codex': 'Codex sign-in failed.'})
         self.assertEqual(len(runner.calls), 1)
 
     def test_live_wave_publishes_preflight_notice_before_jobs_when_github_set(self):
