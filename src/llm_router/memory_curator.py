@@ -169,6 +169,16 @@ def curate_file(repo_root, proposals_path, *, apply=False, today=None):
                 os.fsync(handle.fileno())
             temporary.replace(target)
             temporary = None
+            # The replacement already succeeded; directory durability is best effort.
+            try:
+                flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+                directory = os.open(target.parent, flags)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
