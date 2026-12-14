@@ -348,8 +348,9 @@ def _clone_home(policy, job_id):
 _PUBLISH_HOOK = '''#!/bin/sh
 common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
 status=0
-if [ -x "$common/source-hooks/post-commit" ]; then
-    "$common/source-hooks/post-commit" "$@" || status=$?
+source_hooks=$(git -C "$common" config --local --get router.sourceHooks)
+if [ -n "$source_hooks" ] && [ -x "$source_hooks/post-commit" ]; then
+    "$source_hooks/post-commit" "$@" || status=$?
 fi
 source=$(git -C "$common" config --local --get router.source)
 branch=$(git -C "$common" config --local --get router.branch)
@@ -388,7 +389,11 @@ def _copy_hook_file(source, target):
 
 
 def _copy_parent_hook_scripts(parent, dest_parent, skip_name):
-    """Copy executable hook scripts sitting next to a nested hooksPath folder (husky-style)."""
+    """Copy executable hook scripts sitting next to a nested hooksPath folder (husky-style).
+
+    Only top-level scripts in that folder are copied; a hook that sources a helper from another
+    subfolder of .husky (other than the hooksPath directory) will not find it in the clone.
+    """
     dest_parent.mkdir(parents=True, exist_ok=True)
     for entry in parent.iterdir():
         if entry.name == skip_name or not entry.is_file():
@@ -438,14 +443,18 @@ def _populate_clone_hooks(repo, common, clone):
 def _install_publish_hook(clone, repo, branch, hooks):
     hooks.mkdir(parents=True, exist_ok=True)
     hook = hooks / 'post-commit'
+    # Adjacent to the folder Git runs so husky shims that resolve scripts via dirname(dirname "$0")
+    # still reach the parent hooksPath folder (e.g. .husky/post-commit when Git runs .husky/_/*).
+    source_hooks = hooks.parent / (hooks.name + '.source')
     if hook.is_file() and os.access(hook, os.X_OK):
         # Keep the whole folder so the source hook finds its siblings; Git ignores non-executable hooks.
-        _copy_hooks(hooks, clone / 'source-hooks')
+        _copy_hooks(hooks, source_hooks)
     hook.unlink(missing_ok=True)  # never write through a copied symlink
     hook.write_text(_PUBLISH_HOOK)
     hook.chmod(0o755)
     _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
     _git(clone, 'config', '--local', 'router.branch', branch, check=True)
+    _git(clone, 'config', '--local', 'router.sourceHooks', str(source_hooks), check=True)
 
 
 def _create_job_clone(repo, home, worktree, branch, base_sha):
