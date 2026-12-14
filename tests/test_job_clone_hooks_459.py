@@ -86,6 +86,46 @@ class JobCloneHooksTests(unittest.TestCase):
         self.assertFalse(result['ok'], result)
         self.assertEqual(self.git('rev-parse', result['branch']), result['base_sha'])
 
+    def _husky_shim(self, husky, name):
+        self.hook(
+            husky / '_',
+            name,
+            f'"$(dirname "$(dirname "$0")")/{name}"\n',
+        )
+
+    def test_husky_pre_commit_success_leaves_marker(self):
+        marker = self.base / 'husky-pre-commit-ran'
+        husky = self.repo / '.husky'
+        self.hook(husky, 'pre-commit', f'touch "{marker}"\n')
+        self._husky_shim(husky, 'pre-commit')
+        self.git('config', 'core.hooksPath', '.husky/_')
+        dash = self._dash()
+        if dash:
+            self._run_hook_with_dash(husky / '_' / 'pre-commit', dash)
+            self.assertTrue(marker.exists(), 'husky shim did not reach parent pre-commit')
+            marker.unlink()
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'husky pre-commit did not run in the job clone')
+
+    def test_husky_post_commit_runs_and_branch_still_publishes(self):
+        log = self.base / 'husky-post-commit.log'
+        husky = self.repo / '.husky'
+        self.hook(husky, 'post-commit', f'echo husky-post >> "{log}"\n')
+        self._husky_shim(husky, 'post-commit')
+        self.git('config', 'core.hooksPath', '.husky/_')
+        dash = self._dash()
+        if dash:
+            self._run_hook_with_dash(husky / '_' / 'post-commit', dash)
+            self.assertEqual(log.read_text(), 'husky-post\n')
+            log.write_text('')
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(log.read_text(), 'husky-post\n')
+        self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
+
     def test_source_post_commit_runs_under_its_own_name_and_branch_still_publishes(self):
         log = self.base / 'post-commit.log'
         # Hooks that dispatch on their own name (husky style) must still see "post-commit"; a sibling
