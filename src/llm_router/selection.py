@@ -363,7 +363,8 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
             eligible.append(worker)
             continue
         if config.blocked_worker(policy, worker):
-            reasons[worker] = 'never'
+            reasons[worker] = ('grok_build_not_allowed' if config.grok_build_not_allowed(policy, worker)
+                               else 'never')
             continue
         if worker in (policy.get('ineligible') or {}):
             reasons[worker] = 'ineligible'

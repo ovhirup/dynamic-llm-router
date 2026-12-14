@@ -214,6 +214,7 @@
     "max_file_bytes": 1000000
   },
   "run_job": {
+    "allow_grok_build": false,
     "worktree_root": "worktrees",
     "branch_prefix": "router/",
     "lock_dir": "logs/locks",

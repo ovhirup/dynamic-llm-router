@@ -149,7 +149,8 @@ def _validate_order(policy, label, order):
     unknown = [name for name in order if name not in known_workers(policy)]
     if unknown:
         raise ConfigError(f'{label} names unknown workers: {unknown} (add run_task.commands entries)')
-    banned = [name for name in order if blocked_worker(policy, name)]
+    # Runtime opt-ins do not invalidate saved candidate lists; explicit bans still do.
+    banned = [name for name in order if _configured_worker_blocked(policy, name)]
     if banned:
         raise ConfigError(f'{label} contains workers listed in never: {banned}')
     if label.startswith('class_order.') and ORCHESTRATOR in order[:-1]:
@@ -163,7 +164,16 @@ def _validate_order(policy, label, order):
                               'unmetered_workers (unmetered workers are never paced)')
 
 
+def grok_build_not_allowed(policy, name):
+    """Grok Build is orchestrator-only unless execution is explicitly opted into."""
+    return name == 'grok-build' and (policy.get('run_job') or {}).get('allow_grok_build') is not True
+
+
 def blocked_worker(policy, name):
+    return grok_build_not_allowed(policy, name) or _configured_worker_blocked(policy, name)
+
+
+def _configured_worker_blocked(policy, name):
     from . import security
     if 'setup' in policy:
         from . import setup_profile
@@ -332,6 +342,11 @@ def materialise_workers(policy):
 
 def validate(policy):
     from . import quota_service, security
+    run_job = policy.get('run_job', {})
+    if not isinstance(run_job, dict):
+        raise ConfigError('run_job must be an object')
+    if type(run_job.get('allow_grok_build', False)) is not bool:
+        raise ConfigError('run_job.allow_grok_build must be boolean')
     mcp = policy.get('mcp', {})
     if not isinstance(mcp, dict) or type(mcp.get('enable_run_job', False)) is not bool:
         raise ConfigError('mcp.enable_run_job must be boolean')
