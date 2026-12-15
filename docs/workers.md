@@ -79,7 +79,7 @@ or claude.ai connectors.
 - **`aider-ollama`** (`src/llm_router/examples/workers/aider-ollama.json`): runs `aider` with
   `--model ollama_chat/qwen2.5-coder:14b` (~9 GB RAM); used for `mechanical` and `draft` tasks.
   On macOS 27, install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
-- **`nativ`** (`io.github.blaizzy.nativ`): local MLX server exposing OpenAI- and Anthropic-compatible
+- **`nativ`** (`io.github.blaizzy.nativ`), macOS (Apple Silicon) only: local MLX server exposing OpenAI- and Anthropic-compatible
   endpoints (`/v1/models`, `/v1/chat/completions`), tested with
   `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit` (~9 GB RAM).
 - **`developer`**: built-in OpenAI-compatible HTTP draft worker (`developer.enabled` + `developer.endpoint`)
@@ -89,14 +89,40 @@ or claude.ai connectors.
 - **Hark (`com.harklabs.hark.mac`):** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
 
+### Local models on Linux
+
+Nativ needs Apple Silicon, so it does not run on Linux. On Linux, use the `aider-ollama` preset with
+Ollama instead:
+
+```sh
+# Install Ollama (official install script; it sets up the ollama service)
+curl -fsSL https://ollama.com/install.sh | sh
+
+# Install aider (needs pipx; on Debian/Ubuntu: sudo apt install pipx)
+pipx install aider-chat
+
+# Small option for machines with 8 GB of RAM or less
+ollama pull qwen2.5-coder:1.5b
+
+# Default preset model; needs about 9 GB of free RAM (16 GB machine recommended)
+ollama pull qwen2.5-coder:14b
+```
+
+- `qwen2.5-coder:1.5b`: about 2 GB of RAM, so it fits on a machine with 8 GB of RAM or less. Good for
+  `mechanical` and `draft` tasks, not for feature work. To use it, change `--model` in your copy of the
+  `aider-ollama` preset to `ollama_chat/qwen2.5-coder:1.5b`.
+- `qwen2.5-coder:14b`: about 9 GB of RAM; this is the model the `aider-ollama` preset uses by default.
+- Ollama listens on `http://127.0.0.1:11434`. If yours runs elsewhere, set `OLLAMA_API_BASE`, which the
+  preset passes through to aider.
+
 ## 4. Packaged worker presets
 
 - [aider](../src/llm_router/examples/workers/aider.json): `aider --yes-always --no-auto-commits --no-gitignore --message-file {prompt_file}`;
   file delivery, explicitly unmetered.
 - [aider with Ollama](../src/llm_router/examples/workers/aider-ollama.json): adds `--model ollama_chat/qwen2.5-coder:14b`;
   allows parent `OLLAMA_API_BASE` plus essential environment variables, explicitly unmetered.
-- [Nativ](../src/llm_router/examples/workers/nativ.json): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
-  (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
+- [Nativ](../src/llm_router/examples/workers/nativ.json), macOS (Apple Silicon) only: aider against a local
+  [Nativ](https://github.com/Blaizzy/nativ) (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
   `aider ... --openai-api-base {base_url}/v1 --model openai/{model} --message-file {prompt_file}`;
   file delivery, `concurrency: 1`, explicitly unmetered. Worker fields:
   - `base_url` (default `http://127.0.0.1:8080`): an `http://` or `https://` URL; expands `{base_url}`.
