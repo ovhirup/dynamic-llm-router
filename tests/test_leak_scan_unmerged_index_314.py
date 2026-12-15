@@ -64,8 +64,9 @@ class UnmergedIndexLeakScanTests(unittest.TestCase):
         self.repo = repo(self.root / 'project')
         self.git(self.repo, 'branch', '-M', 'main')
 
-    def git(self, cwd, *args, check=True):
-        done = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
+    def git(self, cwd, *args, check=True, input=None):
+        done = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True,
+                              text=True, input=input)
         if check:
             self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout if check else done
@@ -78,16 +79,20 @@ class UnmergedIndexLeakScanTests(unittest.TestCase):
         path = self.repo / 'shared.txt'
         path.write_text('base line\n')
         self.commit(self.repo)
-        self.git(self.repo, 'checkout', '-b', 'side')
-        path.write_text('side line\n')
-        self.commit(self.repo)
-        self.git(self.repo, 'checkout', 'main')
+        # A merge can fail before creating conflicts when no committer identity is
+        # configured (as on CI). Plant the base/ours/theirs stages directly instead.
+        self.git(self.repo, 'update-index', '--force-remove', 'shared.txt')
+        lines = []
+        for stage, text in enumerate(('base line\n', 'main line\n', 'side line\n'), start=1):
+            blob = self.git(self.repo, 'hash-object', '-w', '--stdin', input=text).strip()
+            lines.append(f'100644 {blob} {stage}\tshared.txt\n')
+        self.git(self.repo, 'update-index', '--index-info', input=''.join(lines))
         path.write_text('main line\n')
-        self.commit(self.repo)
-        merge = self.git(self.repo, 'merge', 'side', check=False)
-        self.assertNotEqual(merge.returncode, 0, merge.stderr)
+        write_tree = self.git(self.repo, 'write-tree', check=False)
+        self.assertNotEqual(write_tree.returncode, 0, write_tree.stderr)
         listed = self.git(self.repo, 'ls-files', '-u')
         self.assertTrue(listed.strip(), 'expected unmerged index entries')
+        self.assertEqual({line.split()[2] for line in listed.splitlines()}, {'1', '2', '3'})
 
     def _run_check(self):
         policy = load_policy()
