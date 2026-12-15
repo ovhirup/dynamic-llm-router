@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import platform
 import shutil
 import sys
 
@@ -401,6 +402,18 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
     return summary
 
 
+def _aider_install_hint():
+    command = 'uv tool install aider-chat'
+    version = (platform.mac_ver()[0] or '').partition('.')[0]
+    if version.isdigit() and int(version) >= 27:
+        command = "uv tool install --force aider-chat --with 'scipy>=1.16'"
+    return '; install with ' + command
+
+
+def _ollama_install_hint():
+    return '; install from https://ollama.com/download'
+
+
 def doctor(policy):
     from . import doctor_hints, observers, quota_service
     report = paths_report(policy)
@@ -416,7 +429,13 @@ def doctor(policy):
             for key in config.BINARY_DEFAULTS:
                 executable = executable.replace('{' + key + '}', config.binary(policy, key))
             if not shutil.which(executable):
-                problems.append(f'{worker}: binary {executable!r} not found on PATH')
+                problem = f'{worker}: binary {executable!r} not found on PATH'
+                if Path(executable).name == 'aider':
+                    problem += _aider_install_hint()
+                problems.append(problem)
+            if worker.startswith('aider-ollama') and not shutil.which('ollama'):
+                problems.append(
+                    f"{worker}: binary 'ollama' not found on PATH{_ollama_install_hint()}")
         if policy['run_task'].get('prompt_delivery', {}).get(worker) == 'arg':
             warnings.append(f'{worker}: prompt passed in argv: visible to other local users in the process list')
         quota = config.quota_cfg(policy, worker)
