@@ -33,11 +33,11 @@ class JobCloneHooksTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip()
 
-    def hook(self, folder, name, body):
+    def hook(self, folder, name, body, *, mode=0o755):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / name
         path.write_text('#!/bin/sh\n' + body)
-        path.chmod(0o755)
+        path.chmod(mode)
         return path
 
     def snapshot(self):
@@ -91,6 +91,13 @@ class JobCloneHooksTests(unittest.TestCase):
             husky / '_',
             name,
             f'"$(dirname "$(dirname "$0")")/{name}"\n',
+        )
+
+    def _husky_shim_sh(self, husky, name):
+        self.hook(
+            husky / '_',
+            name,
+            f'sh "$(dirname "$(dirname "$0")")/{name}"\n',
         )
 
     def test_husky_pre_commit_success_leaves_marker(self):
@@ -260,6 +267,68 @@ class JobCloneHooksTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertTrue(marker.exists(), 'external helper under .husky/lib did not run in the job clone')
         self.assertEqual(self._tree(husky), before)
+
+    # Non-executable parent scripts invoked via sh (RV459F).
+
+    def test_external_husky_sh_nonexec_parent_pre_commit_success_leaves_marker(self):
+        marker = self.base / 'ext-sh-nonexec-pre-ran'
+        husky = self._external_husky()
+        self.hook(husky, 'pre-commit', f'touch "{marker}"\n', mode=0o644)
+        self._husky_shim_sh(husky, 'pre-commit')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'sh-invoked non-executable parent pre-commit did not run')
+        self.assertEqual(self._tree(husky), before)
+
+    def test_external_husky_sh_nonexec_parent_failing_pre_commit_fails_job(self):
+        marker = self.base / 'ext-sh-nonexec-pre-blocked'
+        husky = self._external_husky()
+        self.hook(husky, 'pre-commit', f'touch "{marker}"\necho blocked >&2\nexit 1\n', mode=0o644)
+        self._husky_shim_sh(husky, 'pre-commit')
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertFalse(result['ok'], result)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.git('rev-parse', result['branch']), result['base_sha'])
+
+    def test_external_husky_sh_nonexec_parent_post_commit_runs_and_publishes(self):
+        log = self.base / 'ext-sh-nonexec-post.log'
+        husky = self._external_husky()
+        self.hook(husky, 'post-commit', f'echo husky-post >> "{log}"\n', mode=0o644)
+        self._husky_shim_sh(husky, 'post-commit')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(log.read_text(), 'husky-post\n')
+        self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
+        self.assertEqual(self._tree(husky), before)
+
+    def test_husky_source_suffix_collision_does_not_run_unselected_post_commit(self):
+        decoy_log = self.base / 'decoy-post-commit.log'
+        real_log = self.base / 'real-post-commit.log'
+        husky = self.repo / '.husky'
+        # Copied as a sibling of hooksPath _; must not chain when _ has no post-commit to preserve.
+        self.hook(husky / '_.source', 'post-commit', f'echo decoy >> "{decoy_log}"\n')
+        self.hook(husky / '_', 'pre-commit', 'exit 0\n')
+        self.git('config', 'core.hooksPath', '.husky/_')
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(decoy_log.exists())
+        self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
+        # When the real post-commit lives in the configured folder, it is still preserved and runs.
+        decoy_log.unlink(missing_ok=True)
+        self.hook(husky, 'post-commit', f'echo real >> "{real_log}"\n')
+        self._husky_shim(husky, 'post-commit')
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(decoy_log.exists())
+        self.assertEqual(real_log.read_text(), 'real\n')
+        self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
 
 
 if __name__ == '__main__':
