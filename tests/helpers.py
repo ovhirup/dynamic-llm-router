@@ -9,8 +9,14 @@ import os
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
+
+# Prefer this checkout over installed packages, preserving explicit source overrides.
+_pythonpath = [str(Path(entry).resolve())
+               for entry in os.environ.get('PYTHONPATH', '').split(os.pathsep) if entry]
+sys.path[:0] = [*_pythonpath, str(Path(__file__).resolve().parents[1] / 'src')]
 
 _ROOT = tempfile.mkdtemp(prefix='llm-router-tests-')
 atexit.register(shutil.rmtree, _ROOT, True)
