@@ -181,6 +181,86 @@ class JobCloneHooksTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
 
+    # External absolute husky layout and sibling helper folders (RV459G).
+
+    def _external_husky(self):
+        husky = self.base / 'outside' / '.husky'
+        self.git('config', 'core.hooksPath', str(husky / '_'))
+        return husky
+
+    def _tree(self, folder):
+        return sorted((str(p.relative_to(folder)), p.read_bytes() if p.is_file() else b'')
+                      for p in folder.rglob('*'))
+
+    def test_external_husky_pre_commit_success_leaves_marker(self):
+        marker = self.base / 'ext-husky-pre-commit-ran'
+        husky = self._external_husky()
+        self.hook(husky, 'pre-commit', f'touch "{marker}"\n')
+        self._husky_shim(husky, 'pre-commit')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'external husky pre-commit did not run in the job clone')
+        self.assertEqual(self._tree(husky), before)
+
+    def test_external_husky_failing_pre_commit_fails_the_job_commit(self):
+        # The marker proves the hook itself blocked, not a missing script under the copied shim.
+        marker = self.base / 'ext-husky-pre-commit-blocked'
+        husky = self._external_husky()
+        self.hook(husky, 'pre-commit', f'touch "{marker}"\necho blocked >&2\nexit 1\n')
+        self._husky_shim(husky, 'pre-commit')
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertFalse(result['ok'], result)
+        self.assertTrue(marker.exists(), 'external husky pre-commit did not run in the job clone')
+        self.assertEqual(self.git('rev-parse', result['branch']), result['base_sha'])
+
+    def test_external_husky_post_commit_runs_and_branch_still_publishes(self):
+        log = self.base / 'ext-husky-post-commit.log'
+        husky = self._external_husky()
+        self.hook(husky, 'post-commit', f'echo husky-post >> "{log}"\n')
+        self._husky_shim(husky, 'post-commit')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(log.read_text(), 'husky-post\n')
+        self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
+        self.assertEqual(self._tree(husky), before)
+
+    def _husky_with_lib_helper(self, husky, marker):
+        # The sourced helper relies on neither "$0" nor arguments, so it behaves the same under dash.
+        self.hook(husky / 'lib', 'mark.sh', f'touch "{marker}"\n')
+        self.hook(husky, 'pre-commit', '. "$(dirname "$0")/lib/mark.sh"\n')
+        self._husky_shim(husky, 'pre-commit')
+
+    def test_in_worktree_husky_parent_hook_sources_lib_helper(self):
+        marker = self.base / 'lib-helper-ran'
+        husky = self.repo / '.husky'
+        self._husky_with_lib_helper(husky, marker)
+        self.git('config', 'core.hooksPath', '.husky/_')
+        dash = self._dash()
+        if dash:
+            self._run_hook_with_dash(husky / '_' / 'pre-commit', dash)
+            self.assertTrue(marker.exists(), 'fixture helper did not run under dash')
+            marker.unlink()
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'helper under .husky/lib did not run in the job clone')
+
+    def test_external_husky_parent_hook_sources_lib_helper(self):
+        marker = self.base / 'ext-lib-helper-ran'
+        husky = self._external_husky()
+        self._husky_with_lib_helper(husky, marker)
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'external helper under .husky/lib did not run in the job clone')
+        self.assertEqual(self._tree(husky), before)
+
 
 if __name__ == '__main__':
     unittest.main()
