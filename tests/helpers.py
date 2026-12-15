@@ -19,7 +19,10 @@ os.environ['LLM_ROUTER_STATE_DIR'] = os.path.join(_ROOT, 'state')
 os.environ.pop('LLM_ROUTER_CONFIG', None)
 
 Path(os.environ['LLM_ROUTER_CONFIG_DIR']).mkdir(parents=True)
-Path(os.environ['LLM_ROUTER_CONFIG_DIR'], 'config.json').write_text(json.dumps({'worker_order': ['codex', 'grok-build', 'cursor', 'developer']}))
+Path(os.environ['LLM_ROUTER_CONFIG_DIR'], 'config.json').write_text(json.dumps({
+    'worker_order': ['codex', 'grok-build', 'cursor', 'developer'],
+    'run_job': {'allow_grok_build': True},
+}))
 
 from llm_router import config, cooldown  # noqa: E402
 from llm_router import preflight as _preflight  # noqa: E402
