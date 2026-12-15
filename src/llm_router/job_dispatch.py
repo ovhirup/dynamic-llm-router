@@ -419,16 +419,30 @@ def _copy_parent_hook_scripts(parent, dest_parent, skip_name):
             _copy_hook_file(entry, dest_parent / entry.name)
 
 
+def _husky_shim_targets_parent(shim, hook_name):
+    """True when a shim's body resolves the parent hooksPath folder to run a same-named script there."""
+    if not shim.is_file():
+        return False
+    try:
+        body = shim.read_text()
+    except OSError:
+        return False
+    return f'$(dirname "$(dirname "$0")")/{hook_name}' in body
+
+
 def _is_external_husky_layout(source):
-    """True when an out-of-worktree hooksPath folder is a husky-style shim folder: its parent holds an
-    executable script with the same name as a shim, which the shim runs via dirname(dirname "$0")."""
+    """True when an out-of-worktree hooksPath folder is a husky-style shim folder: its parent holds a
+    script with the same name as a shim that the shim runs via dirname(dirname "$0") (directly or via sh)."""
     parent = source.parent
     if not source.is_dir() or parent == source:
         return False
     for shim in source.iterdir():
+        if shim.name not in _STANDARD_HOOK_NAMES or not shim.is_file():
+            continue
         script = parent / shim.name
-        if (shim.name in _STANDARD_HOOK_NAMES and shim.is_file() and script.is_file()
-                and os.access(script, os.X_OK)):
+        if not script.is_file():
+            continue
+        if os.access(script, os.X_OK) or _husky_shim_targets_parent(shim, shim.name):
             return True
     return False
 
@@ -482,18 +496,24 @@ def _populate_clone_hooks(repo, common, clone):
 def _install_publish_hook(clone, repo, branch, hooks):
     hooks.mkdir(parents=True, exist_ok=True)
     hook = hooks / 'post-commit'
-    # Adjacent to the folder Git runs so husky shims that resolve scripts via dirname(dirname "$0")
-    # still reach the parent hooksPath folder (e.g. .husky/post-commit when Git runs .husky/_/*).
-    source_hooks = hooks.parent / (hooks.name + '.source')
-    if hook.is_file() and os.access(hook, os.X_OK):
+    # Beside the folder Git runs so husky shims still resolve the parent via dirname(dirname "$0"); the name
+    # avoids colliding with copied sibling folders such as .husky/_.source.
+    preserved_hooks = hooks.parent / f'{hooks.name}.router-preserved-hooks'
+    preserved_post_commit = hook.is_file() and os.access(hook, os.X_OK)
+    if preserved_post_commit:
         # Keep the whole folder so the source hook finds its siblings; Git ignores non-executable hooks.
-        _copy_hooks(hooks, source_hooks)
+        if preserved_hooks.exists():
+            shutil.rmtree(preserved_hooks)
+        _copy_hooks(hooks, preserved_hooks)
     hook.unlink(missing_ok=True)  # never write through a copied symlink
     hook.write_text(_PUBLISH_HOOK)
     hook.chmod(0o755)
     _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
     _git(clone, 'config', '--local', 'router.branch', branch, check=True)
-    _git(clone, 'config', '--local', 'router.sourceHooks', str(source_hooks), check=True)
+    if preserved_post_commit:
+        _git(clone, 'config', '--local', 'router.sourceHooks', str(preserved_hooks), check=True)
+    else:
+        _git(clone, 'config', '--local', '--unset-all', 'router.sourceHooks')
 
 
 def _create_job_clone(repo, home, worktree, branch, base_sha):
