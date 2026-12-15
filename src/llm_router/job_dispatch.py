@@ -388,17 +388,49 @@ def _copy_hook_file(source, target):
         target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _copy_parent_hook_scripts(parent, dest_parent, skip_name):
-    """Copy executable hook scripts sitting next to a nested hooksPath folder (husky-style).
+def _inside(path, root):
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
 
-    Only top-level scripts in that folder are copied; a hook that sources a helper from another
-    subfolder of .husky (other than the hooksPath directory) will not find it in the clone.
+
+def _copy_parent_hook_scripts(parent, dest_parent, skip_name):
+    """Copy what sits next to a nested hooksPath folder (husky-style), so its scripts and helpers resolve.
+
+    Top-level files and sibling folders (for example .husky/lib) are copied; the hooksPath folder itself
+    and `.git` are skipped, and symlinks that resolve outside `parent` are not followed.
     """
     dest_parent.mkdir(parents=True, exist_ok=True)
+
+    def outside_links(folder, names):
+        return [name for name in names
+                if os.path.islink(os.path.join(folder, name))
+                and not _inside(Path(folder, name), parent)]
+
     for entry in parent.iterdir():
-        if entry.name == skip_name or not entry.is_file():
+        if entry.name in (skip_name, '.git') or not _inside(entry, parent):
             continue
-        _copy_hook_file(entry, dest_parent / entry.name)
+        if entry.is_dir():
+            shutil.copytree(entry, dest_parent / entry.name, dirs_exist_ok=True,
+                            ignore=outside_links, ignore_dangling_symlinks=True)
+        elif entry.is_file():
+            _copy_hook_file(entry, dest_parent / entry.name)
+
+
+def _is_external_husky_layout(source):
+    """True when an out-of-worktree hooksPath folder is a husky-style shim folder: its parent holds an
+    executable script with the same name as a shim, which the shim runs via dirname(dirname "$0")."""
+    parent = source.parent
+    if not source.is_dir() or parent == source:
+        return False
+    for shim in source.iterdir():
+        script = parent / shim.name
+        if (shim.name in _STANDARD_HOOK_NAMES and shim.is_file() and script.is_file()
+                and os.access(script, os.X_OK)):
+            return True
+    return False
 
 
 def _copy_standard_hooks_at_root(top, dest):
@@ -427,6 +459,13 @@ def _populate_clone_hooks(repo, common, clone):
     source, top = _source_hooks_dir(repo, common)
     clone_hooks_root = clone / 'hooks'
     if not _hooks_path_in_worktree(source, top, common):
+        if _is_external_husky_layout(source):
+            # Keep the shim folder nested, so dirname(dirname "$0") reaches the copied parent scripts.
+            source = source.resolve()
+            effective = clone_hooks_root / source.parent.name / source.name
+            _copy_hooks(source, effective)
+            _copy_parent_hook_scripts(source.parent, effective.parent, source.name)
+            return effective
         _copy_hooks(source, clone_hooks_root)
         return clone_hooks_root
     if source.resolve() == top.resolve():
