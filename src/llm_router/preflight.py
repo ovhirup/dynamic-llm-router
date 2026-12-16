@@ -159,17 +159,23 @@ def _expired_message(worker, text):
 
 
 def _check_claude_account(policy):
-    """Always confirm the personal account, even when the job-time policy flag is off."""
+    """Confirm the personal account by default, independently of the job-time enabled flag."""
     options = (policy or {}).get('claude_account_check') or {}
+    if options.get('preflight', True) is False:
+        return None
     profile = claude_account.read_profile(options.get('path'))
     result = claude_account.classify(profile, options)
     if result == 'personal':
         return None
+    remedy = (' For a personal account on a custom domain, configure '
+              'claude_account_check.personal_emails or claude_account_check.personal_domains; '
+              'to disable only this preflight account rule, set claude_account_check.preflight to false.')
     if result == 'work':
         return {'ok': False, 'reason': 'claude_account_work',
-                'message': 'Claude is signed in as a work account. Only the personal account can be used.'}
+                'message': 'Claude\'s signed-in account is not on the personal allowlist.' + remedy}
     return {'ok': False, 'reason': 'claude_account_unknown',
-            'message': "Claude's signed-in account could not be confirmed as the personal account."}
+            'message': "Claude's signed-in account could not be confirmed as the personal account. "
+                       'Sign in and check that the profile is readable.' + remedy}
 
 
 def _check_claude(policy, executable, now, runner, timeouts, token_reader=None):
@@ -246,16 +252,16 @@ def check_worker(policy, worker, now=None, runner=subprocess.run, timeouts=None,
     """Live sign-in check for one worker. Returns {ok, reason, message}. Never includes a token.
 
     Workers whose configured command is not the real CLI (for example a test fake) skip the
-    live probe and return ok, except Claude still applies the personal-account check when enabled.
+    live probe and return ok, except Claude still applies its default-on preflight personal-account check.
     """
     now = _aware(now or datetime.now(timezone.utc))
     timeouts = timeouts or {}
-    if worker == 'claude':
-        failed = _check_claude_account(policy)
-        if failed:
-            return failed
     executable = configured_executable(policy, worker)
     if not is_known_cli(worker, executable):
+        if worker == 'claude':
+            failed = _check_claude_account(policy)
+            if failed:
+                return failed
         if worker in _PROBES:
             return {'ok': True, 'reason': 'skipped_fake_or_custom',
                     'message': f'{_label(worker)} is using a custom command; the live CLI sign-in check was skipped.'}
@@ -267,8 +273,9 @@ def check_worker(policy, worker, now=None, runner=subprocess.run, timeouts=None,
         resolved = shutil.which(executable)
     if not resolved:
         if runner is subprocess.run:
-            return {'ok': False, 'reason': 'binary_missing',
-                    'message': f'{_label(worker)} is not installed (command {executable!r} was not found).'}
+            message = (f'Claude is not installed (command {executable!r} not found)' if worker == 'claude'
+                       else f'{_label(worker)} is not installed (command {executable!r} was not found).')
+            return {'ok': False, 'reason': 'binary_missing', 'message': message}
         resolved = executable
     if worker == 'claude':
         return _check_claude(policy, resolved, now, runner, timeouts, token_reader=token_reader)

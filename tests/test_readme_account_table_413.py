@@ -74,7 +74,7 @@ class ReadmeAccountTableTests(unittest.TestCase):
         for feature in ('run-job', 'review'):
             row = _row_for(rows, feature).casefold()
             for marker in ('personal claude pro', 'preflight', 'work or unknown',
-                           'claude_account_check.enabled', 'job-time'):
+                           'claude_account_check.enabled', 'claude_account_check.preflight', 'job-time'):
                 self.assertIn(marker, row)
         self.assertIn('conditional', _row_for(rows, 'review').casefold())
         self.assertIn('only with', _row_for(rows, 'run-job').casefold())
