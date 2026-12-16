@@ -99,7 +99,7 @@
     "max_prompt_chars": 100000,
     "concurrency": {
       "developer": 1,
-      "_why": "Max simultaneous runs per worker across all jobs; unlisted workers are uncapped. The local model holds the whole 16GB machine, so one at a time."
+      "_why": "Max simultaneous runs per worker across all jobs; unlisted workers are uncapped. The local model can hold the whole machine (for example, a 16 GB Mac), so one at a time."
     },
     "slot_dir": "state/slots",
     "prompt_prefix": "You are working in a git checkout. Make the requested change in this directory only. Do not run git commit, git push or any remote operation.",

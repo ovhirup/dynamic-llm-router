@@ -17,7 +17,7 @@ Use this skill when supervising unattended DLR wave runs (`llm-router units run`
      - `goal`
      - `mode` (`wave`)
      - `workers` (assigned worker/model per unit)
-     - `shared_concurrency_ceiling` (e.g. `local=1` on 16 GB M4)
+     - `shared_concurrency_ceiling` (for example, `local=1` on a 16 GB M4)
      - `quality_bar` (`tests_passed_zero_skipped`, `diff_in_scope`, `leak_clean`)
      - `retry_state`
      - `next_check_at`
@@ -30,7 +30,7 @@ Use this skill when supervising unattended DLR wave runs (`llm-router units run`
    - A client or runner timeout (`timed_out: True` or `status == 'timeout'`) is not the provider's final failure when the worker already left retained output/commits in the unit worktree (`HEAD != base_sha` or retained changes). Inspect the retained worktree and logs before re-dispatching; never treat a timeout with retained output as a reason to duplicate the run or assume quota exhaustion.
 
 4. **Shared ceiling:**
-   - Concurrency caps (`run_task.concurrency`, e.g. `local=1` on the 16 GB Mac) apply across every runner sharing the constrained resource via cross-process lock files (`slot_dir`), never per runner.
+   - Concurrency caps (`run_task.concurrency`, for example, `local=1` on a 16 GB Mac) apply across every runner sharing the constrained resource via cross-process lock files (`slot_dir`), never per runner.
 
 5. **Stall alert (least-attention principle):**
    - If every worker has stopped or all eligible units in the wave are blocked/deferred (`succeeded == 0` when runnable units exist, or all remaining units are blocked/deferred), emit a single `stall_notice` (`cause` + `next_recovery_step`) and raise a router alert. Stay quiet when units are progressing normally.
