@@ -493,17 +493,31 @@ def _populate_clone_hooks(repo, common, clone):
     return effective
 
 
+def _unused_preserved_hooks_dir(hooks):
+    """Pick a sibling directory for the saved source hooks folder that is not already in the clone."""
+    parent = hooks.parent
+    base = hooks.name
+    for suffix in ('router-preserved-hooks', 'router-job-preserved-hooks'):
+        candidate = parent / f'{base}.{suffix}'
+        if not candidate.exists():
+            return candidate
+    n = 2
+    while True:
+        candidate = parent / f'{base}.router-job-preserved-hooks-{n}'
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
 def _install_publish_hook(clone, repo, branch, hooks):
     hooks.mkdir(parents=True, exist_ok=True)
     hook = hooks / 'post-commit'
     # Beside the folder Git runs so husky shims still resolve the parent via dirname(dirname "$0"); the name
-    # avoids colliding with copied sibling folders such as .husky/_.source.
-    preserved_hooks = hooks.parent / f'{hooks.name}.router-preserved-hooks'
+    # avoids colliding with copied sibling folders such as .husky/_.source or user helpers with the same suffix.
+    preserved_hooks = _unused_preserved_hooks_dir(hooks)
     preserved_post_commit = hook.is_file() and os.access(hook, os.X_OK)
     if preserved_post_commit:
         # Keep the whole folder so the source hook finds its siblings; Git ignores non-executable hooks.
-        if preserved_hooks.exists():
-            shutil.rmtree(preserved_hooks)
         _copy_hooks(hooks, preserved_hooks)
     hook.unlink(missing_ok=True)  # never write through a copied symlink
     hook.write_text(_PUBLISH_HOOK)
