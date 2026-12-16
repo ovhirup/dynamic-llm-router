@@ -16,7 +16,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import run_log
+from . import run_log, security
 
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
@@ -167,20 +167,59 @@ def preflight_command(executable='llm-router'):
     return [executable, 'preflight', '--json']
 
 
+def _skip_reason(row):
+    return _text((row or {}).get('reason')) or 'sign_in_failed'
+
+
+def _skip_message(row):
+    """The human preflight message as plain, redacted, single-line text ('' if absent)."""
+    message = (row or {}).get('message')
+    if not isinstance(message, str):
+        return ''
+    return ' '.join(security.redact(message).split())
+
+
+def sign_out_notice(skipped, messages=None):
+    """One-line summary naming each skipped worker, its reason and its preflight message."""
+    if not skipped:
+        return ''
+    messages = messages or {}
+    parts = []
+    for name in sorted(skipped):
+        reason = _text(skipped[name])
+        message = _text(messages.get(name))
+        parts.append(f'{name} ({reason}: {message})' if message else f'{name} ({reason})')
+    return 'Preflight skipped: ' + '; '.join(parts) + '.'
+
+
+def wave_run_log_text(plan):
+    """Wave run-log title and comment; comment carries the sign-out notice when present."""
+    title = _text(plan.get('run_log_title'))
+    comment = _text(plan.get('sign_out_notice'))
+    return {'title': title, 'comment': comment}
+
+
 def run_preflight(run=default_run, executable='llm-router'):
-    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped}. Fails closed."""
+    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped, messages}.
+
+    `skipped[worker]` is the machine reason; `messages[worker]` is the redacted human
+    preflight message, both plain strings so they survive json.dumps and redact_obj.
+    Fails closed.
+    """
     result = run(preflight_command(executable))
     try:
         report = json.loads(result.get('stdout') or '')
         workers = report.get('workers') or {}
         if not isinstance(workers, dict):
             raise ValueError('workers is not a mapping')
-    except (ValueError, AttributeError):
-        return {'ran': True, 'usable': [], 'skipped': {}, 'error': 'preflight output unreadable'}
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return {'ran': True, 'usable': [], 'skipped': {}, 'messages': {},
+                'error': 'preflight output unreadable'}
     usable = [name for name, row in workers.items() if (row or {}).get('ok')]
-    skipped = {name: (row or {}).get('reason') or 'sign_in_failed'
-               for name, row in workers.items() if not (row or {}).get('ok')}
-    return {'ran': True, 'usable': usable, 'skipped': skipped}
+    failed = {name: row for name, row in workers.items() if not (row or {}).get('ok')}
+    skipped = {name: _skip_reason(row) for name, row in failed.items()}
+    messages = {name: _skip_message(row) for name, row in failed.items() if _skip_message(row)}
+    return {'ran': True, 'usable': usable, 'skipped': skipped, 'messages': messages}
 
 
 def job_argv(repo_path, task_file, executable='llm-router'):
@@ -277,6 +316,13 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     plan = {'dry_run': bool(dry_run), 'preflight': preflight, 'jobs': [], 'skipped': [],
             'started': [], 'ok': True,
             'run_log_title': run_log_title or f'Overnight {wave_started_at[:10]}'}
+    notice = sign_out_notice(preflight.get('skipped') or {}, preflight.get('messages') or {})
+    if notice:
+        plan['sign_out_notice'] = notice
+    if preflight.get('error'):
+        plan['ok'] = False
+        plan['stopped'] = 'preflight_unreadable'
+        return plan
     usable = preflight['usable']
     if not usable:
         plan['ok'] = False
@@ -312,6 +358,16 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     if not tasks_dir:
         raise ValueError('tasks_dir is required to start jobs')
     private_terms = tuple(private_terms)
+    if github is not None and notice and plan['jobs']:
+        log_repo = plan['jobs'][0]['repo']
+        wave = wave_run_log_text(plan)
+        record_job_result(
+            {'started_at': wave_started_at, 'finished_at': wave_started_at, 'status': 'blocked',
+             'ok': False, 'reason': wave['comment'], 'worker': 'preflight', 'job_id': 'wave-preflight',
+             'workers': ['preflight'], 'commit': 'none', 'tests_status': 'not run'},
+            repository=log_repo, title=wave['title'], issues=tuple(),
+            github=github, private_terms=private_terms,
+        )
     Path(tasks_dir).mkdir(parents=True, exist_ok=True)
     for job, item in zip(plan['jobs'], planned):
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
