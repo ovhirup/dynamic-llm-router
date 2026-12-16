@@ -1,4 +1,5 @@
 """Tests for docs/workers.md per-worker ranking, Claude safety, and local model RAM notes (#32)."""
+import json
 from pathlib import Path
 import unittest
 
@@ -19,6 +20,27 @@ class WorkersDocTests(unittest.TestCase):
         self.assertIn('16 GB', text)
         self.assertIn('qwen2.5-coder:14b', text)
         self.assertIn('local_busy', text)
+
+    def durable_section(self):
+        text = (ROOT / 'docs' / 'workers.md').read_text()
+        self.assertIn('### Durable Claude token\n', text)
+        section = text.split('### Durable Claude token\n', 1)[1].split('\n## ', 1)[0]
+        return ' '.join(section.split())
+
+    def test_keychain_step_is_labelled_macos_only(self):
+        self.assertIn('**macOS only:**', self.durable_section())
+
+    def test_linux_note_matches_the_default_child_environment(self):
+        section = self.durable_section()
+        self.assertIn('**Linux and other Unix:**', section)
+        note = section.split('**Linux and other Unix:**', 1)[1]
+        self.assertIn('`/login`', note)
+        self.assertIn('`CLAUDE_CODE_OAUTH_TOKEN` already exported', note)
+        self.assertIn('does reach the Claude worker', note)
+        self.assertIn('`env_keep_prefixes.claude`', note)
+        # The note is only true while the default policy keeps CLAUDE_ for the claude worker.
+        policy = json.loads((ROOT / 'src' / 'llm_router' / 'default_policy.json').read_text())
+        self.assertIn('CLAUDE_', policy['run_task']['env_keep_prefixes']['claude'])
 
 
 if __name__ == '__main__':
