@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import shlex
 import shutil
 import sys
 
@@ -402,7 +403,7 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
 
 
 def doctor(policy):
-    from . import doctor_hints, observers, quota_service
+    from . import doctor_hints, observers, quota_service, selection
     report = paths_report(policy)
     problems = []
     warnings = []
@@ -416,7 +417,18 @@ def doctor(policy):
             for key in config.BINARY_DEFAULTS:
                 executable = executable.replace('{' + key + '}', config.binary(policy, key))
             if not shutil.which(executable):
-                problems.append(f'{worker}: binary {executable!r} not found on PATH')
+                problem = f'{worker}: binary {executable!r} not found on PATH'
+                if worker == 'aider-ollama' and Path(executable).name == 'aider':
+                    problem += '; install it with uv tool install aider-chat'
+                problems.append(problem)
+            elif worker == 'aider-ollama' and worker in policy['worker_order'] and worker not in policy['never']:
+                model = selection.configured_model(policy, worker)
+                if model:
+                    reason = selection.health_reason(policy, worker, timeout=selection.HEALTH_TIMEOUT_SECONDS)
+                    if reason == 'server_unreachable':
+                        problems.append(f'{worker}: {reason}; start Ollama with ollama serve')
+                    elif reason == 'model_not_present':
+                        problems.append(f'{worker}: {reason}; run ollama pull {shlex.quote(model)}')
         if policy['run_task'].get('prompt_delivery', {}).get(worker) == 'arg':
             warnings.append(f'{worker}: prompt passed in argv: visible to other local users in the process list')
         quota = config.quota_cfg(policy, worker)
