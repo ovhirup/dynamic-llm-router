@@ -330,6 +330,44 @@ class JobCloneHooksTests(unittest.TestCase):
         self.assertEqual(real_log.read_text(), 'real\n')
         self.assertEqual(self.git('rev-parse', result['branch']), result['commit'])
 
+    def test_husky_sibling_router_preserved_hooks_helper_survives_job_clone(self):
+        marker = self.base / 'preserved-helper-ran'
+        husky = self.repo / '.husky'
+        self.hook(husky / '_.router-preserved-hooks', 'run.sh', f'touch "{marker}"\n')
+        self.hook(
+            husky / '_',
+            'post-commit',
+            '. "$(dirname "$0")/../_.router-preserved-hooks/run.sh"\n',
+        )
+        self.git('config', 'core.hooksPath', '.husky/_')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker.exists(), 'post-commit helper under _.router-preserved-hooks did not run')
+        self.assertEqual(self._tree(husky), before)
+
+    def test_husky_both_preserved_suffix_helpers_survive_job_clone(self):
+        marker_a = self.base / 'preserved-helper-a'
+        marker_b = self.base / 'preserved-helper-b'
+        husky = self.repo / '.husky'
+        self.hook(husky / '_.router-preserved-hooks', 'a.sh', f'touch "{marker_a}"\n')
+        self.hook(husky / '_.router-job-preserved-hooks', 'b.sh', f'touch "{marker_b}"\n')
+        self.hook(
+            husky / '_',
+            'post-commit',
+            '. "$(dirname "$0")/../_.router-preserved-hooks/a.sh"\n'
+            '. "$(dirname "$0")/../_.router-job-preserved-hooks/b.sh"\n',
+        )
+        self.git('config', 'core.hooksPath', '.husky/_')
+        before = self._tree(husky)
+        self.worker(EDIT)
+        result = self.job(test_cmd='true', keep=True)
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(marker_a.exists())
+        self.assertTrue(marker_b.exists())
+        self.assertEqual(self._tree(husky), before)
+
 
 if __name__ == '__main__':
     unittest.main()
