@@ -82,14 +82,22 @@ forced that worker) anyone who fails.
 
 ### Durable Claude token
 
-`claude setup-token` issues a one-year OAuth token for headless use. Store it only in the macOS
-login keychain as a generic password, service `claude-code-oauth-token`, account = your Mac user.
-Never put it in `config.json`, `repos.json`, `.env`, or chat. When that keychain item exists, the
-Claude worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only,
-read with `security find-generic-password -s claude-code-oauth-token -w`. The value is never
-logged, never placed on argv, and never written to disk. If the item is absent, Claude uses the
-ordinary `/login`. The official `setup-token` token cannot be used with `--bare`, Remote Control,
-or claude.ai connectors.
+`claude setup-token` issues a one-year OAuth token for headless use. Never put it in `config.json`,
+`repos.json`, `.env`, or chat. The official `setup-token` token cannot be used with `--bare`,
+Remote Control, or claude.ai connectors.
+
+**macOS only:** store the token only in the macOS login keychain as a generic password, service
+`claude-code-oauth-token`, account = your Mac user. When that keychain item exists, the Claude
+worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only, read with
+`security find-generic-password -s claude-code-oauth-token -w`. The value is never logged, never
+placed on argv, and never written to disk. If the item is absent, Claude uses the ordinary `/login`.
+
+**Linux and other Unix:** DLR has no token store here, so the keychain step does not apply. Run
+`claude` once as the user that runs DLR and sign in with the ordinary `/login`; headless Claude jobs
+then use that sign-in. DLR does not load a token from a file. A `CLAUDE_CODE_OAUTH_TOKEN` already
+exported in the shell that starts DLR does reach the Claude worker by default, because the default
+policy keeps `CLAUDE_` variables for that worker (`env_keep_prefixes.claude`); DLR passes it through
+unchanged.
 
 ## 3. Local models and 16 GB RAM notes (Apple Silicon M4)
 
