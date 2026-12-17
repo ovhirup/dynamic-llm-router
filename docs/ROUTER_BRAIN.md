@@ -30,7 +30,7 @@ No capable worker sits idle while it has quota and there is eligible work. Grok 
   worktree with the note as the first prompt context.
 
 ## (c) Second brain: needed? Yes, lightweight.
-Recommendation: an **Obsidian vault as plain markdown in git** (`~/dev/dlr-brain`), written by the router, read by
+Recommendation: an **Obsidian vault as plain markdown in git** at a location you choose, written by the router, read by
 workers via an MCP filesystem/Obsidian server. Not a heavy memory DB yet.
 - Folders: `jobs/` (outcome per job), `handoffs/`, `scorecards/` (worker x class: pass rate, review fixes, tokens/unit),
   `research/` (model-news digests), `rules.md` (10-20 always-loaded rules; wiki pages pulled on demand, the
@@ -90,9 +90,8 @@ The [orchestrator adapter ADR](adr-235-orchestrator-adapters.md) records the sep
 for the [external integrations epic](https://github.com/ovhirup/dynamic-llm-router/issues/73).
 
 ## (i) Notch actionable approvals
-Code lives outside this repo: `~/dev/notch-dashboard` (ovhirup/notch-dashboard; `RouterNotchCore/OrchestrationLogic.swift`
-banners, `ProjectsLogic.swift` counts, `RouterNotch/ActivityWorkspace.swift`, `RequestCenter.swift`) and `~/dev/router-live`
-(DLR Live iPhone; `RouterLiveCore/RejectAction.swift`, `RouterLiveRelayKit/RequestInbox.swift`, `PushPolicy.swift`).
+The Notch dashboard and DLR Live iPhone app are separate projects, not part of this checkout.
+This section describes the planned approval flow, rather than setup steps for DLR.
 Plan: approval rows deep-link to the decision owner (Grok Bot chat vs worker job/worktree/log); low-risk items get inline
 Approve/Reject with a one-line summary; high-risk actions (merge, push, PR, config/secrets edits, spend, deletes) are never
 one-tap: full context/diff + confirm; audit log to job log + vault; actionable notices (Grok Bot fallback / wait until
