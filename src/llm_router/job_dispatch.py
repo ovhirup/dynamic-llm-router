@@ -343,20 +343,106 @@ def _clone_home(policy, job_id):
     return _path(policy, 'jobs_dir', 'logs/jobs') / 'clones' / job_id
 
 
+# The source's own post-commit (#459) runs first, from a full copy of its hooks folder, under its real
+# name, so hooks that dispatch on basename "$0" or source siblings from dirname "$0" still work.
+# Publishing happens even when it fails; its status is then the hook's exit status (Git only reports it).
 _PUBLISH_HOOK = '''#!/bin/sh
-set -e
-common=$(git rev-parse --git-common-dir)
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+status=0
+if [ -x "$common/source-hooks/post-commit" ]; then
+    "$common/source-hooks/post-commit" "$@" || status=$?
+fi
 source=$(git -C "$common" config --local --get router.source)
 branch=$(git -C "$common" config --local --get router.branch)
-[ -n "$source" ] && [ -n "$branch" ] || exit 0
-git push -q "$source" "HEAD:refs/heads/${branch}"
+if [ -n "$source" ] && [ -n "$branch" ]; then
+    git push -q "$source" "HEAD:refs/heads/${branch}" || exit $?
+fi
+exit $status
 '''
 
+# Basenames Git documents for repo-local hooks (used when core.hooksPath is the worktree root).
+_STANDARD_HOOK_NAMES = frozenset({
+    'applypatch-msg', 'commit-msg', 'fsmonitor-watchman', 'post-applypatch', 'post-checkout',
+    'post-commit', 'post-merge', 'post-rewrite', 'post-update', 'pre-applypatch', 'pre-auto-gc',
+    'pre-commit', 'pre-merge-commit', 'pre-push', 'pre-rebase', 'pre-receive', 'prepare-commit-msg',
+    'proc-receive', 'push-to-checkout', 'sendemail-validate', 'update',
+})
 
-def _install_publish_hook(clone, repo, branch):
-    hooks = clone / 'hooks'
-    hooks.mkdir(exist_ok=True)
+
+def _source_hooks_dir(repo, common):
+    """The hooks folder Git runs for `repo`: core.hooksPath when set (relative paths resolve against the
+    worktree top level, as Git does when it runs a hook), otherwise <git-common-dir>/hooks."""
+    top = _git(repo, 'rev-parse', '--show-toplevel').stdout.rstrip('\n') or str(repo)
+    found = _git(top, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks').stdout.rstrip('\n')
+    return Path(found) if found else common / 'hooks', Path(top)
+
+
+def _copy_hooks(source, target):
+    if source.is_dir():
+        shutil.copytree(source, target, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+
+
+def _copy_hook_file(source, target):
+    shutil.copy2(source, target)
+    if os.access(source, os.X_OK):
+        target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _copy_parent_hook_scripts(parent, dest_parent, skip_name):
+    """Copy executable hook scripts sitting next to a nested hooksPath folder (husky-style)."""
+    dest_parent.mkdir(parents=True, exist_ok=True)
+    for entry in parent.iterdir():
+        if entry.name == skip_name or not entry.is_file():
+            continue
+        _copy_hook_file(entry, dest_parent / entry.name)
+
+
+def _copy_standard_hooks_at_root(top, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    for entry in top.iterdir():
+        if entry.is_file() and entry.name in _STANDARD_HOOK_NAMES:
+            _copy_hook_file(entry, dest / entry.name)
+
+
+def _hooks_path_in_worktree(source, top, common):
+    try:
+        rel = source.resolve().relative_to(top.resolve())
+    except ValueError:
+        return False
+    if rel.parts and rel.parts[0] == '.git':
+        return False
+    try:
+        source.resolve().relative_to(common.resolve())
+    except ValueError:
+        return True
+    return False
+
+
+def _populate_clone_hooks(repo, common, clone):
+    """Copy hooks the source runs into the clone; return the directory Git should use (core.hooksPath)."""
+    source, top = _source_hooks_dir(repo, common)
+    clone_hooks_root = clone / 'hooks'
+    if not _hooks_path_in_worktree(source, top, common):
+        _copy_hooks(source, clone_hooks_root)
+        return clone_hooks_root
+    if source.resolve() == top.resolve():
+        _copy_standard_hooks_at_root(top, clone_hooks_root)
+        return clone_hooks_root
+    rel = source.resolve().relative_to(top.resolve())
+    effective = clone_hooks_root / rel
+    _copy_hooks(source, effective)
+    if rel.parent != Path('.'):
+        _copy_parent_hook_scripts(top / rel.parent, clone_hooks_root / rel.parent, rel.name)
+    return effective
+
+
+def _install_publish_hook(clone, repo, branch, hooks):
+    hooks.mkdir(parents=True, exist_ok=True)
     hook = hooks / 'post-commit'
+    if hook.is_file() and os.access(hook, os.X_OK):
+        # Keep the whole folder so the source hook finds its siblings; Git ignores non-executable hooks.
+        _copy_hooks(hooks, clone / 'source-hooks')
+    hook.unlink(missing_ok=True)  # never write through a copied symlink
     hook.write_text(_PUBLISH_HOOK)
     hook.chmod(0o755)
     _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
@@ -388,16 +474,15 @@ def _create_job_clone(repo, home, worktree, branch, base_sha):
         if not config_text.endswith('\n'):
             config_text += '\n'
         (clone / 'config').write_text(config_text + '[core]\n\tbare = true\n')
-        for name in ('hooks', 'info'):
-            if (common / name).is_dir():
-                shutil.copytree(common / name, clone / name, dirs_exist_ok=True,
-                                ignore_dangling_symlinks=True)
-        _install_publish_hook(clone, repo, branch)
+        # Copy the hooks Git actually runs for the source, including a core.hooksPath folder (#459).
+        effective_hooks = _populate_clone_hooks(repo, common, clone)
+        _copy_hooks(common / 'info', clone / 'info')
+        _install_publish_hook(clone, repo, branch, effective_hooks)
         # Included source config can point hooksPath elsewhere; keep hooks on the private clone.
-        _git(clone, 'config', '--local', 'core.hooksPath', str(clone / 'hooks'), check=True)
+        _git(clone, 'config', '--local', 'core.hooksPath', str(effective_hooks), check=True)
         _git(clone, 'update-ref', '-d', f'refs/heads/{branch}', check=True)
         _git(clone, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
-        _git(worktree, 'config', 'core.hooksPath', str(clone / 'hooks'), check=True)
+        _git(worktree, 'config', 'core.hooksPath', str(effective_hooks), check=True)
     except BaseException:
         shutil.rmtree(worktree, ignore_errors=True)
         shutil.rmtree(home, ignore_errors=True)
