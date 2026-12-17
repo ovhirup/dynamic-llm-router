@@ -410,12 +410,14 @@ class SubmoduleCheckTests(unittest.TestCase):
             self.check_json(0)
         self.assertEqual(calls['n'], 1)
 
-    def test_unrelated_submodule_readded_at_same_path_refuses(self):
+    def _readd_unrelated_submodule_p5_probe(self, *, remove_git_modules: bool):
+        """P5 (#304): re-add unrelated repo with a planted term at vendor/lib."""
         base = self.git(self.target, 'rev-parse', 'HEAD').strip()
         self.git(self.target, 'rm', '-r', 'vendor/lib')
-        modules = self.target / '.git' / 'modules'
-        if modules.exists():
-            shutil.rmtree(modules)
+        if remove_git_modules:
+            modules = self.target / '.git' / 'modules'
+            if modules.exists():
+                shutil.rmtree(modules)
         other = self.root / 'unrelated'
         other.mkdir()
         self.git(other, 'init', '-q', '-b', 'main')
@@ -423,10 +425,29 @@ class SubmoduleCheckTests(unittest.TestCase):
         self.commit(other, 'unrelated')
         self.git(self.target, 'submodule', 'add', '--force', str(other), 'vendor/lib')
         self.commit(self.target, 're-add submodule')
+        return base
+
+    def test_unrelated_submodule_readded_at_same_path_refuses(self):
+        """P5 (#304): missing recorded base commit refuses (docs/check.md lines 30-31)."""
+        base = self._readd_unrelated_submodule_p5_probe(remove_git_modules=True)
         result, stdout = self.check_json(2, '--base', base)
         self.assertIn('submodule base commit unavailable for vendor/lib', result['refused'])
         self.assertIsNone(result['tests'])
         self.assertNotIn(TERM, stdout)
+
+    def test_p5_readd_unrelated_submodule_base_commit_object_present_is_clean(self):
+        """docs/check.md lines 29-31: re-add accepted when the recorded base commit exists in the submodule object store.
+
+        Keeping `.git/modules` retains the parent-base gitlink commit as a loose object even when
+        the re-added checkout points at unrelated history, so the check does not refuse. Leak status
+        stays clean while the planted private term remains committed in the unrelated readme.
+        """
+        base = self._readd_unrelated_submodule_p5_probe(remove_git_modules=False)
+        for _ in range(10):
+            result, stdout = self.check_json(0, '--base', base)
+            self.assertEqual(result['leak_check']['status'], 'clean')
+            self.assertEqual(result['leak_check']['findings'], [])
+            self.assertNotIn(TERM, stdout)
 
     def test_submodule_change_reaches_review_packet(self):
         (self.target / 'DONE_CHECK.md').write_text('Every branch is checked.\n')
