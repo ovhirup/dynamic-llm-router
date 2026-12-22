@@ -25,6 +25,7 @@ import time
 
 from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
 from . import task_dispatch as td
+from . import shared_skills
 from .adapters import NativeOrchestrator, Orchestrator, structured_outputs
 from .adapters.tracing import TracingOrchestrator, record_approval_wait
 
@@ -1451,7 +1452,8 @@ def _plan_job(policy, summary, worktree, task_text):
             'recall': None,
         }
     nav_block = context_navigator.format_for_prompt(nav_result) if nav_result else ''
-    base_instructions = '\n\n'.join(filter(None, [handoff.WORKER_INSTRUCTIONS, repo_map, repo_lessons, nav_block]))
+    base_instructions = '\n\n'.join(filter(None, [shared_skills.render_worker_rules(),
+                                               handoff.WORKER_INSTRUCTIONS, repo_map, repo_lessons, nav_block]))
     return base_instructions, nav_result
 
 

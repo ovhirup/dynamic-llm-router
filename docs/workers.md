@@ -4,6 +4,19 @@ You choose your own worker order. These config fragments are also packaged under
 `src/llm_router/examples/workers/`; merge a fragment into `config.json` and add its worker to `worker_order`.
 Flags must be checked against your installed CLI version before use.
 
+## Shared worker rules
+
+Every `run-job` worker receives the same packaged
+[DLR worker rules](../src/llm_router/examples/skills/dlr-worker-rules.md), including Claude,
+Codex, and Cursor (`cursor`). `shared_skills.render_worker_rules()` loads and redacts this source;
+the common job context includes its full text and source reference on initial dispatch,
+retries, and worker handoffs. Missing or empty rules stop prompt planning.
+
+The pack is mandatory for every task class, separate from optional task-class skills/plugins.
+Edit the shared file to update worker workflow and safety rules. Repository maps still provide
+project context and task briefs still define scope and focused checks. The router owns the full
+test gate, independent review, local commits, and human approval gates; the pack does not change them.
+
 ## 1. Per-worker reference (meter source, cap, and class rank)
 
 There is no default order: `worker_order` is empty until you set it (see the README's minimal config).
