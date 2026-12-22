@@ -214,6 +214,102 @@ def _prioritize_refills(allocation, snapshot, now):
         allocation['reasons'][name] = why + f'; final_rank={rank}'
 
 
+USAGE_COMPARABLE_PERCENT = 5  # meters in the same 5-point band count as comparable usage (#498)
+
+
+def _meter_of(snapshot, name):
+    """(peak percent used, earliest reset) over a worker's required windows, or (None, None)."""
+    from . import usage_snapshot
+    worker = snapshot['workers'].get(name)
+    if worker is None or name == config.ORCHESTRATOR or worker['unmetered']:
+        return None, None
+    provider = snapshot['providers'].get(worker['provider'])
+    if provider is None:
+        return None, None
+    allowances = [provider]
+    if worker['pool'] is not None and worker['pool'] in provider['pools']:
+        allowances.append(provider['pools'][worker['pool']])
+    used, resets = [], []
+    for allowance in allowances:
+        for window in allowance['required_windows']:
+            reading = allowance['windows'].get(window)
+            if not isinstance(reading, dict) or type(reading.get('percent_used')) not in (int, float):
+                return None, None
+            used.append(reading['percent_used'])
+            if reading.get('reset_at') is not None:
+                resets.append(usage_snapshot.parse_time(reading['reset_at']))
+    if not used:
+        return None, None
+    return max(used), (min(resets) if resets else None)
+
+
+def _prefer_underused(allocation, snapshot):
+    """Role-less selection only: order metered candidates by lowest % used, then soonest reset.
+
+    Only the positions already held by metered, unpaced candidates are permuted, so
+    unmetered/local workers, grok-family workers and the orchestrator keep their
+    slots. Static worker_order breaks remaining ties.
+    """
+    # The week curve owns grok-family placement (#498 retry: reranking them broke
+    # test_quota_service's codex-before-grok-build expectation), so they never move here.
+    paced = set(snapshot['pacing']['members'])
+    order = allocation['order']
+    slots = []
+    for index, name in enumerate(order):
+        used, reset = _meter_of(snapshot, name)
+        if used is not None and name not in paced:
+            slots.append((index, name, used, reset))
+    if len(slots) < 2:
+        return
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    configured = {name: i for i, name in enumerate(snapshot['configured_order'])}
+    ranked = sorted(slots, key=lambda s: (int(s[2] // USAGE_COMPARABLE_PERCENT), s[3] or far,
+                                          configured.get(s[1], len(configured)), s[0]))
+    if [s[1] for s in ranked] == [s[1] for s in slots]:
+        return
+    new_order = list(order)
+    for (index, _, _, _), (_, name, _, _) in zip(slots, ranked):
+        new_order[index] = name
+    allocation['order'] = new_order
+    allocation['worker'] = new_order[0]
+    moved = {s[1] for s in slots}
+    for rank, name in enumerate(new_order, 1):
+        why = allocation['reasons'][name].rsplit('; final_rank=', 1)[0]
+        if name in moved:
+            why += '; meter_rank=lowest_percent_used_then_soonest_reset'
+        allocation['reasons'][name] = why + f'; final_rank={rank}'
+
+
+def _routing(allocation, snapshot, role):
+    """Observable routing decision for the final order: candidate meters and why the winner won."""
+    candidates, metered = [], 0
+    for name in allocation['order']:
+        used, reset = _meter_of(snapshot, name)
+        metered += used is not None
+        candidates.append({'worker': name, 'percent_used': 'unknown' if used is None else used,
+                           'reset_at': 'unknown' if reset is None else reset.isoformat()})
+    worker = allocation['worker']
+    if role is not None:
+        mode = 'role_score'
+    elif metered >= 2:
+        mode = 'meter_aware'
+    else:
+        mode = 'worker_order'
+    if worker is None:
+        why = 'no eligible worker'
+    elif worker in (allocation.get('refill_deadlines') or {}):
+        why = f"{worker} has the earliest refill deadline {allocation['refill_deadlines'][worker]}"
+    elif mode == 'meter_aware' and candidates[0]['percent_used'] != 'unknown':
+        why = (f"{worker} has the lowest_percent_used ({candidates[0]['percent_used']}%) among metered "
+               f"candidates; comparable usage (same {USAGE_COMPARABLE_PERCENT}-point band) prefers the "
+               f"soonest reset, then worker_order")
+    elif mode == 'role_score':
+        why = f'{worker} has the best role allocation score for role {role}'
+    else:
+        why = f'{worker} is first in worker_order among eligible workers (meters unknown or not comparable)'
+    return {'worker': worker, 'mode': mode, 'candidates': candidates, 'why': why}
+
+
 def _observation(policy, worker, io, now, cached_only):
     """(observation, source) from a fresh/exhausted cache, else one live read (unless cached_only).
 
@@ -453,7 +549,10 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
         effective_policy, now, order, eligible, reasons, evidences,
         pacing={'members': sorted(grok_family), 'verdict': grok_verdict})
     allocation = allocation_policy.allocate(snapshot, role)
+    if role is None:
+        _prefer_underused(allocation, snapshot)
     _prioritize_refills(allocation, snapshot, now)
+    routing = _routing(allocation, snapshot, role)  # after every reorder, so it names the dispatched worker
     eligible = allocation['order']
     worker = eligible[0] if eligible else None
     reason = ('handoff_to_orchestrator' if worker == config.ORCHESTRATOR else 'preferred_eligible_worker' if worker
@@ -471,7 +570,7 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
             'never': sorted(never), 'ineligible': policy.get('ineligible') or {},
             'cooldowns': {name: until.isoformat() for name, until in cooled.items()},
             'grok_bot': dict(grok_budget, verdict=grok_verdict),
-            'decision_shadow': shadow}
+            'decision_shadow': shadow, 'routing': routing}
 
 
 def read_meter(policy, worker, now=None, io=None):
