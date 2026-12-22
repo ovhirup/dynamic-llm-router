@@ -111,6 +111,59 @@ def evaluate_pytest(exit_code: int, output: str) -> dict:
     return {'ok': ok, 'reasons': reasons, **summary}
 
 
+_UNITTEST_RAN = re.compile(r'Ran (\d+) tests?(?: in |\b)')
+_UNITTEST_FAILED_FOOTER = re.compile(r'\nFAILED \(')
+
+
+def evaluate_unittest_output(exit_code: int, output: str) -> dict:
+    """Fail closed on vacuous green unittest output or a summary that reports failures."""
+    text = _ANSI_RE.sub('', output or '')
+    reasons: list[str] = []
+    if exit_code != 0:
+        reasons.append(f'unittest exit {exit_code}')
+    ran_match = _UNITTEST_RAN.search(text)
+    ran = int(ran_match.group(1)) if ran_match else None
+    if not text.strip():
+        reasons.append('empty test output')
+    else:
+        if ran == 0:
+            reasons.append('0 tests ran')
+        elif ran is None and exit_code == 0:
+            reasons.append('no unittest summary')
+        if _UNITTEST_FAILED_FOOTER.search(text):
+            reasons.append('unittest reported failures')
+    ok = not reasons
+    return {'ok': ok, 'reasons': reasons, 'ran': ran}
+
+
+def evaluate_test_output(exit_code: int, output: str) -> dict:
+    """Pytest footers win when present; otherwise apply the unittest discover rules."""
+    summary = parse_pytest_summary(output)
+    if summary['authentic']:
+        return evaluate_pytest(exit_code, output)
+    return evaluate_unittest_output(exit_code, output)
+
+
+def _test_command_expects_summary(command: str | None) -> bool:
+    if not command:
+        return False
+    lowered = command.lower()
+    return 'unittest' in lowered or 'pytest' in lowered
+
+
+def needs_strict_test_output_gate(output: str, command: str | None = None) -> bool:
+    """True when output looks like pytest/unittest discover, or a unittest/pytest command ran."""
+    text = _ANSI_RE.sub('', output or '')
+    if parse_pytest_summary(text)['authentic']:
+        return True
+    if _UNITTEST_RAN.search(text) or _UNITTEST_FAILED_FOOTER.search(text):
+        return True
+    if not text.strip():
+        return _test_command_expects_summary(command)
+    stripped = text.lower()
+    return 'ran ' in stripped and 'test' in stripped
+
+
 def configured_lint_commands(repo_root: Path) -> list[list[str]]:
     """Return argv lists for linters declared in pyproject.toml [tool.*], if the binary exists."""
     pyproject = repo_root / 'pyproject.toml'

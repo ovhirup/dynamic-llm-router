@@ -126,6 +126,15 @@ def head_sha(job):
     return sha
 
 
+def require_tested_head(job, head):
+    """Tests and job records bind to job['commit']; the branch tip must match before push or merge."""
+    recorded = (job.get('commit') or '').strip()
+    if not recorded:
+        raise Refused('job record has no tested commit')
+    if head != recorded:
+        raise Refused(f'branch head {head[:12]} does not match tested commit {recorded[:12]}')
+
+
 def guard_branch(policy, job, settings):
     branch, prefix = job['branch'], policy.get('run_job', {}).get('branch_prefix', 'router/')
     base = settings.get('base') or 'main'
@@ -558,6 +567,7 @@ def push(job_id, policy=None, now=None):
                            f'push {job_id} blocked by leak check ({leak["status"]}, {len(leak["findings"])} findings)',
                            level='stop', now=now)
         raise Refused(f'push blocked by leak check: {leak["status"]} ({len(leak["findings"])} findings)')
+    require_tested_head(job, head)
     title, body = _commit_title(job, head), pr_body(job, head, leak, policy)
     if security.scan_text(title + '\n' + body, _terms(policy), _allow(policy)):
         raise Refused('PR title/body would contain a secret or private term; nothing pushed')
@@ -755,6 +765,7 @@ def merge(job_id, policy=None, now=None):
         raise Refused('no PR recorded for this job; push it first')
     head = head_sha(job)
     approval = _require(policy, job_id, 'merge', head, now)
+    require_tested_head(job, head)
     state = poll_ci(policy, job, settings, number)
     _record_ci(policy, job_id, state, now)
     if state.get('sha') != head:

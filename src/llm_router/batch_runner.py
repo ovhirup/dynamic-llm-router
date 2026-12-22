@@ -38,7 +38,7 @@ import tempfile
 import threading
 import time
 
-from . import claude_handoff, config, judge_sandbox, security
+from . import claude_handoff, config, gate, judge_sandbox, security
 from . import job_dispatch as jd
 from . import task_dispatch as td
 from .adapters import structured_outputs as outputs
@@ -160,8 +160,15 @@ def _main_untouched(repo, before):
 
 def gate_tests(tests):
     """A test result with any skipped test never counts as passed."""
-    if tests.get('status') == 'passed' and SKIPPED.search(ANSI.sub('', tests.get('tail') or '')):
-        return dict(tests, status='skipped')
+    tests = dict(tests)
+    tail = ANSI.sub('', tests.get('tail') or '')
+    if tests.get('status') == 'passed' and SKIPPED.search(tail):
+        tests['status'] = 'skipped'
+    elif tests.get('status') == 'passed' and gate.needs_strict_test_output_gate(tail, tests.get('command')):
+        verdict = gate.evaluate_test_output(tests.get('returncode', 0), tail)
+        if not verdict['ok']:
+            tests['status'] = 'failed'
+            tests['gate_reasons'] = verdict['reasons']
     return tests
 
 
@@ -364,7 +371,10 @@ class Batch:
                               meter_refresh=False, **options)
         except Exception as error:
             return self.update(job, 'failed', status='error', reason=security.redact(f'{type(error).__name__}: {error}')[:300])
-        tests = gate_tests((summary.get('tests') or [{}])[-1] or {})
+        last_test = (summary.get('tests') or [{}])[-1] or {}
+        if not last_test.get('command') and summary.get('test_command'):
+            last_test = dict(last_test, command=summary['test_command'])
+        tests = gate_tests(last_test)
         job.update(job_id=summary.get('job_id'), worktree=summary.get('worktree'),
                    worker=(summary.get('workers') or [None])[-1], commit=summary.get('commit'),
                    tests=tests.get('status') or summary.get('tests_status'))
