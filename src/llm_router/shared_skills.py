@@ -59,6 +59,15 @@ def load_skill_text(name, directory=None):
     return security.redact(path.read_text(errors='replace').strip())
 
 
+def render_worker_rules():
+    """Render the mandatory packaged rules for every run-job worker, independent of task class."""
+    text = load_skill_text('dlr-worker-rules')
+    if not text:
+        raise ValueError('packaged DLR worker rules are missing or empty')
+    return ('## Shared DLR Worker Rules\n\n'
+            'Source: `examples/skills/dlr-worker-rules.md` (packaged with llm_router).\n\n' + text)
+
+
 def render_class_skills(policy, task_class, directory=None):
     """Render only the skills assigned to `task_class` so unrelated plugins never bloat tokens."""
     names = plugins_for_class(policy, task_class)
