@@ -7,6 +7,7 @@ from llm_router import allocation_dispatch, selection
 from test_usage_snapshot import NOW, evidence
 
 WORKERS = ('claude', 'codex', 'cursor')
+PACE_WORKERS = ('codex', 'grok-build')
 
 
 def observation(worker, used, hours):
@@ -26,6 +27,12 @@ def policy_for(order=WORKERS):
     policy['claude_account_check'] = {'enabled': False}
     for worker in order:
         policy.setdefault('quota', {}).setdefault(worker, {}).update(enabled=True)
+    return policy
+
+
+def pacing_policy(order=PACE_WORKERS):
+    policy = policy_for(order=order)
+    policy['grok_bot'] = {'billing': {'mode': 'unknown'}}
     return policy
 
 
@@ -54,7 +61,7 @@ class MeterAwareRoutingTests(unittest.TestCase):
         same = {name: observation(name, 10, 24) for name in WORKERS}
         self.assertEqual(run(same)['eligible'], list(WORKERS))
 
-    def test_missing_or_stale_meters_fall_back_to_static_order_without_fake_percentages(self):
+    def test_unmetered_workers_fall_back_to_static_order_when_no_meters(self):
         policy = policy_for()
         policy['unmetered_workers'] = list(WORKERS)
         for name in WORKERS:
@@ -65,13 +72,32 @@ class MeterAwareRoutingTests(unittest.TestCase):
         self.assertEqual(routing['mode'], 'worker_order')
         self.assertEqual({c['percent_used'] for c in routing['candidates']}, {'unknown'})
         self.assertEqual({c['reset_at'] for c in routing['candidates']}, {'unknown'})
+        self.assertIn('worker_order', routing['why'])
+
+    def test_stale_metered_workers_stay_excluded_without_crash(self):
         stale = self.issue_cache()
         for row in stale.values():
             row['evidence']['windows']['weekly']['expires_at'] = (NOW - timedelta(seconds=1)).isoformat()
         result = run(stale)
         self.assertEqual(result['eligible'], [])
         self.assertIsNone(result['worker'])
+        self.assertEqual(result['reason'], 'no_eligible_worker')
         self.assertEqual(result['routing']['candidates'], [])
+        self.assertEqual(result['routing']['why'], 'no eligible worker')
+
+    def test_paced_pool_member_does_not_trigger_false_lowest_usage_reason(self):
+        cache = {'codex': observation('codex', 20, 24),
+                 'grok-build': observation('grok-build', 1, 24)}
+        io = {name: {'load': lambda name=name: cache.get(name),
+                     'observe': lambda policy, name=name: None, 'save': lambda row: None}
+              for name in PACE_WORKERS}
+        result = selection.select(10000, policy=pacing_policy(), now=NOW, io=io, cached_only=True)
+        self.assertEqual(result['worker'], 'codex')
+        self.assertEqual(result['eligible'], ['codex', 'grok-build'])
+        why = result['routing']['why']
+        self.assertNotIn('lowest_percent_used', why)
+        self.assertIn('pacing', why)
+        self.assertIn('grok-build (1%)', why)
 
     def test_hard_cap_cooldown_and_never_exclusions_still_apply(self):
         cache = self.issue_cache()

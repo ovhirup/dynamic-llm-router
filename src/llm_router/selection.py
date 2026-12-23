@@ -300,9 +300,24 @@ def _routing(allocation, snapshot, role):
     elif worker in (allocation.get('refill_deadlines') or {}):
         why = f"{worker} has the earliest refill deadline {allocation['refill_deadlines'][worker]}"
     elif mode == 'meter_aware' and candidates[0]['percent_used'] != 'unknown':
-        why = (f"{worker} has the lowest_percent_used ({candidates[0]['percent_used']}%) among metered "
-               f"candidates; comparable usage (same {USAGE_COMPARABLE_PERCENT}-point band) prefers the "
-               f"soonest reset, then worker_order")
+        paced = set((snapshot.get('pacing') or {}).get('members') or [])
+        worker_used, _ = _meter_of(snapshot, worker)
+        lower_paced = []
+        if worker_used is not None:
+            for name in allocation['order']:
+                if name not in paced:
+                    continue
+                used, _ = _meter_of(snapshot, name)
+                if used is not None and used < worker_used:
+                    lower_paced.append((name, used))
+        if lower_paced:
+            detail = ', '.join(f'{name} ({used}%)' for name, used in lower_paced)
+            why = (f'{worker} is first in worker_order among eligible workers; '
+                   f'grok-family pacing keeps {detail} later despite lower usage')
+        else:
+            why = (f'{worker} has the lowest_percent_used ({worker_used}%) among unpaced metered '
+                   f'candidates; comparable usage (same {USAGE_COMPARABLE_PERCENT}-point band) prefers the '
+                   f'soonest reset, then worker_order')
     elif mode == 'role_score':
         why = f'{worker} has the best role allocation score for role {role}'
     else:
