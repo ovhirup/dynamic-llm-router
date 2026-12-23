@@ -2,8 +2,8 @@
 
 Splits DLR work across five roles so scarce frontier allowances go to planning and judgment:
   - `planner`:  strongest available worker (`claude > grok-build > codex > cursor > grok-bot`)
-  - `judge`:    strongest available worker (`claude > grok-build > codex > grok-bot`; never local)
-  - `advisor`:  strongest available worker (`claude > grok-build > codex > grok-bot`; never local)
+  - `judge`:    strongest available worker (`claude > grok-build > codex > cursor > grok-bot`; never local)
+  - `advisor`:  strongest available worker (`claude > grok-build > codex > cursor > grok-bot`; never local)
   - `coder`:    next worker with budget (`codex > grok-build > cursor > claude > aider-ollama > grok-bot`)
   - `searcher`: cheapest/local worker first (`aider-ollama > developer > cursor > codex > claude > grok-bot`)
 
@@ -35,8 +35,8 @@ DEFAULT_ROLE_ORDER = {
     'planner': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
     'coder': ['codex', 'grok-build', 'cursor', 'claude', 'aider-ollama', 'grok-bot'],
     'searcher': ['aider-ollama', 'developer', 'cursor', 'codex', 'claude', 'grok-bot'],
-    'judge': ['claude', 'grok-build', 'codex', 'grok-bot'],
-    'advisor': ['claude', 'grok-build', 'codex', 'grok-bot'],
+    'judge': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
+    'advisor': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
 }
 
 # Substantive judge instructions, the single source shared with the live unit reviewer

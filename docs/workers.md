@@ -167,7 +167,7 @@ ollama pull qwen2.5-coder:14b
 ## Role-based routing & direct Claude Code tips (#135)
 
 DLR can split work by role (`--role {planner,coder,searcher,judge,advisor}`):
-- `planner`, `judge`, and `advisor` route to the strongest available worker (`claude > grok-build > codex`).
+- `planner`, `judge`, and `advisor` route to the strongest available worker (`claude > grok-build > codex > cursor`).
 - `coder` routes to the next worker with budget (`codex > grok-build > cursor > claude > aider-ollama`).
 - `searcher` routes to local/cheaper workers first (`aider-ollama > developer > cursor`).
 - When a `coder` hits repeated identical errors or a loop, DLR escalates a transcript summary to the `advisor` role and feeds its guidance back to the `coder`.
