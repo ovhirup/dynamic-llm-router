@@ -300,24 +300,37 @@ def _routing(allocation, snapshot, role):
     elif worker in (allocation.get('refill_deadlines') or {}):
         why = f"{worker} has the earliest refill deadline {allocation['refill_deadlines'][worker]}"
     elif mode == 'meter_aware' and candidates[0]['percent_used'] != 'unknown':
-        paced = set((snapshot.get('pacing') or {}).get('members') or [])
-        worker_used, _ = _meter_of(snapshot, worker)
-        lower_paced = []
-        if worker_used is not None:
-            for name in allocation['order']:
-                if name not in paced:
-                    continue
-                used, _ = _meter_of(snapshot, name)
-                if used is not None and used < worker_used:
-                    lower_paced.append((name, used))
-        if lower_paced:
-            detail = ', '.join(f'{name} ({used}%)' for name, used in lower_paced)
-            why = (f'{worker} is first in worker_order among eligible workers; '
-                   f'grok-family pacing keeps {detail} later despite lower usage')
+        pacing = snapshot.get('pacing') or {}
+        paced = set(pacing.get('members') or [])
+        worker_used, worker_reset = _meter_of(snapshot, worker)
+        if worker in paced:
+            why = (f"{worker} wins by week-curve placement ({pacing.get('verdict')}); "
+                   'grok-family members stay outside the unpaced meter ranking')
         else:
-            why = (f'{worker} has the lowest_percent_used ({worker_used}%) among unpaced metered '
-                   f'candidates; comparable usage (same {USAGE_COMPARABLE_PERCENT}-point band) prefers the '
-                   f'soonest reset, then worker_order')
+            unpaced, lower_paced = [], []
+            for name in allocation['order']:
+                used, reset = _meter_of(snapshot, name)
+                if used is not None:
+                    if name not in paced:
+                        unpaced.append((used, reset))
+                    elif used < worker_used:
+                        lower_paced.append((name, used))
+            band = [(used, reset) for used, reset in unpaced
+                    if int(used // USAGE_COMPARABLE_PERCENT) ==
+                    int(worker_used // USAGE_COMPARABLE_PERCENT)]
+            scope = f'within the lowest {USAGE_COMPARABLE_PERCENT}-point band of unpaced metered candidates'
+            if len(unpaced) == 1:
+                why = f'{worker} retains its placement as the only unpaced metered candidate'
+            elif len(band) == 1:
+                why = (f'{worker} has the lowest_percent_used ({worker_used}%) among unpaced metered '
+                       'candidates in the lowest usage band')
+            elif sum(reset == worker_reset for _, reset in band) == 1:
+                why = f'{worker} has the soonest reset {scope} ({worker_used}% used)'
+            else:
+                why = f'{worker} wins because worker_order breaks the soonest reset tie {scope}'
+            if lower_paced:
+                detail = ', '.join(f'{name} ({used}%)' for name, used in lower_paced)
+                why += f'; the grok-family pacing rule excludes {detail} from the unpaced meter ranking'
     elif mode == 'role_score':
         why = f'{worker} has the best role allocation score for role {role}'
     else:

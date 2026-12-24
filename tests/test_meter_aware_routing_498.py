@@ -123,6 +123,62 @@ class MeterAwareRoutingTests(unittest.TestCase):
         self.assertEqual(result['routing']['mode'], 'role_score')
         self.assertNotIn('meter_rank', ' '.join(result['allocation']['reasons'].values()))
 
+    def first_fit_result(self, order, readings):
+        policy = policy_for(order=order)
+        policy['grok_bot'] = {
+            'billing': {'mode': 'separate'},
+            'evidence': {'percent_used': 30, 'reset_at': (NOW + timedelta(hours=72)).isoformat()},
+        }
+        cache = {name: observation(name, used, hours) for name, used, hours in readings}
+        io = {name: {'load': lambda name=name: cache.get(name),
+                     'observe': lambda policy: None, 'save': lambda row: None} for name in order}
+        return selection.select(10000, policy=policy, now=NOW, io=io, cached_only=True)
+
+    def test_first_fit_grok_winner_reports_placement_outside_meter_ranking(self):
+        result = self.first_fit_result(
+            ('grok-build', 'codex', 'cursor'),
+            [('grok-build', 30, 6), ('codex', 5, 120), ('cursor', 1, 480)])
+        self.assertEqual(result['grok_bot']['verdict'], 'first_fit')
+        self.assertEqual(result['eligible'], ['grok-build', 'cursor', 'codex'])
+        self.assertEqual(result['worker'], 'grok-build')
+        why = result['routing']['why']
+        self.assertNotIn('lowest_percent_used', why)
+        self.assertIn('week-curve', why)
+        self.assertIn('first_fit', why)
+        self.assertIn('outside', why)
+
+    def test_first_fit_lower_usage_pool_member_reports_exclusion_rule(self):
+        result = self.first_fit_result(
+            ('codex', 'grok-build', 'cursor'),
+            [('codex', 20, 1), ('grok-build', 1, 24), ('cursor', 30, 48)])
+        self.assertEqual(result['grok_bot']['verdict'], 'first_fit')
+        self.assertEqual(result['eligible'], ['codex', 'grok-build', 'cursor'])
+        why = result['routing']['why']
+        self.assertIn('grok-build (1%)', why)
+        self.assertIn('excludes', why)
+        self.assertNotIn('keeps', why)
+        self.assertNotIn('later despite', why)
+
+    def test_reason_names_soonest_reset_when_winner_has_higher_usage(self):
+        cache = {'claude': observation('claude', 12, 48), 'codex': observation('codex', 11, 6),
+                 'cursor': observation('cursor', 10, 48)}
+        result = run(cache)
+        self.assertEqual(result['eligible'], ['codex', 'claude', 'cursor'])
+        why = result['routing']['why']
+        self.assertNotIn('lowest_percent_used', why)
+        self.assertIn('lowest 5-point band', why)
+        self.assertIn('soonest reset', why)
+
+    def test_reason_names_worker_order_when_reset_tie_winner_has_higher_usage(self):
+        cache = {'claude': observation('claude', 12, 24), 'codex': observation('codex', 11, 24),
+                 'cursor': observation('cursor', 10, 24)}
+        result = run(cache)
+        self.assertEqual(result['eligible'], ['claude', 'codex', 'cursor'])
+        why = result['routing']['why']
+        self.assertNotIn('lowest_percent_used', why)
+        self.assertIn('lowest 5-point band', why)
+        self.assertIn('worker_order breaks', why)
+
     def test_routing_output_lists_candidate_meters_and_reason_for_final_worker(self):
         result = run(self.issue_cache())
         routing = result['routing']
