@@ -113,6 +113,8 @@ def evaluate_pytest(exit_code: int, output: str) -> dict:
 
 _UNITTEST_RAN = re.compile(r'Ran (\d+) tests?(?: in |\b)')
 _UNITTEST_FAILED_FOOTER = re.compile(r'\nFAILED \(')
+_JEST_TESTS_PASSED = re.compile(r'^Tests:\s+[1-9]\d* passed\b', re.M)
+_JEST_RAN_ALL_SUITES = re.compile(r'Ran all test suites', re.I)
 
 
 def evaluate_unittest_output(exit_code: int, output: str) -> dict:
@@ -171,6 +173,11 @@ def _test_command_expects_summary(command: str | None) -> bool:
     return 'unittest' in lowered or 'pytest' in lowered
 
 
+def _jest_authentic_passing_footer(text: str) -> bool:
+    """True when output is Jest's footer with at least one passing test."""
+    return bool(_JEST_TESTS_PASSED.search(text) and _JEST_RAN_ALL_SUITES.search(text))
+
+
 def needs_strict_test_output_gate(output: str, command: str | None = None) -> bool:
     """True when output looks like pytest/unittest discover, or a unittest/pytest command ran."""
     text = _ANSI_RE.sub('', output or '')
@@ -180,6 +187,8 @@ def needs_strict_test_output_gate(output: str, command: str | None = None) -> bo
         return True
     if not text.strip():
         return _test_command_expects_summary(command)
+    if not _test_command_expects_summary(command) and _jest_authentic_passing_footer(text):
+        return False
     stripped = text.lower()
     return 'ran ' in stripped and 'test' in stripped
 

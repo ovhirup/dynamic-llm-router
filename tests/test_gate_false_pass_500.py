@@ -18,10 +18,16 @@ from llm_router import pr_gate as pg
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'gate_false_pass_500'
 UNITTEST_CMD = 'python -m unittest discover -t tests -s tests -v'
+JEST_CMD = 'npm test'
+JEST_ONLY_TAIL = 'Tests: 3 passed, 3 total\nRan all test suites.\n'
 
 
 def _unittest_passed_result(tail: str) -> dict:
     return {'status': 'passed', 'returncode': 0, 'tail': tail, 'command': UNITTEST_CMD}
+
+
+def _jest_passed_result(tail: str) -> dict:
+    return {'status': 'passed', 'returncode': 0, 'tail': tail, 'command': JEST_CMD}
 
 
 def _load(name: str) -> str:
@@ -161,6 +167,55 @@ class GateFalsePass500Tests(unittest.TestCase):
             log = tmp / 'tests.log'
             result = jd.run_tests(policy, repo, 'true', 5, log, runner=_fake_test_runner(''))
             self.assertEqual(result['status'], 'passed', result)
+
+    def test_tighten_jest_at_least_one_passed_stays_passed(self):
+        tail = _load('jest_exit0_three_passed.txt')
+        result = gate.tighten_test_result(_jest_passed_result(tail))
+        self.assertEqual(result['status'], 'passed', result)
+
+    def test_tighten_jest_zero_passed_fails_closed(self):
+        tail = _load('jest_exit0_zero_passed.txt')
+        result = gate.tighten_test_result(_jest_passed_result(tail))
+        self.assertNotEqual(result['status'], 'passed', result)
+
+    def test_tighten_unittest_command_with_jest_only_tail_fails_closed(self):
+        result = gate.tighten_test_result(_unittest_passed_result(JEST_ONLY_TAIL))
+        self.assertNotEqual(result['status'], 'passed', result)
+
+    def test_run_tests_jest_at_least_one_passed_stays_passed(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            repo = tmp / 'repo'
+            repo.mkdir()
+            policy = _minimal_run_tests_policy(tmp)
+            tail = _load('jest_exit0_three_passed.txt')
+            log = tmp / 'tests.log'
+            result = jd.run_tests(policy, repo, JEST_CMD, 30, log,
+                                  runner=_fake_test_runner(tail))
+            self.assertEqual(result['status'], 'passed', result)
+
+    def test_run_tests_jest_zero_passed_fails_closed(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            repo = tmp / 'repo'
+            repo.mkdir()
+            policy = _minimal_run_tests_policy(tmp)
+            tail = _load('jest_exit0_zero_passed.txt')
+            log = tmp / 'tests.log'
+            result = jd.run_tests(policy, repo, JEST_CMD, 30, log,
+                                  runner=_fake_test_runner(tail))
+            self.assertNotEqual(result['status'], 'passed', result)
+
+    def test_run_tests_unittest_command_with_jest_only_tail_fails_closed(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            repo = tmp / 'repo'
+            repo.mkdir()
+            policy = _minimal_run_tests_policy(tmp)
+            log = tmp / 'tests.log'
+            result = jd.run_tests(policy, repo, UNITTEST_CMD, 30, log,
+                                  runner=_fake_test_runner(JEST_ONLY_TAIL))
+            self.assertNotEqual(result['status'], 'passed', result)
 
 
 class PrGateTestedHeadMismatchTests(unittest.TestCase):
