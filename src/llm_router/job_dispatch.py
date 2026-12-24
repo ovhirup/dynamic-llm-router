@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 
-from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
+from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, gate, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
 from . import task_dispatch as td
 from .adapters import NativeOrchestrator, Orchestrator, structured_outputs
 from .adapters.tracing import TracingOrchestrator, record_approval_wait
@@ -576,9 +576,10 @@ def run_tests(policy, cwd, command, timeout, log_path, runner=td.run_bounded, *,
     log_path.write_text(f'$ {security.redact(command)}\nexit={result["returncode"]} timed_out={result["timed_out"]} '
                         f'stalled={result.get("stalled")}\n{output}')
     status = ('timeout' if result['timed_out'] else 'passed' if result['returncode'] == 0 else 'failed')
-    return {'status': status, 'command': security.redact(command), 'returncode': result['returncode'],
-            'elapsed_seconds': result['elapsed_seconds'], 'log': str(log_path),
-            'tail': output[-policy['run_job'].get('test_output_tail_chars', 4000):]}
+    return gate.tighten_test_result(
+        {'status': status, 'command': security.redact(command), 'returncode': result['returncode'],
+         'elapsed_seconds': result['elapsed_seconds'], 'log': str(log_path),
+         'tail': output[-policy['run_job'].get('test_output_tail_chars', 4000):]})
 
 
 def _record_check_result(summary, result, label):

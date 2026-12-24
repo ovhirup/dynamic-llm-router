@@ -144,6 +144,26 @@ def evaluate_test_output(exit_code: int, output: str) -> dict:
     return evaluate_unittest_output(exit_code, output)
 
 
+_TEST_OUTPUT_SKIPPED = re.compile(
+    r'(?<!\d)[1-9]\d*\s+skipped\b|\bskip(?:ped)?=[1-9]|^(?:--- SKIP\b|SKIPPED \[)',
+    re.I | re.M,
+)
+
+
+def tighten_test_result(tests: dict) -> dict:
+    """Downgrade vacuous or misleading passed test runs (run-job, batch, merge_queue, check)."""
+    tests = dict(tests)
+    tail = _ANSI_RE.sub('', tests.get('tail') or '')
+    if tests.get('status') == 'passed' and _TEST_OUTPUT_SKIPPED.search(tail):
+        tests['status'] = 'skipped'
+    elif tests.get('status') == 'passed' and needs_strict_test_output_gate(tail, tests.get('command')):
+        verdict = evaluate_test_output(tests.get('returncode', 0), tail)
+        if not verdict['ok']:
+            tests['status'] = 'failed'
+            tests['gate_reasons'] = verdict['reasons']
+    return tests
+
+
 def _test_command_expects_summary(command: str | None) -> bool:
     if not command:
         return False

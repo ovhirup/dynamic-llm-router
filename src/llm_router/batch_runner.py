@@ -55,8 +55,6 @@ MAX_DIFF_CHARS = 60_000
 # objects, so replace refs cannot change them.
 SAFE_GIT = ('--no-replace-objects', '-c', 'core.hooksPath=/dev/null')
 STREAM_JSON = ('stream-json', 'streaming-json')
-SKIPPED = re.compile(r'(?<!\d)[1-9]\d*\s+skipped\b|\bskip(?:ped)?=[1-9]|^(?:--- SKIP\b|SKIPPED \[)', re.I | re.M)
-ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
 VERIFIER_RULES = """\
 Verifier rules (binding):
@@ -160,16 +158,7 @@ def _main_untouched(repo, before):
 
 def gate_tests(tests):
     """A test result with any skipped test never counts as passed."""
-    tests = dict(tests)
-    tail = ANSI.sub('', tests.get('tail') or '')
-    if tests.get('status') == 'passed' and SKIPPED.search(tail):
-        tests['status'] = 'skipped'
-    elif tests.get('status') == 'passed' and gate.needs_strict_test_output_gate(tail, tests.get('command')):
-        verdict = gate.evaluate_test_output(tests.get('returncode', 0), tail)
-        if not verdict['ok']:
-            tests['status'] = 'failed'
-            tests['gate_reasons'] = verdict['reasons']
-    return tests
+    return gate.tighten_test_result(tests)
 
 
 def check_staging_name(repo, name, base):
