@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router.observers import accessibility
 
 FIXTURES = Path(__file__).parent / 'fixtures'

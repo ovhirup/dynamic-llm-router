@@ -19,6 +19,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import job_git
 from llm_router.job_git import JobGit, JobGitRefused
 

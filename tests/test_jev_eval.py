@@ -1,6 +1,7 @@
 """Tests for comparing Jev vs heuristic on DLR evals (#60)."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import jev_eval
 
 

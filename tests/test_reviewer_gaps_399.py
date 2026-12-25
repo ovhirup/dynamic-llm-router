@@ -1,6 +1,7 @@
 """#399: the unit reviewer must name a gap per check that ran and confirm each flagged deletion."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import roles
 from llm_router import unit_review as ur
 

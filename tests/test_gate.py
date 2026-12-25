@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import gate
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'gate'

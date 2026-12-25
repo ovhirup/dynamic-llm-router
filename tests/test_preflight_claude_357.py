@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_preflight as fixtures
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import claude_account, preflight
 
 

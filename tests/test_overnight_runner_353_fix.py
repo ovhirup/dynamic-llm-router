@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_overnight_runner_340 as base
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import cli, overnight_runner
 
 

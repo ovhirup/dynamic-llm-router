@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import test_job_dispatch as tjd
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import job_dispatch as jd
 
 EDIT = "open('out.txt','w').write('hi\\n')"

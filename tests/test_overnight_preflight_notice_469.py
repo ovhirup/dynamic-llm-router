@@ -4,6 +4,7 @@ import re
 import tempfile
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import overnight_runner, run_log, security
 from test_overnight_runner_340 import FakeRunner, board_item
 from test_run_log_341 import FakeGitHub, entry

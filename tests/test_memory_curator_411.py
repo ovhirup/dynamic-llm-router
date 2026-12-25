@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import cli, security
 
 

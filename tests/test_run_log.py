@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import overnight_runner, run_log, security
 from test_run_log_341 import FakeGitHub
 
