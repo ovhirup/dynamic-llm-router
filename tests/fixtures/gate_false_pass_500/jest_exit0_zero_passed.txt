@@ -1,0 +1,2 @@
+Tests: 0 passed, 0 total
+Ran all test suites.
