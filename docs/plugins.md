@@ -44,7 +44,18 @@ Packaged reference manifests live under `src/llm_router/examples/plugins/`. A pl
 2. **No secrets in manifests or logs:** credentials must come from the host tool's environment allowlist, never from manifest `command` or `description`. Every plugin output and audit log line (`<state>/logs/plugins.jsonl`, mode `0600`) passes through `security.redact` and private-term filtering.
 3. **Bounded execution:** MCP stdio calls run in their own process group with a wall-clock timeout so a hung plugin server never blocks routing.
 
-## 4. Contributing a new plugin
+## 4. Shared skill routing metadata (#511)
+
+Packaged skills under `src/llm_router/examples/skills/` use YAML frontmatter with required `name` and `description`. Optional Skill++ fields help the router disambiguate overlapping skills:
+
+| Field | Purpose |
+|---|---|
+| `when_not_to_use` | String or JSON list of phrases; when the task text contains a phrase (case-insensitive), the skill is excluded from routing. |
+| `differs_from` | String or JSON list of `other-skill: how this one differs` lines; rendered into prompts and used by deterministic routing evals. |
+
+`shared_skills.render_class_skills()` and `render_routing_metadata_block()` surface these boundaries in worker prompts. Worker or role dicts may pass the same optional keys through `normalize_routing_metadata()`. Malformed values raise `SkillRoutingMetadataError` with a field-specific message instead of silently mis-routing.
+
+## 5. Contributing a new plugin
 
 1. Add a preset JSON manifest under `src/llm_router/examples/plugins/<name>.json` with `"enabled": false`.
 2. Ensure `command` uses a bare executable name and declares only the minimum `capabilities` and `permissions` needed.
