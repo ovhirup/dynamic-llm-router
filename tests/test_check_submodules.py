@@ -410,22 +410,73 @@ class SubmoduleCheckTests(unittest.TestCase):
             self.check_json(0)
         self.assertEqual(calls['n'], 1)
 
-    def test_unrelated_submodule_readded_at_same_path_refuses(self):
+    def _gitlink_sha(self, treeish, path):
+        row = self.git(self.target, 'ls-tree', treeish, path).strip()
+        meta = row.split('\t', 1)[0]
+        parts = meta.split()
+        self.assertEqual(parts[0], '160000', row)
+        return parts[-1]
+
+    def _readd_unrelated_submodule_p5_probe(self, *, remove_git_modules: bool):
+        """P5 (#304): re-add unrelated repo with a planted term at vendor/lib."""
         base = self.git(self.target, 'rev-parse', 'HEAD').strip()
         self.git(self.target, 'rm', '-r', 'vendor/lib')
-        modules = self.target / '.git' / 'modules'
-        if modules.exists():
-            shutil.rmtree(modules)
+        if remove_git_modules:
+            modules = self.target / '.git' / 'modules'
+            if modules.exists():
+                shutil.rmtree(modules)
         other = self.root / 'unrelated'
         other.mkdir()
         self.git(other, 'init', '-q', '-b', 'main')
-        (other / 'readme.md').write_text(TERM + '\n')
+        (other / 'README.md').write_text(TERM + '\n')
         self.commit(other, 'unrelated')
+        other_commit = self.git(other, 'rev-parse', 'HEAD').strip()
         self.git(self.target, 'submodule', 'add', '--force', str(other), 'vendor/lib')
         self.commit(self.target, 're-add submodule')
+        return base, other, other_commit
+
+    def test_unrelated_submodule_readded_at_same_path_refuses(self):
+        base, _other, _other_commit = self._readd_unrelated_submodule_p5_probe(remove_git_modules=True)
         result, stdout = self.check_json(2, '--base', base)
         self.assertIn('submodule base commit unavailable for vendor/lib', result['refused'])
         self.assertIsNone(result['tests'])
+        self.assertNotIn(TERM, stdout)
+
+    def test_p5_readd_unrelated_submodule_base_commit_present_blocks_when_term_checked_out(self):
+        """P5 (#304): base commit in the store blocks when unrelated history is actually checked out."""
+        base, other, other_commit = self._readd_unrelated_submodule_p5_probe(remove_git_modules=False)
+        sub = self.target / 'vendor/lib'
+        self.git(sub, 'remote', 'add', 'planted', str(other))
+        self.git(sub, 'fetch', 'planted')
+        self.git(sub, 'checkout', '--detach', other_commit)
+        self.assertEqual(self.git(sub, 'rev-parse', 'HEAD').strip(), other_commit)
+        recorded_sha = self._gitlink_sha(base, 'vendor/lib')
+        self.assertEqual(
+            subprocess.run(['git', '-C', str(sub), 'cat-file', '-e', f'{recorded_sha}^{{commit}}'],
+                           env={**os.environ, 'GIT_ALLOW_PROTOCOL': 'file'}).returncode,
+            0,
+        )
+        self.assertIn(TERM, (sub / 'README.md').read_text())
+        self.git(self.target, 'add', 'vendor/lib')
+        self.commit(self.target, 'record unrelated gitlink')
+        result, stdout = self.check_json(1, '--base', base)
+        self.assertEqual(result['leak_check']['status'], 'blocked')
+        self.assertEqual(
+            result['leak_check']['findings'],
+            [{'file': 'vendor/lib/README.md:1', 'kind': 'private_term'}],
+        )
+        self.assertNotIn(TERM, stdout)
+
+    def test_p5_readd_unrelated_submodule_git_reuses_stored_module_repo_is_clean(self):
+        """P5 (#304): force re-add reuses `.git/modules` so the checkout stays on the original commit.
+
+        The unrelated repository is only named as the URL; the planted readme is not checked out,
+        so leak status stays clean while the recorded base commit object remains in the store.
+        """
+        base, _other, _other_commit = self._readd_unrelated_submodule_p5_probe(remove_git_modules=False)
+        result, stdout = self.check_json(0, '--base', base)
+        self.assertEqual(result['leak_check']['status'], 'clean')
+        self.assertEqual(result['leak_check']['findings'], [])
         self.assertNotIn(TERM, stdout)
 
     def test_submodule_change_reaches_review_packet(self):
