@@ -1394,7 +1394,28 @@ class JobResume545Tests(unittest.TestCase):
         second = self.case.job(branch=branch, test_cmd='true', keep=True)
         self.assertNotEqual(second['status'], 'refused')
         self.assertEqual(second['branch'], branch)
-        self.assertEqual(second['job_id'], first['job_id'])
+        self.assertNotEqual(second['job_id'], first['job_id'])
         self.assertTrue(Path(second['worktree']).is_dir())
         self.assertEqual(git(self.repo, 'rev-parse', branch), tip)
         self.assertFalse(any('already exists' in w for w in second.get('warnings', [])))
+        prior = json.loads((self.base / 'jobs' / f'{first["job_id"]}.json').read_text())
+        retry = json.loads((self.base / 'jobs' / f'{second["job_id"]}.json').read_text())
+        self.assertNotIn('verdict', prior.get('review') or {})
+        self.assertNotIn('verdict', retry.get('review') or {})
+
+    def test_resume_refuses_when_prior_job_has_recorded_verdict(self):
+        import shutil
+        branch = 'router/resume-verdict-545'
+        done = self.case.job(branch=branch, test_cmd='true', keep=True)
+        path = self.base / 'jobs' / f'{done["job_id"]}.json'
+        job = json.loads(path.read_text())
+        job['review'] = {'status': 'recorded', 'reviewer': 'claude', 'verdict': 'reject', 'notes': ''}
+        job['ok'] = False
+        job['status'] = 'review_rejected'
+        path.write_text(json.dumps(job, indent=2))
+        shutil.rmtree(Path(done['worktree']))
+        with self.assertRaisesRegex(jd.Refused, 'already exists'):
+            self.case.job(branch=branch, test_cmd='true', keep=True)
+        unchanged = json.loads(path.read_text())
+        self.assertEqual(unchanged['review']['verdict'], 'reject')
+        self.assertEqual(len(list((self.base / 'jobs').glob('*.json'))), 1)

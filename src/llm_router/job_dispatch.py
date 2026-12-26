@@ -391,11 +391,17 @@ def _worker_validation_sha(summary):
     return summary.get('worker_validation_sha') or summary['base_sha']
 
 
-def _resume_job_clone(repo, home, worktree, branch):
+def _resume_job_clone(repo, home, worktree, branch, *, fallback_home=None):
     """Reattach a worktree on an existing job branch after a prior timeout or refusal (#545)."""
     clone = home / '.git'
     if not clone.is_dir():
-        raise Refused('cannot resume: job clone is missing')
+        alt = fallback_home / '.git' if fallback_home is not None else None
+        if alt is not None and alt.is_dir():
+            home.mkdir(parents=True, mode=0o700, exist_ok=True)
+            shutil.copytree(fallback_home, home, dirs_exist_ok=True, symlinks=True)
+            clone = home / '.git'
+        else:
+            raise Refused('cannot resume: job clone is missing')
     if worktree.exists() and (worktree / '.git').is_file():
         return
     worktree.parent.mkdir(parents=True, exist_ok=True)
@@ -1169,6 +1175,13 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             resume_job = _find_job_by_branch(policy, branch, repo)
             if resume_job is None:
                 raise Refused(f'branch {branch} already exists')
+            prior_path = _path(policy, 'jobs_dir', 'logs/jobs') / f'{resume_job["job_id"]}.json'
+            try:
+                resume_job = json.loads(prior_path.read_text())
+            except (json.JSONDecodeError, OSError):
+                raise Refused(f'branch {branch} already exists')
+            if _verdict_recorded(resume_job):
+                raise Refused(f'branch {branch} already exists')
             prior_worktree = Path(resume_job['worktree'])
             if not _saved_worktree_missing(prior_worktree):
                 raise Refused(f'branch {branch} already exists')
@@ -1194,16 +1207,10 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 return path, candidate
             n += 1
 
-    if resume_job is not None:
-        worktree = Path(resume_job['worktree'])
-        branch = resume_job['branch']
-        job_id = resume_job['job_id']
-    else:
-        worktree, branch = pick_names()
+    worktree, branch = pick_names()
+    job_id = worktree.name
     if _git(repo, 'check-ref-format', '--branch', branch).returncode != 0:
         raise Refused(f'invalid branch name {branch!r}')
-    if resume_job is None:
-        job_id = worktree.name
     if record_decision is not None and orchestrator_decision is not None:
         orchestrator_decision = record_decision(orchestrator_decision)
         detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
@@ -1240,13 +1247,12 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         before = main_state(repo)
         # The names were picked before the lock was held. Another start in this repository may have used
         # them and finished in between, so pick again now that no other start here can interleave.
-        if resume_job is None:
-            worktree, branch = pick_names()
-            if worktree.name != job_id:
-                if requested_branch is not None and exists(requested_branch):
-                    raise Refused(f'branch {requested_branch} already exists')
-                job_id = worktree.name
-                summary.update(job_id=job_id, branch=branch, worktree=str(worktree))
+        worktree, branch = pick_names()
+        if worktree.name != job_id:
+            if requested_branch is not None and exists(requested_branch) and resume_job is None:
+                raise Refused(f'branch {requested_branch} already exists')
+            job_id = worktree.name
+            summary.update(job_id=job_id, branch=branch, worktree=str(worktree))
         worktree.parent.mkdir(parents=True, exist_ok=True)
         # Worker logs and live events are named by this stamp; jobs started in the same second (any repo) must
         # never share it, or they would write into each other's files and show in each other's live lane.
@@ -1264,7 +1270,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 if saved_base:
                     base_sha = saved_base
                     summary['base_sha'] = saved_base
-                _resume_job_clone(repo, home, worktree, branch)
+                prior_home = _clone_home(policy, resume_job['job_id'])
+                _resume_job_clone(repo, home, worktree, branch, fallback_home=prior_home)
                 summary['worker_validation_sha'] = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
             else:
                 _create_job_clone(repo, home, worktree, branch, base_sha)

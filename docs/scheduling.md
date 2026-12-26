@@ -72,9 +72,10 @@ capability) is parked with reason `no_eligible_worker`. It is not passed to the 
 consume a start slot, and does not advance the start interval. Units that still have at least one eligible
 allowed worker start as before.
 
-`run-job` retries on an existing branch resume the saved worktree only when a prior job record for the same
-repository exists, the saved worktree directory is gone, and the branch tip is ahead of base. A second
-`run-job` while that worktree is still present refuses with `already exists`. Worker validation compares
-HEAD to the resumed branch tip; aggregate diffs and commits still measure from the original job base.
+`run-job` retries on an existing branch start a fresh job id when a prior job record for the same
+repository exists, the saved worktree directory is gone, the branch tip is ahead of base, and that prior
+record has no recorded review verdict. A second `run-job` while the worktree is still present, or after a
+prior run with a recorded verdict, refuses with `already exists`. Worker validation compares HEAD to the
+resumed branch tip; aggregate diffs and commits still measure from the original job base.
 Dispatch-only failures (`refused`, `handoff_to_orchestrator` with no worker run) release the output-stamp
 claim so a later retry is not blocked (#545).
