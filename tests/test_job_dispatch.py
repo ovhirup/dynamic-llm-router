@@ -343,6 +343,121 @@ class JobTests(unittest.TestCase):
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=t', '-c', 'user.email=t@t',
                         'commit', '-qm', 'project files'], check=True)
 
+    def ci_project(self):
+        self.commit_files({
+            '.github/workflows/ci.yml': 'run: python -m llm_router.ci_suite_evidence suite.log\n',
+            'tests/test_out.py': 'import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n'
+                                 '    def test_out(self):\n        self.assertTrue(Path("out.txt").exists())\n',
+            'tests/test_review.py': 'import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n'
+                                    '    def test_review(self):\n'
+                                    '        self.assertTrue(Path("reviews/unit.md").read_text().startswith("Verdict — approve"))\n',
+            'tests/test_unrelated.py': 'raise AssertionError("local full suite must never run")\n',
+        })
+        (self.base / 'repos.json').write_text(json.dumps({'main-repo': {
+            'test_cmd': 'python -m unittest discover -t tests -s tests -v',
+            'allow_no_tests': True}}))
+
+    def test_ci_owned_dispatch_runs_scoped_tests_and_defers_stronger_review(self):
+        from unittest import mock
+        self.ci_project()
+        self.task.write_text('# Feature\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_out.py\n')
+        self.worker("open('out.txt','w').write('hi\\n')")
+        before = jd.main_state(self.repo)
+        with mock.patch.object(jd, '_stronger_review', side_effect=AssertionError('review before push')):
+            result = self.job(keep=False)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['full_suite'], 'github')
+        self.assertEqual(result['status'], 'committed')
+        self.assertIn('-p test_out.py', result['test_command'])
+        self.assertEqual(result['test_command_source'], 'focused_scope')
+        self.assertIn('Ran 1 test', result['tests'][0]['tail'])
+        self.assertEqual(result['review']['status'], 'pending')
+        self.assertEqual(result['review']['head'], result['commit'])
+        self.assertNotIn('verdict', result['review'])
+        self.assertEqual(result['leak_check']['status'], 'clean')
+        self.assertEqual(result['diff_scope']['status'], 'ok')
+        self.assertEqual(result['worktree_state'], 'pruned')
+        self.assert_main_untouched(before)
+        locks = list((self.base / 'locks').glob('*.lock'))
+        self.assertTrue(locks)
+        for lock in locks:
+            import fcntl
+            with lock.open() as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def test_ci_owned_review_artifact_uses_focused_tests_without_meta_review(self):
+        from unittest import mock
+        self.ci_project()
+        self.task.write_text('# Review\nWrite review.\n## Allowed paths\n- reviews/unit.md\n- tests/test_review.py\n')
+        self.worker("from pathlib import Path; Path('reviews').mkdir(); "
+                    "Path('reviews/unit.md').write_text('Verdict — approve\\nChecked diff.\\n')")
+        with mock.patch.object(jd, '_stronger_review', side_effect=AssertionError('meta review')):
+            result = self.job(task_class='review')
+        self.assertTrue(result['ok'], result)
+        self.assertIn('-p test_review.py', result['test_command'])
+        self.assertIn('Ran 1 test', result['tests'][0]['tail'])
+        self.assertFalse(result['review_required'])
+
+    def test_ci_owned_dispatch_has_no_full_suite_or_no_tests_fallback(self):
+        self.ci_project()
+        self.worker("open('out.txt','w').write('hi\\n')")
+        result = self.job()
+        self.assertEqual(result['status'], 'no_tests', result)
+        self.assertEqual(result['workers'], [])
+        self.assertFalse(result['allow_no_tests'])
+        self.assertIsNone(result['commit'])
+
+    def test_ci_owned_dispatch_retains_leak_and_scope_checks(self):
+        self.ci_project()
+        self.task.write_text('# Feature\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_out.py\n')
+        self.worker("open('out.txt','w').write('Zephyrquill\\n')")
+        leak = self.job()
+        self.assertEqual(leak['status'], 'blocked_by_leak_check', leak)
+        self.assertIsNone(leak['commit'])
+        self.worker("open('out.txt','w').write('ok\\n'); open('outside.txt','w').write('extra\\n')")
+        scope = self.job()
+        self.assertEqual(scope['status'], 'diff_out_of_scope', scope)
+        self.assertIsNone(scope['commit'])
+
+    def test_ci_owned_dispatch_replaces_explicit_full_discovery_with_scoped_tests(self):
+        self.ci_project()
+        self.task.write_text('# Feature\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_out.py\n')
+        self.worker("open('out.txt','w').write('ok\\n')")
+        commands = ('python -m unittest discover -t tests -s tests -v', 'python -m unittest',
+                    'python -m unittest -v', '.venv/bin/pytest tests',
+                    'python -m unittest discover -p test_out.py && python -m unittest discover -v',
+                    'python -m unittest discover -p test_out.py;python -m unittest')
+        for command in commands:
+            with self.subTest(command=command):
+                result = self.job(test_cmd=command)
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['test_command_source'], 'focused_scope')
+                self.assertIn('Ran 1 test', result['tests'][0]['tail'])
+
+    def test_focused_command_classifier_preserves_named_tests(self):
+        for command in ('python -m unittest test_one -v',
+                        'python -m unittest discover -p test_one.py',
+                        'python -m unittest discover --pattern=test_one.py',
+                        '.venv/bin/pytest tests/test_one.py -q',
+                        'python -m unittest test_one && python -m unittest test_two'):
+            with self.subTest(command=command):
+                self.assertFalse(jd._full_suite_command(command))
+
+    def test_ci_owned_record_review_rejects_author_or_stale_head(self):
+        self.ci_project()
+        self.task.write_text('# Feature\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_out.py\n')
+        self.worker("open('out.txt','w').write('ok\\n')")
+        result = self.job()
+        self.assertTrue(result['ok'], result)
+        with self.assertRaisesRegex(jd.Refused, 'independent of every author'):
+            jd.record_review(result['job_id'], 'approve', reviewer='CODEX', policy=self.policy)
+        path = self.base / 'jobs' / f'{result["job_id"]}.json'
+        result['review']['head'] = '0' * 40
+        path.write_text(json.dumps(result))
+        with self.assertRaisesRegex(jd.Refused, 'review head is stale'):
+            jd.record_review(result['job_id'], 'approve', reviewer='claude', policy=self.policy)
+
     def test_auto_detects_python_unittest(self):
         self.commit_files({'src/pkg/__init__.py': '', 'tests/test_out.py':
                            'import os, unittest\nclass T(unittest.TestCase):\n'

@@ -454,8 +454,9 @@ cd tests && python -m unittest discover -t . -s . -v
 
 Tests use fake workers, fake `gh`, fixture screens and temp git repos only; they never call a real agent CLI
 or the network. GitHub Actions (`.github/workflows/ci.yml`) runs `python -m unittest discover -t . -s . -v`
-across Ubuntu and macOS (Python 3.10–3.13) plus a full-history `llm-router scan . --history` leak check on
-every push and pull request with zero secrets required. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+plus a full-history `llm-router scan . --history` leak check with zero secrets required. Pull requests run a
+fast subset of Ubuntu and macOS jobs. Push to `main`, a nightly schedule and manual runs cover Ubuntu and macOS
+with Python 3.10–3.13 ([PR and nightly split](docs/check.md#pr-and-nightly-ci-split)). See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

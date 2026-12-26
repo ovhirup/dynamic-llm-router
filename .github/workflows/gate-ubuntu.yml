@@ -1,9 +1,18 @@
 name: Gate Ubuntu
 
+# #542: pull requests run the gate on 3.10 and 3.12 (ci.yml's PR tests cover 3.11 and 3.13 on Ubuntu);
+# push to main, the nightly schedule and workflow_dispatch run all four Python versions.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -13,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13"]
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.10","3.12"]' || '["3.10","3.11","3.12","3.13"]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
