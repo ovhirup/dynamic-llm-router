@@ -198,6 +198,24 @@
     }
     .alloc-seg { height: 100%; min-width: 2px; }
     footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 2rem 1rem; }
+    .rank-toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem; align-items: center; }
+    .rank-toolbar button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 0.35rem 0.75rem;
+      border-radius: 999px;
+      cursor: pointer;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+    .rank-toolbar button.active { border-color: var(--accent); color: var(--accent); }
+    .rank-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+    .rank-card { padding: 0.75rem; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border); }
+    .rank-card h3 { margin: 0 0 0.5rem; font-size: 0.95rem; }
+    .burn-flag { color: var(--crit); font-weight: 600; font-size: 0.85rem; margin-bottom: 0.75rem; }
+    .proof-list { font-size: 0.78rem; color: var(--muted); margin: 0.35rem 0 0; padding-left: 1rem; }
+    a.doc-link { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -279,6 +297,28 @@
       <h2 id="flow-heading">Flow &amp; quality gates</h2>
       <div class="flow-strip" id="flow-strip"></div>
     </section>
+
+    <section aria-labelledby="ranking-heading" id="ranking-section" hidden>
+      <h2 id="ranking-heading">Worker ranking &amp; proof</h2>
+      <p class="meta" id="ranking-formula">
+        Scores use the weights in
+        <a class="doc-link" href="../docs/worker-ranking.md" id="ranking-doc-link">worker-ranking.md</a>.
+        Infrastructure failures are counted separately and never enter worker scores.
+      </p>
+      <p class="meta" id="ranking-failures"></p>
+      <p class="burn-flag" id="burn-flag" hidden></p>
+      <div class="rank-toolbar" id="rank-window-toolbar"></div>
+      <div class="rank-grid">
+        <div class="rank-card">
+          <h3>Coding</h3>
+          <div id="rank-coding"></div>
+        </div>
+        <div class="rank-card">
+          <h3>Review</h3>
+          <div id="rank-review"></div>
+        </div>
+      </div>
+    </section>
   </main>
   <footer>Auto-refresh every 5 minutes · polls <code>./metrics.json</code></footer>
 
@@ -304,6 +344,7 @@
   let lastPayload = null;
   let workerResetMeta = {};
   let snapshotGeneratedAt = null;
+  let rankingWindowId = "overall";
   // Preserve countdown progress when a poll renders the same reset again.
   const workerResetClocks = new Map();
 
@@ -431,12 +472,13 @@
       card.className = "worker-card";
       const used = w.used_pct != null ? w.used_pct : 0;
       const badgeClass = "badge " + (w.status || "idle");
+      const utilText = w.used_pct != null ? fmtPct(used) : (w.status === "stale" ? "stale" : "missing");
       const remaining = remainingResetSeconds(w, generatedAt, null, workerResetClocks);
       card.innerHTML =
         "<h3>" + escapeHtml(w.label || w.id) + "</h3>" +
         "<span class=\"" + badgeClass + "\">" + escapeHtml(w.status || "idle") + "</span>" +
         "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used) + "%\"></span></div>" +
-        "<p class=\"meta\">Utilization <strong>" + fmtPct(used) + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
+        "<p class=\"meta\">Utilization <strong>" + utilText + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
         "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(remaining) + "</strong></p>" +
         "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : 0) + "</strong></p>";
       grid.appendChild(card);
@@ -552,6 +594,101 @@
     });
   }
 
+  function renderRankingSection(ranking) {
+    const section = $("ranking-section");
+    if (!ranking || !ranking.windows || !ranking.windows.length) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+    const doc = ranking.formula_doc || "worker-ranking.md";
+    $("ranking-doc-link").setAttribute("href", "../docs/" + doc);
+    const legend = ranking.failure_legend || {};
+    $("ranking-failures").textContent =
+      "Infrastructure stops: " + ((legend.infrastructure || []).join(", ") || "—") +
+      " · Worker-caused: " + ((legend.worker_caused || []).join(", ") || "—") +
+      (legend.note ? " — " + legend.note : "");
+    const burnFlag = $("burn-flag");
+    if (ranking.disproportionate_burn && ranking.disproportionate_burn.evidence) {
+      burnFlag.hidden = false;
+      burnFlag.textContent = "Disproportionate burn: " + ranking.disproportionate_burn.evidence;
+    } else {
+      burnFlag.hidden = true;
+      burnFlag.textContent = "";
+    }
+    const toolbar = $("rank-window-toolbar");
+    toolbar.innerHTML = "";
+    ranking.windows.forEach(function (win) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = win.label + (win.sample_floor ? " (n≥" + win.sample_floor + ")" : "");
+      btn.className = win.id === rankingWindowId ? "active" : "";
+      btn.addEventListener("click", function () {
+        rankingWindowId = win.id;
+        renderRankingSection(ranking);
+      });
+      toolbar.appendChild(btn);
+    });
+    const active = ranking.windows.find(function (w) { return w.id === rankingWindowId; }) || ranking.windows[0];
+    rankingWindowId = active.id;
+    toolbar.querySelectorAll("button").forEach(function (btn) {
+      btn.classList.toggle("active", btn.textContent.indexOf(active.label) === 0);
+    });
+    const fail = active.failures || {};
+    $("ranking-failures").textContent +=
+      " · Window " + active.label + ": infrastructure " + (fail.infrastructure_count || 0) +
+      ", worker-caused " + (fail.worker_caused_count || 0) + ".";
+    renderRankRole("rank-coding", active.coding);
+    renderRankRole("rank-review", active.review);
+  }
+
+  function renderRankRole(elementId, roleSection) {
+    const el = $(elementId);
+    el.innerHTML = "";
+    if (!roleSection) {
+      el.innerHTML = "<p class=\"meta\">No data</p>";
+      return;
+    }
+    (roleSection.ranked || []).forEach(function (row) {
+      const div = document.createElement("div");
+      div.className = "meta";
+      const burn = row.burn || {};
+      const burnLine = burn.status === "ok"
+        ? "Burn " + fmtRate(burn.burn_rate_pct_per_hour) + " · " + fmtPct(burn.remaining_pct) + " left · reset " + formatCountdown(burn.seconds_to_reset)
+        : burn.status === "stale" ? "Meter stale" : "Meter missing";
+      div.innerHTML =
+        "<p><strong>#" + row.rank + " " + escapeHtml(row.worker) + "</strong> · score " + row.score +
+        " · n=" + row.sample_size + "</p>" +
+        "<p>" + escapeHtml(burnLine) + "</p>" +
+        renderProofList(row.proof);
+      el.appendChild(div);
+    });
+    (roleSection.insufficient_evidence || []).forEach(function (row) {
+      const div = document.createElement("div");
+      div.className = "meta";
+      div.innerHTML =
+        "<p><strong>" + escapeHtml(row.worker) + "</strong> · " + escapeHtml(row.label) +
+        " (n=" + row.sample_size + ")</p>" + renderProofList(row.proof);
+      el.appendChild(div);
+    });
+    if (!el.childNodes.length) {
+      el.innerHTML = "<p class=\"meta\">No attributed attempts in this window</p>";
+    }
+  }
+
+  function renderProofList(proof) {
+    if (!proof || !proof.length) return "";
+    const items = proof.map(function (p) {
+      const bits = ["job " + escapeHtml(p.job_id || "—")];
+      if (p.pr_number != null) bits.push("PR " + p.pr_number);
+      if (p.review_verdict) bits.push("verdict " + escapeHtml(p.review_verdict));
+      if (p.tests_status) bits.push("tests " + escapeHtml(p.tests_status));
+      if (p.tests_skipped != null) bits.push("skipped " + p.tests_skipped);
+      return "<li>" + bits.join(" · ") + "</li>";
+    });
+    return "<ul class=\"proof-list\">" + items.join("") + "</ul>";
+  }
+
   function renderFlow(flow, backlog) {
     $("wip-jobs").textContent = flow && flow.wip_active_jobs != null ? String(flow.wip_active_jobs) : "—";
     const runway = backlog && backlog.estimated_runway_days;
@@ -586,6 +723,7 @@
     renderResets(data.resets);
     renderAllocation(data.repo_allocation);
     renderFlow(data.flow, data.backlog);
+    renderRankingSection(data.worker_ranking);
   }
 
   function svgEl(name) {

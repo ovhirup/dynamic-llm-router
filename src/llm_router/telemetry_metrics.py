@@ -287,7 +287,8 @@ def compute_optimization_score(workers, resets, flow):
 
 
 def build_metrics(quota_snapshots=(), job_records=(), reset_history=(), issue_counts=None,
-                  *, now=None, workers=(), pr_records=(), stale_after_seconds=STALE_AFTER_SECONDS):
+                  *, now=None, workers=(), pr_records=(), stale_after_seconds=STALE_AFTER_SECONDS,
+                  run_records=()):
     """Return exactly metrics.json v1.0, using only supplied data and explicit time.
 
     Iterables are materialized once, so generators work too. Inputs must use the
@@ -301,8 +302,13 @@ def build_metrics(quota_snapshots=(), job_records=(), reset_history=(), issue_co
                                      stale_after_seconds=stale_after_seconds)
     resets = compute_resets(reset_history, now=now)
     flow = compute_flow(jobs, prs, now=now)
-    return dict(schema_version='1.0', generated_at=_iso(now), refresh_interval_seconds=300,
-                optimization_score=compute_optimization_score(worker_metrics, resets, flow),
-                workers=worker_metrics, resets=resets, repo_allocation=compute_repo_allocation(jobs),
-                flow=flow, backlog=compute_backlog(issue_counts or {},
-                                                  completed_issues_7d=flow['prs_merged_7d']))
+    payload = dict(schema_version='1.0', generated_at=_iso(now), refresh_interval_seconds=300,
+                   optimization_score=compute_optimization_score(worker_metrics, resets, flow),
+                   workers=worker_metrics, resets=resets, repo_allocation=compute_repo_allocation(jobs),
+                   flow=flow, backlog=compute_backlog(issue_counts or {},
+                                                      completed_issues_7d=flow['prs_merged_7d']))
+    if run_records:
+        from . import worker_ranking
+        payload['worker_ranking'] = worker_ranking.build_worker_ranking(
+            run_records, worker_metrics, now=now)
+    return payload

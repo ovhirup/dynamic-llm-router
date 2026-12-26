@@ -44,6 +44,28 @@
       "seconds_to_reset": 9000,
       "status": "active",
       "active_jobs": 1
+    },
+    {
+      "id": "grok-build",
+      "label": "Grok Build",
+      "used_pct": 12.0,
+      "remaining_pct": 88.0,
+      "burn_rate_pct_per_hour": 0.4,
+      "reset_at": "2026-12-29T08:00:00Z",
+      "seconds_to_reset": 244800,
+      "status": "idle",
+      "active_jobs": 0
+    },
+    {
+      "id": "grok-bot",
+      "label": "Grok Bot",
+      "used_pct": null,
+      "remaining_pct": null,
+      "burn_rate_pct_per_hour": null,
+      "reset_at": null,
+      "seconds_to_reset": null,
+      "status": "stale",
+      "active_jobs": 0
     }
   ],
   "resets": {
@@ -136,5 +158,122 @@
     "ideas_backlog_count": 28,
     "estimated_runway_days": 6.5,
     "health": "healthy"
+  },
+  "worker_ranking": {
+    "schema_version": "1.0",
+    "formula_doc": "worker-ranking.md",
+    "failure_legend": {
+      "infrastructure": [
+        "cancelled_ci",
+        "existing_branch",
+        "invalid_dispatch",
+        "no_eligible_worker",
+        "quota_hold",
+        "unsupported_class"
+      ],
+      "worker_caused": [
+        "builtin_rejection",
+        "failed_tests",
+        "independent_revise",
+        "no_change"
+      ],
+      "note": "Infrastructure and scheduler stops are excluded from worker scores. Worker-caused failures count against the role score."
+    },
+    "windows": [
+      {
+        "id": "overall",
+        "label": "Overall",
+        "window_days": null,
+        "sample_floor": 5,
+        "coding": {
+          "ranked": [
+            {
+              "worker": "cursor",
+              "rank": 1,
+              "score": 84.0,
+              "sample_size": 12,
+              "burn": {
+                "status": "ok",
+                "used_pct": 91.0,
+                "remaining_pct": 9.0,
+                "burn_rate_pct_per_hour": 6.8,
+                "reset_at": "2026-12-26T14:30:00Z",
+                "seconds_to_reset": 9000
+              },
+              "proof": [
+                {"job_id": "sample-c-1", "pr_number": 501, "outcome": "finished", "tests_status": "passed", "tests_skipped": 0},
+                {"job_id": "sample-c-2", "pr_number": 502, "outcome": "finished", "tests_status": "passed", "tests_skipped": 0}
+              ]
+            },
+            {
+              "worker": "codex",
+              "rank": 2,
+              "score": 72.0,
+              "sample_size": 18,
+              "burn": {
+                "status": "ok",
+                "used_pct": 62.5,
+                "remaining_pct": 37.5,
+                "burn_rate_pct_per_hour": 4.2,
+                "reset_at": "2026-12-26T18:00:00Z",
+                "seconds_to_reset": 21600
+              },
+              "proof": [
+                {"job_id": "sample-c-3", "pr_number": 503, "outcome": "finished", "tests_status": "passed", "tests_skipped": 0}
+              ]
+            }
+          ],
+          "insufficient_evidence": [
+            {
+              "worker": "claude",
+              "label": "insufficient evidence",
+              "sample_size": 3,
+              "proof": [{"job_id": "sample-c-4", "outcome": "finished"}]
+            }
+          ]
+        },
+        "review": {
+          "ranked": [
+            {
+              "worker": "cursor",
+              "rank": 1,
+              "score": 80.0,
+              "sample_size": 10,
+              "burn": {
+                "status": "ok",
+                "used_pct": 91.0,
+                "remaining_pct": 9.0,
+                "burn_rate_pct_per_hour": 6.8,
+                "reset_at": "2026-12-26T14:30:00Z",
+                "seconds_to_reset": 9000
+              },
+              "proof": [
+                {"job_id": "sample-r-1", "review_verdict": "approve", "tests_status": "passed", "tests_skipped": 0}
+              ]
+            }
+          ],
+          "insufficient_evidence": []
+        },
+        "failures": {
+          "infrastructure_count": 4,
+          "worker_caused_count": 6,
+          "infrastructure_kinds": {"no_eligible_worker": 3, "existing_branch": 1},
+          "worker_failure_kinds": {"failed_tests": 4, "independent_revise": 2}
+        }
+      },
+      {
+        "id": "recent",
+        "label": "Last 7 days",
+        "window_days": 7,
+        "sample_floor": 5,
+        "coding": {"ranked": [], "insufficient_evidence": []},
+        "review": {"ranked": [], "insufficient_evidence": []},
+        "failures": {"infrastructure_count": 1, "worker_caused_count": 2, "infrastructure_kinds": {}, "worker_failure_kinds": {}}
+      }
+    ],
+    "disproportionate_burn": {
+      "worker": "cursor",
+      "evidence": "cursor burn 6.80%/hr with 9.0% remaining and 9000s to reset (runway 3.60 pct·hr⁻¹ vs median 8.10)"
+    }
   }
 }

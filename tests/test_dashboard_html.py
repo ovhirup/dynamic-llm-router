@@ -409,6 +409,17 @@ class DashboardHtmlTests(unittest.TestCase):
         now_ms = int(now.timestamp() * 1000)
         self.assertEqual(_remaining_reset_seconds(self.html, worker, gen_iso, now_ms), 0)
 
+    def test_worker_ranking_section_and_formula_link(self) -> None:
+        self.assertIn('id="ranking-section"', self.html)
+        self.assertIn('worker-ranking.md', self.html)
+        low = (self.sample.get('worker_ranking') or {}).get('windows', [{}])[0]
+        coding_low = (low.get('coding') or {}).get('insufficient_evidence') or []
+        self.assertTrue(any(row.get('label') == 'insufficient evidence' for row in coding_low))
+        self.assertIn('Infrastructure', self.html)
+        sample = self.sample.get('worker_ranking') or {}
+        self.assertIn('windows', sample)
+        self.assertIn('failure_legend', sample)
+
     def test_reset_countdown_without_reset_at_uses_snapshot_age(self) -> None:
         now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
         generated = now - timedelta(seconds=120)

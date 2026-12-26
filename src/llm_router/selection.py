@@ -445,7 +445,7 @@ def health_reason(policy, worker, health_opener=None, timeout=3):
 def select(task_chars, policy=None, cached_only=False, now=None, io=None, consult_all=False,
            consult_cursor=False, threshold_overrides=None, claude_profile_loader=None, cooldowns=None,
            task_class=None, grok_bot_evidence=None, health_opener=None, role=None,
-           task_text='', decision_model=None):
+           task_text='', decision_model=None, run_results=None, author_worker=None):
     """Return {'worker', 'reason', 'eligible', 'meters', 'reasons', 'sources', 'versions', ...}.
 
     Workers cooling down after a quota error (see cooldown.py) are skipped until their reset.
@@ -580,6 +580,15 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
     if role is None:
         _prefer_underused(allocation, snapshot)
     _prioritize_refills(allocation, snapshot, now)
+    records = (run_results if run_results is not None
+               else (policy.get('run_job') or {}).get('run_results'))
+    if records:
+        from . import capacity_rebalance, worker_ranking
+        ranking = worker_ranking.build_worker_ranking(records, (), now=now)
+        capacity_rebalance.apply(
+            allocation, snapshot, role=role, ranking=ranking,
+            task_chars=task_chars, author_worker=author_worker,
+        )
     routing = _routing(allocation, snapshot, role)  # after every reorder, so it names the dispatched worker
     eligible = allocation['order']
     worker = eligible[0] if eligible else None
