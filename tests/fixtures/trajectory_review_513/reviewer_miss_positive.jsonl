@@ -1,0 +1,5 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-review-pos", "worker": null}
+{"kind": "unit", "name": "unit", "outputs": {}, "parent_span_id": "j1", "span_id": "u1", "status": "ok", "trace_id": "tr-review-pos", "worker": null}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "u1", "span_id": "r1", "status": "ok", "trace_id": "tr-review-pos", "worker": "codex"}
+{"kind": "judge", "name": "judge", "outputs": {"verdict": "approve"}, "parent_span_id": "u1", "span_id": "r2", "status": "ok", "trace_id": "tr-review-pos", "worker": "grok-build"}
+{"kind": "test_run", "name": "tests", "outputs": {}, "parent_span_id": "u1", "span_id": "r3", "status": "failed", "trace_id": "tr-review-pos", "worker": "router"}

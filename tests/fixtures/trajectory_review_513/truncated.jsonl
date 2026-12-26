@@ -1,0 +1,2 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-trunc", "worker": null}
+{"kind": "worker_attempt", "name": "implem

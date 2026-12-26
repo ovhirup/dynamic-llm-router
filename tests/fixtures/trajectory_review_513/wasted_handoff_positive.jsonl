@@ -1,0 +1,5 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-handoff-pos", "worker": null}
+{"kind": "unit", "name": "unit", "outputs": {}, "parent_span_id": "j1", "span_id": "u1", "status": "ok", "trace_id": "tr-handoff-pos", "worker": null}
+{"kind": "dispatch", "name": "dispatch", "outputs": {"handoff_to": "cursor"}, "parent_span_id": "u1", "span_id": "h1", "status": "ok", "trace_id": "tr-handoff-pos", "worker": "claude"}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "u1", "span_id": "h2", "status": "failed", "trace_id": "tr-handoff-pos", "worker": "cursor"}
+{"kind": "worker_attempt", "name": "redo", "outputs": {}, "parent_span_id": "u1", "span_id": "h3", "status": "ok", "trace_id": "tr-handoff-pos", "worker": "claude"}

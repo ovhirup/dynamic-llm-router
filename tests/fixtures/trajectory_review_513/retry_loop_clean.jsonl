@@ -1,0 +1,6 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-retry-clean", "worker": null}
+{"kind": "unit", "name": "unit", "outputs": {}, "parent_span_id": "j1", "span_id": "u1", "status": "ok", "trace_id": "tr-retry-clean", "worker": null}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "u1", "span_id": "a1", "status": "failed", "trace_id": "tr-retry-clean", "worker": "codex"}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "u1", "span_id": "a2", "status": "ok", "trace_id": "tr-retry-clean", "worker": "codex"}
+{"kind": "worker_attempt", "name": "docs", "outputs": {}, "parent_span_id": "u1", "span_id": "a3", "status": "failed", "trace_id": "tr-retry-clean", "worker": "codex"}
+{"kind": "worker_attempt", "name": "docs", "outputs": {}, "parent_span_id": "u1", "span_id": "a4", "status": "ok", "trace_id": "tr-retry-clean", "worker": "codex"}

@@ -1,0 +1,5 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-bad", "worker": null}
+{not json at all
+[1, 2]
+{"kind": "worker_attempt", "name": "implement", "trace_id": "tr-bad"}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "j1", "span_id": "b1", "status": "ok", "trace_id": "tr-bad", "worker": "codex"}

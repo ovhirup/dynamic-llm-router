@@ -1,0 +1,3 @@
+{"kind": "job", "name": "job", "outputs": {}, "parent_span_id": null, "span_id": "j1", "status": "ok", "trace_id": "tr-unknown", "worker": null}
+{"kind": "telepathy", "name": "implement", "outputs": {"handoff_to": "ghost"}, "parent_span_id": "j1", "span_id": "k1", "status": "failed", "trace_id": "tr-unknown", "worker": "codex"}
+{"kind": "worker_attempt", "name": "implement", "outputs": {}, "parent_span_id": "j1", "span_id": "k2", "status": "ok", "trace_id": "tr-unknown", "worker": "codex"}
