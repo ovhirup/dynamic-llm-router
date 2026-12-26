@@ -230,7 +230,8 @@ def _event(kind, claim, now, **fields):
     return security.redact_obj(event)
 
 
-def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_start, result):
+def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_start, result, *,
+              choose_reviewer=None, owners=None, after_start=None):
     if before_start is not None:
         before_start(record)
     fresh = ledger.read()
@@ -240,11 +241,21 @@ def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_
         claims.update(claim['issue'], claim['revision'], token=claim['token'], status='cancelled')
         result['cancelled'].append(claim['issue'])
         return
+    reviewer = None
+    if choose_reviewer is not None:
+        reviewer = choose_reviewer(current, claim['owner'], list(owners or []))
+        current = dict(current)
+        if reviewer:
+            current['reviewer'] = reviewer
     job_id = start(current, claim['owner'], claim['token'])
     claims.update(claim['issue'], claim['revision'], token=claim['token'], status='started', job_id=job_id,
                   updated_at=now.isoformat())
-    ledger.append_event(_event('start', claim, now, worker=claim['owner'], job_id=job_id,
-                               started_at=now.isoformat()))
+    fields = {'worker': claim['owner'], 'job_id': job_id, 'started_at': now.isoformat()}
+    if reviewer:
+        fields['reviewer'] = reviewer
+    ledger.append_event(_event('start', claim, now, **fields))
+    if after_start is not None:
+        after_start('start', claim, fields, now)
     result['dispatched'].append(claim['issue'])
 
 
@@ -253,7 +264,8 @@ def _offered(ledger, claims, record, claim, records, owners, choose_owner, now, 
                  and _same(r.get('revision'), claim['revision']) and r.get('owner') == claim['owner']
                  and r.get('token') == claim['token'] for r in records)
     if picked:
-        _dispatch(ledger, claims, record, claim, *ctx, result)
+        _dispatch(ledger, claims, record, claim, *ctx[:5], result, choose_reviewer=ctx[5], owners=owners,
+                  after_start=ctx[6])
         return
     if now - datetime.fromisoformat(claim['updated_at']) < pickup_timeout:
         return
@@ -269,7 +281,8 @@ def _offered(ledger, claims, record, claim, records, owners, choose_owner, now, 
 
 
 def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, known_jobs=None,
-         pickup_timeout=PICKUP_TIMEOUT, before_start=None):
+         pickup_timeout=PICKUP_TIMEOUT, before_start=None, choose_reviewer=None, after_start=None,
+         on_no_worker=None):
     """One intake pass. `start(record, owner, token)` launches a worker and returns its job id.
 
     `known_jobs` maps real job id -> 'running' | 'finished' | 'failed'; pass it after a restart so claims
@@ -279,7 +292,8 @@ def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, kn
         claims.reconcile(known_jobs)
     records = ledger.read()
     held = held_issues(records)
-    ctx = (key, approvers, start, now, before_start)
+    ctx = (key, approvers, start, now, before_start, choose_reviewer, after_start)
+    dispatch_kw = {'choose_reviewer': choose_reviewer, 'owners': owners, 'after_start': after_start}
     for record in _latest_jobs(records):
         issue, revision = record['issue'], record['revision']
         existing = claims.for_issue(issue)
@@ -302,9 +316,13 @@ def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, kn
                 ledger.append_event(_event('offer', offer, now, to=record['owner']))
             continue
         owner = choose_owner(record, list(owners))
-        claim = claims.claim(issue, revision, owner, now) if owner else None
+        if owner is None:
+            if on_no_worker is not None and on_no_worker(ledger, record, now, pickup_timeout):
+                result['blocked'].append(issue)
+            continue
+        claim = claims.claim(issue, revision, owner, now)
         if claim is not None:
-            _dispatch(ledger, claims, record, claim, *ctx, result)
+            _dispatch(ledger, claims, record, claim, *ctx[:5], result, **dispatch_kw)
     return result
 
 

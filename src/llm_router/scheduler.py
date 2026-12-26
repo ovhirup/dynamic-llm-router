@@ -138,7 +138,22 @@ def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=No
         return {'enabled': True, 'blocked': 'no_signing_material'}
     if start is None or not owners:
         return {'enabled': True, 'blocked': 'no_start_or_owners'}
-    from . import ledger_intake
+    from . import ledger_intake, lessons_jobs
+
+    ledger, claims = _ledger_stores(cfg)
+    lessons_cfg = cfg.get('lessons') or {}
+    lessons_on = lessons_cfg.get('enabled') is True
+    ingest = {'created': [], 'skipped': []}
+    if lessons_on:
+        ingest = lessons_jobs.ingest(ledger, key=key, approvers=tuple(cfg.get('approvers') or ()),
+                                     now=now, enabled=True)
+    timeout = timedelta(minutes=cfg.get('pickup_timeout_minutes', 30))
+    choose_reviewer = lessons_jobs.make_choose_reviewer(policy, evidences, now) if lessons_on else None
+
+    def after_start(phase, claim, fields, at):
+        if lessons_on and phase == 'start':
+            lessons_jobs.notify_once(ledger, claim, 'started', at,
+                                     worker=fields.get('worker'), job_id=fields.get('job_id'))
 
     def choose_owner(record, available):
         if not available:
@@ -147,13 +162,17 @@ def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=No
             pick = assign(policy, record.get('kind', 'code'), evidences or {}, now)['worker']
             if pick in available:
                 return pick
+            if pick is None:
+                return None
         return available[0]
 
     result = ledger_intake.tick(
-        *_ledger_stores(cfg), key=key, approvers=tuple(cfg.get('approvers') or ()), start=start,
+        ledger, claims, key=key, approvers=tuple(cfg.get('approvers') or ()), start=start,
         choose_owner=choose_owner, owners=list(owners), now=now, known_jobs=known_jobs,
-        pickup_timeout=timedelta(minutes=cfg.get('pickup_timeout_minutes', 30)))
+        pickup_timeout=timeout, choose_reviewer=choose_reviewer, after_start=after_start if lessons_on else None,
+        on_no_worker=lessons_jobs.check_no_worker if lessons_on else None)
     result['enabled'] = True
+    result['lessons'] = ingest
     return result
 
 
@@ -175,5 +194,12 @@ def ledger_result(policy, issue, revision, kind, details, now, escalate=None, to
         alerts.raise_alert(policy, f'ledger:{event_key}', f'ledger_{alert_kind}', message, level='warning',
                            now=now)
 
-    return ledger_intake.record_result(*_ledger_stores(cfg), issue, revision, kind, details, now,
-                                       escalate or to_runner_owner, to=to)
+    ledger, claims = _ledger_stores(cfg)
+    event = ledger_intake.record_result(ledger, claims, issue, revision, kind, details, now,
+                                        escalate or to_runner_owner, to=to)
+    lessons_cfg = (cfg.get('lessons') or {})
+    if lessons_cfg.get('enabled') is True and event and kind == 'completion':
+        from . import lessons_jobs
+        claim = claims.get(issue, revision) or {'issue': issue, 'revision': revision, 'token': event.get('token', 0)}
+        lessons_jobs.notify_once(ledger, claim, 'finished', now)
+    return event

@@ -4,21 +4,35 @@ Optional. The scheduler can take approved jobs from an external coordination led
 back to it. The feature is **off by default** and does nothing unless `scheduler.ledger.enabled` is `true`.
 It adds no timer or polling: the caller's existing tick calls `scheduler.ledger_tick(...)` once per tick.
 
-Code: `src/llm_router/ledger_intake.py` (ledger, claims, wake rule) and two thin entry points in
-`src/llm_router/scheduler.py` (`ledger_tick`, `ledger_result`). Tests: `tests/test_ledger_intake_550.py`.
+Code: `src/llm_router/ledger_intake.py` (ledger, claims, wake rule), `src/llm_router/lessons_jobs.py`
+(lesson intake, optional, #541), and two thin entry points in `src/llm_router/scheduler.py`
+(`ledger_tick`, `ledger_result`). Tests: `tests/test_ledger_intake_550.py`, `tests/test_lessons_jobs_541c.py`.
 
 ## Configuration (example, not enabled anywhere)
 
 ```json
 {"scheduler": {"ledger": {"enabled": true, "path": "ledger/jobs.jsonl", "claims": "ledger/claims.json",
-                          "approvers": ["owner-a"], "pickup_timeout_minutes": 30}}}
+                          "approvers": ["owner-a"], "pickup_timeout_minutes": 30,
+                          "lessons": {"enabled": false}}}}
 ```
+
+`lessons.enabled` stays off unless an operator turns it on after review (#541). When enabled, each tick
+ingests `lesson` ledger rows before the normal job intake pass.
 
 Relative paths go under the router state directory. The approval signing material is passed in by the
 caller (`key=`) and is never read from policy or stored in the repository.
 
 ## Behaviour
 
+- **Lessons to jobs (#541).** A `lesson` record `{'type': 'lesson', 'id', 'rule', 'code_change', ...}`
+  with `code_change: true` becomes a `job` row linked by `lesson_ref` and a stable `issue` id. Duplicate
+  rules and lesson ids are skipped. `code_change: false` writes nothing. Sensitive or `held` lessons
+  follow the same approval and hold rules as ordinary jobs (no auto-approval on sensitive rows). Safe rows
+  can be signed like any other job when signing material and approvers are present. Worker assignment
+  reuses `scheduler.assign`; lesson jobs also record a distinct `reviewer` worker on `start`. When no
+  worker is eligible, a `waiting` event is written and, after `pickup_timeout_minutes`, a single
+  `blocker` plus one `notify` with `phase: blocked`. `start` and `completion` each emit one idempotent
+  `notify` event (`phase: started` / `finished`).
 - **Approval.** A job record needs `approval: {owner, revision, sig}` where `sig` is an HMAC-SHA256 over
   a canonical, type-preserving JSON encoding of the whole job record (everything except `approval`)
   plus the approver. The owner must be in `approvers` and the revision must match the record. Changing
