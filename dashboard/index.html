@@ -304,6 +304,8 @@
   let lastPayload = null;
   let workerResetMeta = {};
   let snapshotGeneratedAt = null;
+  // Preserve countdown progress when a poll renders the same reset again.
+  const workerResetClocks = new Map();
 
   function $(id) { return document.getElementById(id); }
 
@@ -338,20 +340,49 @@
     return s + "s";
   }
 
-  function remainingResetSeconds(worker, generatedAt, nowMs) {
-    const now = nowMs != null ? nowMs : Date.now();
+  function resetTiming(worker, generatedAt, now) {
     const reset = parseIso(worker && worker.reset_at);
     if (reset) {
-      return Math.max(0, Math.floor((reset.getTime() - now) / 1000));
+      return {
+        key: "deadline:" + reset.getTime(),
+        remainingMs: Math.max(0, reset.getTime() - now)
+      };
     }
     const base = worker && worker.seconds_to_reset;
-    if (base == null) return null;
+    if (typeof base !== "number" || !Number.isFinite(base)) return null;
+    const durationMs = Math.max(0, base) * 1000;
     const gen = parseIso(generatedAt);
     if (gen) {
-      const ageSec = Math.floor((now - gen.getTime()) / 1000);
-      return Math.max(0, Math.floor(base) - ageSec);
+      const deadline = gen.getTime() + durationMs;
+      return {
+        key: "deadline:" + deadline,
+        // A future snapshot must never add time to its reported duration.
+        remainingMs: Math.max(0, Math.min(durationMs, deadline - now))
+      };
     }
-    return Math.max(0, Math.floor(base));
+    return { key: "duration:" + durationMs, remainingMs: durationMs };
+  }
+
+  function remainingResetSeconds(worker, generatedAt, nowMs, clocks) {
+    const now = nowMs != null ? nowMs : Date.now();
+    const timing = resetTiming(worker, generatedAt, now);
+    if (!timing) return null;
+    let remainingMs = timing.remainingMs;
+    if (clocks) {
+      const monotonicNow = performance.now();
+      let clock = clocks.get(worker.id);
+      if (!clock || clock.key !== timing.key) {
+        // Only a changed reset deadline (or untimestamped duration) starts anew.
+        clock = { key: timing.key, deadline: monotonicNow + remainingMs };
+        clocks.set(worker.id, clock);
+      } else {
+        // Wall time may shorten a countdown, but rollback cannot extend it.
+        // Retaining an elapsed deadline also prevents resurrection after zero.
+        clock.deadline = Math.min(clock.deadline, monotonicNow + remainingMs);
+      }
+      remainingMs = Math.max(0, clock.deadline - monotonicNow);
+    }
+    return Math.floor(remainingMs / 1000);
   }
 
   function minutesAgo(iso) {
@@ -400,7 +431,7 @@
       card.className = "worker-card";
       const used = w.used_pct != null ? w.used_pct : 0;
       const badgeClass = "badge " + (w.status || "idle");
-      const remaining = remainingResetSeconds(w, generatedAt);
+      const remaining = remainingResetSeconds(w, generatedAt, null, workerResetClocks);
       card.innerHTML =
         "<h3>" + escapeHtml(w.label || w.id) + "</h3>" +
         "<span class=\"" + badgeClass + "\">" + escapeHtml(w.status || "idle") + "</span>" +
@@ -423,7 +454,7 @@
     countdownTimer = setInterval(function () {
       Object.keys(workerResetMeta).forEach(function (id) {
         const meta = workerResetMeta[id];
-        const remaining = remainingResetSeconds(meta, snapshotGeneratedAt);
+        const remaining = remainingResetSeconds(meta, snapshotGeneratedAt, null, workerResetClocks);
         if (remaining == null) return;
         const el = document.querySelector("[data-reset-worker=\"" + id + "\"]");
         if (el) el.textContent = formatCountdown(remaining);

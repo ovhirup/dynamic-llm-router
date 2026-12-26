@@ -58,7 +58,10 @@ def _remaining_reset_seconds(html: str, worker: dict, generated_at: str | None, 
     if not match:
         raise AssertionError("dashboard script block not found")
     inner = match.group(1)
-    parts = [_extract_js_function(inner, name) for name in ("parseIso", "remainingResetSeconds")]
+    names = ["parseIso", "remainingResetSeconds"]
+    if "function resetTiming(" in inner:
+        names.insert(1, "resetTiming")
+    parts = [_extract_js_function(inner, name) for name in names]
     payload = json.dumps(worker, separators=(",", ":"))
     gen = json.dumps(generated_at)
     script = (
@@ -74,10 +77,141 @@ def _remaining_reset_seconds(html: str, worker: dict, generated_at: str | None, 
     return int(out)
 
 
-def _legacy_main_poll_remaining(seconds_to_reset: int, elapsed_since_render_sec: int) -> int:
-    """Main 5549ce75 rewinds to seconds_to_reset on every renderWorkers call."""
-    del elapsed_since_render_sec
-    return seconds_to_reset
+def _render_dashboard(html: str, payload: dict, actions: list[dict]) -> list[dict]:
+    """Run the complete dashboard in an offline DOM harness with controlled clocks.
+
+    Exercise the real fetch, render, event and interval callbacks, and read the
+    rendered countdown elements rather than extracting a countdown function.
+    No browser packages or network access are required.
+    """
+    script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+let wall = Date.parse('2026-12-27T12:00:00Z');
+let monotonic = 0;
+let payload = input.payload;
+let failLive = false;
+let failSample = false;
+const requests = [];
+const timers = new Map();
+let timerId = 0;
+
+class Element {
+  constructor() {
+    this.children = [];
+    this.attributes = {};
+    this.listeners = {};
+    this.style = {};
+    this.textContent = '';
+    this.hidden = false;
+  }
+  set innerHTML(html) {
+    this.children = [];
+    this.html = html;
+    for (const match of html.matchAll(/<strong data-reset-worker="([^"]*)">([^<]*)<\/strong>/g)) {
+      const child = new Element();
+      child.attributes['data-reset-worker'] = match[1];
+      child.textContent = match[2];
+      this.appendChild(child);
+    }
+  }
+  get innerHTML() { return this.html || ''; }
+  get firstChild() { return this.children[0]; }
+  appendChild(child) { this.children.push(child); }
+  removeChild(child) { this.children.splice(this.children.indexOf(child), 1); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(name, callback) { this.listeners[name] = callback; }
+}
+const elements = new Map();
+for (const match of input.html.split('<script>')[0].matchAll(/\bid="([^"]+)"/g)) {
+  elements.set(match[1], new Element());
+}
+function resetElements() {
+  return elements.get('workers-grid').children.flatMap(card => card.children);
+}
+const document = {
+  getElementById: id => elements.get(id),
+  createElement: () => new Element(),
+  createElementNS: () => new Element(),
+  querySelector: selector => {
+    const match = selector.match(/^\[data-reset-worker="([^"]*)"\]$/);
+    assert.ok(match, 'unexpected selector: ' + selector);
+    return resetElements().find(el => el.attributes['data-reset-worker'] === match[1]) || null;
+  }
+};
+class FakeDate extends Date {
+  constructor(...args) { super(...(args.length ? args : [wall])); }
+  static now() { return wall; }
+}
+const context = {
+  document, Date: FakeDate, performance: { now: () => monotonic },
+  setInterval: (callback, delay) => {
+    const id = ++timerId;
+    timers.set(id, {callback, delay});
+    return id;
+  },
+  clearInterval: id => timers.delete(id),
+  fetch: async url => {
+    const path = url.split('?')[0];
+    requests.push(path);
+    const failed = path === './metrics.json' ? failLive : failSample;
+    return {ok: !failed, status: failed ? 503 : 200,
+            json: async () => JSON.parse(JSON.stringify(payload))};
+  }
+};
+async function settle() {
+  await new Promise(resolve => setImmediate(resolve));
+}
+async function fire(delay) {
+  const matching = [...timers.values()].filter(timer => timer.delay === delay);
+  assert.equal(matching.length, 1, 'exactly one active interval for ' + delay);
+  await matching[0].callback();
+  await settle();
+}
+function capture() {
+  return {
+    resets: Object.fromEntries(resetElements().map(el =>
+      [el.attributes['data-reset-worker'], el.textContent])),
+    bannerHidden: elements.get('demo-banner').hidden,
+    banner: elements.get('demo-banner').textContent,
+    error: elements.get('load-error').textContent,
+    intervals: [...timers.values()].map(timer => timer.delay).sort((a, b) => a - b),
+    requests: [...requests]
+  };
+}
+(async () => {
+  const script = input.html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(script, context);
+  await settle();
+  const observations = [capture()];
+  for (const action of input.actions) {
+    const elapsed = action.advance_ms || 0;
+    monotonic += elapsed;
+    wall = action.wall_ms == null ? wall + elapsed : action.wall_ms;
+    if (action.payload) payload = action.payload;
+    if (action.fail_live != null) failLive = action.fail_live;
+    if (action.fail_sample != null) failSample = action.fail_sample;
+    if (action.tick) await fire(1000);
+    if (action.refresh === 'manual') {
+      elements.get('refresh-now').listeners.click();
+      await settle();
+    }
+    if (action.refresh === 'poll') await fire(300000);
+    observations.push(capture());
+  }
+  process.stdout.write(JSON.stringify(observations));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"html": html, "payload": payload, "actions": actions}),
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=True,
+    )
+    return json.loads(result.stdout)
 
 
 class DashboardHtmlTests(unittest.TestCase):
@@ -140,27 +274,127 @@ class DashboardHtmlTests(unittest.TestCase):
         self.assertIn("renderWorkers(data.workers, data.generated_at)", self.html)
         self.assertNotRegex(self.html, r"secondsOffsetByWorker\[w\.id\]\s*=\s*w\.seconds_to_reset")
 
-    def test_repeated_poll_unchanged_snapshot_never_rewinds_countdown(self) -> None:
-        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
-        generated = now - timedelta(minutes=10)
-        reset_at = now + timedelta(seconds=3500)
-        worker = {
-            "id": "codex",
-            "reset_at": reset_at.isoformat().replace("+00:00", "Z"),
-            "seconds_to_reset": 3600,
+    def test_rendered_refresh_and_ticks_never_restore_original_duration(self) -> None:
+        payload = {
+            "generated_at": "2026-12-27T11:59:58Z",
+            "workers": [
+                {"id": "absolute", "reset_at": "2026-12-27T12:00:10Z", "seconds_to_reset": 12},
+                {"id": "relative", "seconds_to_reset": 12},
+            ],
         }
-        gen_iso = generated.isoformat().replace("+00:00", "Z")
-        t1 = int((now - timedelta(seconds=5)).timestamp() * 1000)
-        t2 = int(now.timestamp() * 1000)
-        first = _remaining_reset_seconds(self.html, worker, gen_iso, t1)
-        second = _remaining_reset_seconds(self.html, worker, gen_iso, t2)
-        self.assertIsNotNone(first)
-        self.assertIsNotNone(second)
-        self.assertLessEqual(second, first)
-        self.assertEqual(second, 3500)
-        rewound = _legacy_main_poll_remaining(worker["seconds_to_reset"], 5)
-        self.assertGreater(rewound, first)
-        self.assertNotEqual(second, rewound)
+        frames = _render_dashboard(self.html, payload, [
+            {"advance_ms": 4000, "tick": True},
+            {"refresh": "manual"},
+            {"advance_ms": 3000, "tick": True},
+            {"refresh": "poll"},
+            {"advance_ms": 4000, "tick": True},
+            {"refresh": "manual"},
+        ])
+        for frame, expected in zip(frames, ["10s", "6s", "6s", "3s", "3s", "0s", "0s"]):
+            self.assertEqual(frame["resets"], {"absolute": expected, "relative": expected})
+            self.assertEqual(frame["intervals"], [1000, 300000])
+
+    def test_rendered_clock_rollback_never_increases_or_resurrects_reset(self) -> None:
+        now_ms = int(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        payload = {
+            "generated_at": "2026-12-27T11:59:58Z",
+            "workers": [
+                {"id": "absolute", "reset_at": "2026-12-27T12:00:10Z"},
+                {"id": "relative", "seconds_to_reset": 12},
+            ],
+        }
+        new_payload = {
+            "generated_at": "2026-12-27T12:00:03Z",
+            "workers": [
+                {"id": "absolute", "reset_at": "2026-12-27T12:00:23Z"},
+                {"id": "relative", "seconds_to_reset": 20},
+            ],
+        }
+        frames = _render_dashboard(self.html, payload, [
+            {"advance_ms": 4000, "tick": True},
+            {"wall_ms": now_ms - 60000, "tick": True, "refresh": "manual"},
+            {"advance_ms": 3000, "tick": True, "refresh": "poll"},
+            {"advance_ms": 4000, "tick": True},
+            {"wall_ms": now_ms - 120000, "refresh": "manual"},
+            {"advance_ms": 1000, "tick": True, "refresh": "poll"},
+            {"wall_ms": now_ms + 3000, "payload": new_payload, "refresh": "manual"},
+            {"advance_ms": 1000, "tick": True},
+        ])
+        expected_values = ["10s", "6s", "6s", "3s", "0s", "0s", "0s", "20s", "19s"]
+        for frame, expected in zip(frames, expected_values):
+            self.assertEqual(frame["resets"], {"absolute": expected, "relative": expected})
+
+    def test_rendered_wall_deadline_expiry_survives_new_snapshot_and_rollback(self) -> None:
+        now_ms = int(datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        workers = [
+            {"id": "absolute", "reset_at": "2026-12-27T12:00:10Z"},
+            {"id": "relative", "seconds_to_reset": 12},
+        ]
+        payload = {"generated_at": "2026-12-27T11:59:58Z", "workers": workers}
+        # A fresh snapshot can describe the same deadline with a shorter duration.
+        fresh_payload = {
+            "generated_at": "2026-12-27T12:00:02Z",
+            "workers": [workers[0], {"id": "relative", "seconds_to_reset": 8}],
+        }
+        frames = _render_dashboard(self.html, payload, [
+            {"advance_ms": 1000, "wall_ms": now_ms + 20000, "tick": True},
+            {"wall_ms": now_ms + 2000, "payload": fresh_payload, "refresh": "manual"},
+            {"advance_ms": 1000, "tick": True, "refresh": "poll"},
+        ])
+        self.assertEqual(frames[0]["resets"], {"absolute": "10s", "relative": "10s"})
+        for frame in frames[1:]:
+            self.assertEqual(frame["resets"], {"absolute": "0s", "relative": "0s"})
+
+    def test_rendered_missing_or_invalid_timestamps_still_tick_across_refreshes(self) -> None:
+        for timestamps in ({}, {"generated_at": "invalid"}):
+            with self.subTest(timestamps=timestamps):
+                payload = dict(timestamps, workers=[
+                    {"id": "missing", "seconds_to_reset": 10},
+                    {"id": "invalid", "reset_at": "invalid", "seconds_to_reset": 10},
+                    {"id": "unavailable", "seconds_to_reset": "invalid"},
+                ])
+                frames = _render_dashboard(self.html, payload, [
+                    {"advance_ms": 4000, "tick": True},
+                    {"refresh": "manual"},
+                    {"advance_ms": 7000, "tick": True},
+                    {"refresh": "poll"},
+                    {"wall_ms": 0, "tick": True, "refresh": "manual"},
+                ])
+                for worker in ("missing", "invalid"):
+                    self.assertEqual(
+                        [frame["resets"][worker] for frame in frames],
+                        ["10s", "6s", "6s", "0s", "0s", "0s"],
+                    )
+                self.assertTrue(all(frame["resets"]["unavailable"] == "—" for frame in frames))
+
+    def test_rendered_future_generated_at_never_inflates_countdown(self) -> None:
+        payload = {
+            "generated_at": "2026-12-27T13:00:00Z",
+            "workers": [{"id": "future", "seconds_to_reset": 10}],
+        }
+        frames = _render_dashboard(self.html, payload, [
+            {"advance_ms": 4000, "tick": True, "refresh": "manual"},
+            {"advance_ms": 7000, "tick": True, "refresh": "poll"},
+        ])
+        self.assertEqual([frame["resets"]["future"] for frame in frames], ["10s", "6s", "0s"])
+
+    def test_rendered_manual_refresh_poll_and_sample_fallback(self) -> None:
+        payload = {"workers": []}
+        frames = _render_dashboard(self.html, payload, [
+            {"fail_live": True, "refresh": "manual"},
+            {"fail_live": False, "refresh": "poll"},
+            {"fail_live": True, "fail_sample": True, "refresh": "manual"},
+        ])
+        self.assertEqual(frames[0]["requests"], ["./metrics.json"])
+        self.assertTrue(frames[0]["bannerHidden"])
+        self.assertFalse(frames[1]["bannerHidden"])
+        self.assertEqual(frames[1]["banner"], "Demo / Sample Data")
+        self.assertEqual(frames[1]["requests"][-2:], ["./metrics.json", "./sample_metrics.json"])
+        self.assertTrue(frames[2]["bannerHidden"])
+        self.assertEqual(frames[2]["error"], "")
+        self.assertEqual(frames[3]["error"], "Could not load live or sample metrics.")
+        for frame in frames:
+            self.assertEqual(frame["intervals"], [1000, 300000])
 
     def test_passed_reset_countdown_clamps_to_zero(self) -> None:
         now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
