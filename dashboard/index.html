@@ -1,0 +1,600 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DLR Flow &amp; DORA Telemetry</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f1419;
+      --surface: #1a2332;
+      --surface-2: #243044;
+      --text: #e8eef5;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --crit: #f87171;
+      --ring-track: #334155;
+      --border: #2d3a4f;
+      --shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+      --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f7fb;
+        --surface: #ffffff;
+        --surface-2: #eef2f7;
+        --text: #0f172a;
+        --muted: #64748b;
+        --ring-track: #e2e8f0;
+        --border: #dbe3ee;
+        --shadow: 0 12px 40px rgba(15, 23, 42, 0.08);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: radial-gradient(1200px 600px at 10% -10%, rgba(56, 189, 248, 0.12), transparent),
+                  radial-gradient(900px 500px at 90% 0%, rgba(52, 211, 153, 0.1), transparent),
+                  var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      min-height: 100vh;
+    }
+    header {
+      padding: 1.5rem clamp(1rem, 4vw, 2.5rem) 0.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    h1 { margin: 0; font-size: clamp(1.35rem, 3vw, 1.85rem); font-weight: 650; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.95rem; margin-top: 0.25rem; }
+    #demo-banner {
+      display: block;
+      width: 100%;
+      padding: 0.55rem 1rem;
+      background: linear-gradient(90deg, rgba(251, 191, 36, 0.2), rgba(56, 189, 248, 0.15));
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+      text-align: center;
+    }
+    #demo-banner[hidden] { display: none !important; }
+    #load-error {
+      padding: 0.4rem 1rem;
+      color: var(--warn);
+      font-size: 0.85rem;
+      text-align: center;
+      min-height: 1.2rem;
+    }
+    main { padding: 1rem clamp(1rem, 4vw, 2.5rem) 3rem; max-width: 1280px; margin: 0 auto; }
+    .toolbar { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+    button.refresh {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0.45rem 0.9rem;
+      border-radius: 999px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+      box-shadow: var(--shadow);
+    }
+    button.refresh:hover { border-color: var(--accent); color: var(--accent); }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+      box-shadow: var(--shadow);
+    }
+    section h2 {
+      margin: 0 0 1rem;
+      font-size: 1rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 1rem;
+      align-items: stretch;
+    }
+    .kpi {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      padding: 0.75rem;
+      border-radius: 12px;
+      background: var(--surface-2);
+    }
+    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi .value { font-size: 1.35rem; font-weight: 700; }
+      .score-ring-wrap { display: flex; align-items: center; gap: 1rem; min-width: 0; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      width: fit-content;
+    }
+    .pill.live { border-color: rgba(52, 211, 153, 0.5); color: var(--ok); }
+    .pill.stale { border-color: rgba(251, 191, 36, 0.6); color: var(--warn); }
+    .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .runway.health-healthy { color: var(--ok); }
+    .runway.health-low { color: var(--warn); }
+    .runway.health-critical { color: var(--crit); }
+    .workers-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1rem;
+    }
+    .worker-card {
+      padding: 1rem;
+      border-radius: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .worker-card h3 { margin: 0 0 0.5rem; font-size: 1.05rem; }
+    .gauge {
+      height: 8px;
+      background: var(--ring-track);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 0.5rem 0;
+    }
+    .gauge > span {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--ok));
+      border-radius: 999px;
+      width: 0%;
+      transition: width 0.4s ease;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 6px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.active { background: rgba(52, 211, 153, 0.2); color: var(--ok); }
+    .badge.idle { background: rgba(148, 163, 184, 0.25); color: var(--muted); }
+    .badge.stale { background: rgba(251, 191, 36, 0.25); color: var(--warn); }
+    .badge.exhausted { background: rgba(248, 113, 113, 0.25); color: var(--crit); }
+    .meta { font-size: 0.82rem; color: var(--muted); }
+    .chart-svg { width: 100%; height: auto; display: block; }
+    .flow-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 1rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+    th, td { padding: 0.5rem 0.4rem; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
+    .alloc-bar {
+      display: flex;
+      height: 28px;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      margin-bottom: 1rem;
+    }
+    .alloc-seg { height: 100%; min-width: 2px; }
+    footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 2rem 1rem; }
+  </style>
+</head>
+<body>
+  <div id="demo-banner" hidden>Demo / Sample Data</div>
+  <div id="load-error" role="status" aria-live="polite"></div>
+  <header>
+    <div>
+      <h1>Flow &amp; DORA Telemetry</h1>
+      <p class="subtitle">Dynamic LLM Router · Agile flow metrics · schema v1.0</p>
+    </div>
+    <div class="toolbar">
+      <span id="live-status" class="pill live"><span class="dot"></span><span id="live-status-text">Live</span></span>
+      <button type="button" class="refresh" id="refresh-now">Refresh now</button>
+    </div>
+  </header>
+  <main>
+    <section aria-labelledby="kpi-heading">
+      <h2 id="kpi-heading">Executive KPIs</h2>
+      <div class="kpi-strip">
+        <div class="score-ring-wrap kpi">
+          <svg id="score-ring" width="88" height="88" viewBox="0 0 88 88" aria-label="Optimization score">
+            <circle cx="44" cy="44" r="36" fill="none" stroke="var(--ring-track)" stroke-width="10"></circle>
+            <circle id="score-arc" cx="44" cy="44" r="36" fill="none" stroke="var(--accent)" stroke-width="10"
+                    stroke-linecap="round" transform="rotate(-90 44 44)" stroke-dasharray="0 226"></circle>
+            <text id="score-text" x="44" y="48" text-anchor="middle" font-size="18" font-weight="700" fill="currentColor">—</text>
+          </svg>
+          <div>
+            <div class="label">Optimization</div>
+            <div class="value">Grade <span id="score-grade">—</span></div>
+          </div>
+        </div>
+        <div class="kpi">
+          <div class="label">Updated</div>
+          <div class="value" id="updated-ago">—</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Active WIP</div>
+          <div class="value" id="wip-jobs">—</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Backlog runway</div>
+          <div class="value runway" id="runway-badge">—</div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="workers-heading">
+      <h2 id="workers-heading">Worker capacity &amp; resets</h2>
+      <div class="workers-grid" id="workers-grid"></div>
+    </section>
+
+    <section aria-labelledby="resets-heading">
+      <h2 id="resets-heading">Utilized vs. wasted resets</h2>
+      <p class="meta" id="resets-summary"></p>
+      <svg id="resets-chart" class="chart-svg" viewBox="0 0 720 200" role="img" aria-label="Reset utilization trend"></svg>
+    </section>
+
+    <section aria-labelledby="alloc-heading">
+      <h2 id="alloc-heading">Worker × repo allocation</h2>
+      <div class="alloc-bar" id="alloc-bar"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Repo</th>
+              <th>Share</th>
+              <th>Jobs</th>
+              <th>Codex</th>
+              <th>Claude</th>
+              <th>Cursor</th>
+            </tr>
+          </thead>
+          <tbody id="alloc-table"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="flow-heading">
+      <h2 id="flow-heading">Flow &amp; quality gates</h2>
+      <div class="flow-strip" id="flow-strip"></div>
+    </section>
+  </main>
+  <footer>Auto-refresh every 5 minutes · polls <code>./metrics.json</code></footer>
+
+  <script>
+(function () {
+  "use strict";
+
+  const POLL_MS = 300 * 1000;
+  const METRICS_PATH = "./metrics.json";
+  const SAMPLE_PATH = "./sample_metrics.json";
+  const STALE_MINUTES = 10;
+
+  const WORKER_COLORS = {
+    codex: "#38bdf8",
+    claude: "#a78bfa",
+    cursor: "#34d399",
+    default: "#94a3b8"
+  };
+  const REPO_COLORS = ["#38bdf8", "#f472b6", "#fbbf24", "#34d399", "#a78bfa"];
+
+  let countdownTimer = null;
+  let pollTimer = null;
+  let lastPayload = null;
+  let secondsOffsetByWorker = {};
+
+  function $(id) { return document.getElementById(id); }
+
+  function setDemoBanner(showDemo) {
+    const banner = $("demo-banner");
+    banner.textContent = "Demo / Sample Data";
+    banner.hidden = !showDemo;
+  }
+
+  function setLoadError(message) {
+    $("load-error").textContent = message || "";
+  }
+
+  function cacheBust(url) {
+    const join = url.indexOf("?") >= 0 ? "&" : "?";
+    return url + join + "t=" + Date.now();
+  }
+
+  function parseIso(iso) {
+    if (!iso) return null;
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function formatCountdown(totalSec) {
+    if (totalSec == null || totalSec < 0) return "—";
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = Math.floor(totalSec % 60);
+    if (h > 0) return h + "h " + m + "m";
+    if (m > 0) return m + "m " + s + "s";
+    return s + "s";
+  }
+
+  function minutesAgo(iso) {
+    const d = parseIso(iso);
+    if (!d) return null;
+    return Math.floor((Date.now() - d.getTime()) / 60000);
+  }
+
+  function updateLiveStatus(generatedAt) {
+    const mins = minutesAgo(generatedAt);
+    const pill = $("live-status");
+    const text = $("live-status-text");
+    if (mins == null) {
+      pill.className = "pill stale";
+      text.textContent = "Stale";
+      return;
+    }
+    if (mins > STALE_MINUTES) {
+      pill.className = "pill stale";
+      text.textContent = "Stale · " + mins + "m ago";
+    } else {
+      pill.className = "pill live";
+      text.textContent = mins <= 0 ? "Live · just now" : "Live · Updated " + mins + "m ago";
+    }
+    $("updated-ago").textContent = mins <= 0 ? "just now" : mins + " min ago";
+  }
+
+  function renderScore(opt) {
+    const score = opt && typeof opt.score === "number" ? opt.score : 0;
+    const grade = (opt && opt.grade) || "—";
+    const circumference = 2 * Math.PI * 36;
+    const arc = $("score-arc");
+    const filled = (Math.max(0, Math.min(100, score)) / 100) * circumference;
+    arc.setAttribute("stroke-dasharray", filled.toFixed(2) + " " + circumference.toFixed(2));
+    $("score-text").textContent = String(Math.round(score));
+    $("score-grade").textContent = grade;
+  }
+
+  function renderWorkers(workers) {
+    const grid = $("workers-grid");
+    grid.innerHTML = "";
+    secondsOffsetByWorker = {};
+    (workers || []).forEach(function (w) {
+      const card = document.createElement("div");
+      card.className = "worker-card";
+      const used = w.used_pct != null ? w.used_pct : 0;
+      const badgeClass = "badge " + (w.status || "idle");
+      card.innerHTML =
+        "<h3>" + escapeHtml(w.label || w.id) + "</h3>" +
+        "<span class=\"" + badgeClass + "\">" + escapeHtml(w.status || "idle") + "</span>" +
+        "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used) + "%\"></span></div>" +
+        "<p class=\"meta\">Utilization <strong>" + fmtPct(used) + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
+        "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(w.seconds_to_reset) + "</strong></p>" +
+        "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : 0) + "</strong></p>";
+      grid.appendChild(card);
+      secondsOffsetByWorker[w.id] = w.seconds_to_reset != null ? w.seconds_to_reset : null;
+    });
+    startCountdowns();
+  }
+
+  function startCountdowns() {
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = setInterval(function () {
+      Object.keys(secondsOffsetByWorker).forEach(function (id) {
+        if (secondsOffsetByWorker[id] == null) return;
+        secondsOffsetByWorker[id] = Math.max(0, secondsOffsetByWorker[id] - 1);
+        const el = document.querySelector("[data-reset-worker=\"" + id + "\"]");
+        if (el) el.textContent = formatCountdown(secondsOffsetByWorker[id]);
+      });
+    }, 1000);
+  }
+
+  function renderResets(resets) {
+    const hist = (resets && resets.history) || [];
+    $("resets-summary").textContent =
+      "Avg utilized " + fmtPct(resets && resets.utilized_pct_avg) +
+      " · wasted " + fmtPct(resets && resets.wasted_pct_avg) +
+      " · " + ((resets && resets.completed_windows) || 0) + " windows";
+
+    const svg = $("resets-chart");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    const width = 720;
+    const height = 200;
+    const pad = { l: 40, r: 16, t: 16, b: 36 };
+    const innerW = width - pad.l - pad.r;
+    const innerH = height - pad.t - pad.b;
+    const n = Math.max(1, hist.length);
+    const barW = Math.min(48, innerW / n - 6);
+
+    hist.forEach(function (row, i) {
+      const utilized = row.utilized_pct || 0;
+      const wasted = row.wasted_pct || 0;
+      const x = pad.l + i * (innerW / n) + 4;
+      const uH = (utilized / 100) * innerH;
+      const wH = (wasted / 100) * innerH;
+      const baseY = pad.t + innerH;
+
+      const g = svgEl("g");
+      const utilizedRect = svgEl("rect");
+      utilizedRect.setAttribute("x", x);
+      utilizedRect.setAttribute("y", baseY - uH);
+      utilizedRect.setAttribute("width", barW);
+      utilizedRect.setAttribute("height", uH);
+      utilizedRect.setAttribute("fill", WORKER_COLORS[row.worker] || WORKER_COLORS.default);
+      utilizedRect.setAttribute("opacity", "0.85");
+
+      const wastedRect = svgEl("rect");
+      wastedRect.setAttribute("x", x);
+      wastedRect.setAttribute("y", baseY - uH - wH);
+      wastedRect.setAttribute("width", barW);
+      wastedRect.setAttribute("height", wH);
+      wastedRect.setAttribute("fill", "var(--muted)");
+      wastedRect.setAttribute("opacity", "0.45");
+
+      g.appendChild(utilizedRect);
+      g.appendChild(wastedRect);
+      svg.appendChild(g);
+    });
+
+    const axis = svgEl("line");
+    axis.setAttribute("x1", pad.l);
+    axis.setAttribute("x2", width - pad.r);
+    axis.setAttribute("y1", pad.t + innerH);
+    axis.setAttribute("y2", pad.t + innerH);
+    axis.setAttribute("stroke", "var(--border)");
+    svg.appendChild(axis);
+  }
+
+  function displayRepoName(row) {
+    if (row.visibility === "private" && row.repo !== "Private Repos") {
+      return "Private Repos";
+    }
+    return row.repo;
+  }
+
+  function renderAllocation(rows) {
+    const bar = $("alloc-bar");
+    const table = $("alloc-table");
+    bar.innerHTML = "";
+    table.innerHTML = "";
+    (rows || []).forEach(function (row, i) {
+      const seg = document.createElement("div");
+      seg.className = "alloc-seg";
+      seg.style.width = (row.share_pct || 0) + "%";
+      seg.style.background = REPO_COLORS[i % REPO_COLORS.length];
+      seg.title = displayRepoName(row) + " " + row.share_pct + "%";
+      bar.appendChild(seg);
+
+      const bw = row.by_worker || {};
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        "<td>" + escapeHtml(displayRepoName(row)) + "</td>" +
+        "<td>" + fmtPct(row.share_pct) + "</td>" +
+        "<td>" + (row.jobs_count != null ? row.jobs_count : "—") + "</td>" +
+        "<td>" + fmtPct(bw.codex) + "</td>" +
+        "<td>" + fmtPct(bw.claude) + "</td>" +
+        "<td>" + fmtPct(bw.cursor) + "</td>";
+      table.appendChild(tr);
+    });
+  }
+
+  function renderFlow(flow, backlog) {
+    $("wip-jobs").textContent = flow && flow.wip_active_jobs != null ? String(flow.wip_active_jobs) : "—";
+    const runway = backlog && backlog.estimated_runway_days;
+    const health = (backlog && backlog.health) || "healthy";
+    const runwayEl = $("runway-badge");
+    runwayEl.textContent = runway != null ? runway.toFixed(1) + " days" : "—";
+    runwayEl.className = "value runway health-" + health;
+
+    const strip = $("flow-strip");
+    strip.innerHTML = "";
+    const items = [
+      { label: "PRs merged (7d)", value: flow && flow.prs_merged_7d },
+      { label: "Waiting on CI", value: flow && flow.prs_open_waiting_ci },
+      { label: "Waiting review", value: flow && flow.prs_open_waiting_review },
+      { label: "0-skip pass rate", value: flow && flow.zero_skip_pass_rate_pct != null ? fmtPct(flow.zero_skip_pass_rate_pct) : "—" },
+      { label: "Ready issues", value: backlog && backlog.ready_issues_count },
+      { label: "Ideas backlog", value: backlog && backlog.ideas_backlog_count }
+    ];
+    items.forEach(function (it) {
+      const div = document.createElement("div");
+      div.className = "kpi";
+      div.innerHTML = "<div class=\"label\">" + escapeHtml(it.label) + "</div><div class=\"value\">" + escapeHtml(String(it.value != null ? it.value : "—")) + "</div>";
+      strip.appendChild(div);
+    });
+  }
+
+  function renderAll(data) {
+    lastPayload = data;
+    updateLiveStatus(data.generated_at);
+    renderScore(data.optimization_score);
+    renderWorkers(data.workers);
+    renderResets(data.resets);
+    renderAllocation(data.repo_allocation);
+    renderFlow(data.flow, data.backlog);
+  }
+
+  function svgEl(name) {
+    return document.createElementNS("http://www.w3.org/2000/svg", name);
+  }
+
+  function fmtPct(n) {
+    if (n == null || Number.isNaN(Number(n))) return "—";
+    return Number(n).toFixed(1) + "%";
+  }
+
+  function fmtRate(n) {
+    if (n == null) return "—";
+    return Number(n).toFixed(1) + "%/hr";
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function loadMetricsJson() {
+    const res = await fetch(cacheBust(METRICS_PATH), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+
+  async function loadSampleJson() {
+    const res = await fetch(cacheBust(SAMPLE_PATH), { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+  }
+
+  async function refreshMetrics() {
+    setLoadError("");
+    try {
+      const data = await loadMetricsJson();
+      setDemoBanner(false);
+      renderAll(data);
+      return;
+    } catch (liveErr) {
+      setLoadError("Live metrics unavailable; loading sample data.");
+    }
+    try {
+      const sample = await loadSampleJson();
+      setDemoBanner(true);
+      renderAll(sample);
+    } catch (sampleErr) {
+      setLoadError("Could not load live or sample metrics.");
+    }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(refreshMetrics, POLL_MS);
+  }
+
+  $("refresh-now").addEventListener("click", function () { refreshMetrics(); });
+  refreshMetrics();
+  schedulePoll();
+})();
+  </script>
+</body>
+</html>
