@@ -1,0 +1,212 @@
+"""Offline contract and arithmetic tests for telemetry metrics (Related: #527)."""
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+import unittest
+
+from llm_router import telemetry_metrics as metrics
+
+
+NOW = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
+
+
+def stamp(hours=0):
+    return (NOW + timedelta(hours=hours)).isoformat()
+
+
+def meter(worker='codex', used=40, hours=0, reset=4, window='daily', **extra):
+    return dict(worker=worker, percent_used=used, read_at=stamp(hours),
+                reset_at=stamp(reset), window=window, **extra)
+
+
+class TelemetryMetricsTests(unittest.TestCase):
+    def test_normal_multi_worker_contract_and_input_purity(self):
+        snapshots = [meter(used=20, hours=-1), meter(), meter('claude', 80)]
+        jobs = [dict(worker='codex', repo='alpha', visibility='public', status='running'),
+                dict(worker='claude', repo='beta', status='done', finished_at=stamp(-1),
+                     tests_status='passed', tests_skipped=0)]
+        prs = [dict(state='merged', merged_at=stamp(-24)),
+               dict(state='open', waiting='ci'), dict(state='open', waiting='review')]
+        inputs = deepcopy((snapshots, jobs, prs))
+        result = metrics.build_metrics(snapshots, jobs, [],
+                                       {'ready_issues_count': 10, 'ideas_backlog_count': 20},
+                                       now=NOW, pr_records=prs)
+        self.assertEqual(set(result), {'schema_version', 'generated_at',
+                         'refresh_interval_seconds', 'optimization_score', 'workers',
+                         'resets', 'repo_allocation', 'flow', 'backlog'})
+        self.assertEqual(result['schema_version'], '1.0')
+        self.assertEqual(result['generated_at'], '2026-12-12T12:00:00Z')
+        self.assertEqual(result['refresh_interval_seconds'], 300)
+        codex = next(w for w in result['workers'] if w['id'] == 'codex')
+        claude = next(w for w in result['workers'] if w['id'] == 'claude')
+        self.assertEqual(codex, dict(id='codex', label='codex', used_pct=40.0,
+                         remaining_pct=60.0, burn_rate_pct_per_hour=20.0,
+                         reset_at='2026-12-12T16:00:00Z', seconds_to_reset=14400,
+                         status='active', active_jobs=1))
+        self.assertEqual(claude['status'], 'idle')
+        self.assertEqual(result['flow'], dict(prs_merged_7d=1, prs_open_waiting_ci=1,
+                         prs_open_waiting_review=1, zero_skip_pass_rate_pct=100.0,
+                         wip_active_jobs=1))
+        self.assertEqual(result['backlog']['estimated_runway_days'], 70.0)
+        self.assertEqual((snapshots, jobs, prs), inputs)
+        self.assertEqual(json.loads(json.dumps(result, allow_nan=False)), result)
+
+    def test_stale_missing_and_invalid_meters_fail_closed(self):
+        invalid = [meter(used=90, hours=-1), meter(used=None), meter(used=True),
+                   meter(used=float('nan')), meter(used=float('inf')), meter(used=-1),
+                   meter(used=101), meter(hours=1), meter(reset=0),
+                   meter(status='unknown')]
+        for snapshot in invalid:
+            with self.subTest(snapshot=snapshot):
+                result = metrics.build_metrics([snapshot], [], [], {}, now=NOW,
+                                               workers=['codex', 'cursor'])
+                for worker in result['workers']:
+                    self.assertEqual(worker['status'], 'stale')
+                    for key in ('used_pct', 'remaining_pct', 'burn_rate_pct_per_hour'):
+                        self.assertIsNone(worker[key])
+        for read_at in (None, 'bad', '2026-12-12T12:00:00'):
+            snapshot = meter()
+            snapshot['read_at'] = read_at
+            self.assertEqual(metrics.compute_workers([snapshot], [], now=NOW)[0]['status'],
+                             'stale')
+
+    def test_active_missing_meter_and_exhausted_status(self):
+        jobs = [dict(worker='cursor', status='testing'),
+                dict(worker='codex', status='running')]
+        workers = metrics.compute_workers([meter(used=100)], jobs, now=NOW)
+        by_id = {w['id']: w for w in workers}
+        self.assertEqual(by_id['codex']['status'], 'exhausted')
+        self.assertEqual(by_id['cursor']['status'], 'stale')
+        self.assertEqual(by_id['cursor']['active_jobs'], 1)
+
+    def test_burn_rate_uses_same_window_and_reset_without_inventing_zero(self):
+        cases = [([meter()], None),
+                 ([meter(used=60, hours=-1), meter(used=40)], None),
+                 ([meter(used=20, hours=-1, reset=-0.5), meter()], None),
+                 ([meter(used=20, hours=-1, window='weekly'), meter()], None),
+                 ([meter(used=40, hours=-1), meter()], 0.0),
+                 ([meter(used=20, hours=-1), meter()], 20.0)]
+        for snapshots, expected in cases:
+            with self.subTest(snapshots=snapshots):
+                worker = metrics.compute_workers(snapshots, [], now=NOW)[0]
+                self.assertEqual(worker['burn_rate_pct_per_hour'], expected)
+
+    def test_multi_window_fails_closed_and_selects_most_used(self):
+        snapshots = [meter(used=40), meter(used=80, window='weekly')]
+        self.assertEqual(metrics.compute_workers(snapshots, [], now=NOW)[0]['used_pct'], 80)
+        snapshots.append(meter(used=90, hours=-1, window='monthly'))
+        self.assertEqual(metrics.compute_workers(snapshots, [], now=NOW)[0]['status'], 'stale')
+        # A newer invalid observation supersedes older valid evidence.
+        self.assertEqual(metrics.compute_workers([meter(used=20, hours=-0.1),
+                                                 meter(used=None)], [], now=NOW)[0]['status'],
+                         'stale')
+
+    def test_reset_utilized_and_wasted_are_complements(self):
+        history = [dict(worker='codex', window_end=stamp(-24), utilized_pct=80),
+                   dict(worker='claude', window_end=stamp(-1), utilized_pct=50),
+                   dict(worker='codex', window_end=stamp(1), utilized_pct=90),
+                   dict(worker='cursor', window_end='bad', utilized_pct=20),
+                   dict(worker='cursor', window_end=stamp(-2), utilized_pct=None)]
+        result = metrics.compute_resets(history, now=NOW)
+        self.assertEqual(result['completed_windows'], 2)
+        self.assertEqual(result['utilized_pct_avg'], 65.0)
+        self.assertEqual(result['wasted_pct_avg'], 35.0)
+        for row in result['history']:
+            self.assertEqual(row['utilized_pct'] + row['wasted_pct'], 100.0)
+        self.assertEqual(metrics.compute_resets([], now=NOW), dict(
+            utilized_pct_avg=0.0, wasted_pct_avg=0.0, completed_windows=0, history=[]))
+
+    def test_repo_worker_percentages_normalize_and_missing_visibility_is_private(self):
+        jobs = [dict(worker='codex', repo='alpha', visibility='public'),
+                dict(worker='claude', repo='alpha', visibility='public'),
+                dict(worker='codex', repo='beta'),
+                dict(repo='beta')]
+        rows = metrics.compute_repo_allocation(jobs)
+        self.assertAlmostEqual(sum(r['share_pct'] for r in rows), 100)
+        self.assertEqual(sum(r['jobs_count'] for r in rows), len(jobs))
+        for row in rows:
+            self.assertAlmostEqual(sum(row['by_worker'].values()), 100)
+        self.assertEqual(rows[0]['by_worker'], {'claude': 50.0, 'codex': 50.0})
+        self.assertEqual(rows[1]['visibility'], 'private')
+        # Conflicting visibility cannot accidentally promote a private repo.
+        jobs.append(dict(worker='codex', repo='alpha', visibility='private'))
+        self.assertEqual(metrics.compute_repo_allocation(jobs)[0]['visibility'], 'private')
+        self.assertEqual(metrics.compute_repo_allocation([]), [])
+
+    def test_backlog_thresholds_and_zero_throughput(self):
+        for ready, expected in ((0, 'critical'), (1, 'critical'), (2, 'low'),
+                                (6, 'low'), (7, 'healthy'), (10, 'healthy')):
+            with self.subTest(ready=ready):
+                result = metrics.compute_backlog({'ready_issues_count': ready,
+                                                  'ideas_backlog_count': 500},
+                                                 completed_issues_7d=7)
+                self.assertEqual(result['estimated_runway_days'], float(ready))
+                self.assertEqual(result['health'], expected)
+        for ready, health in ((0, 'critical'), (1, 'healthy')):
+            result = metrics.compute_backlog({'ready_issues_count': ready},
+                                             completed_issues_7d=0)
+            self.assertIsNone(result['estimated_runway_days'])
+            self.assertEqual(result['health'], health)
+
+    def test_flow_seven_day_window_and_zero_skip_evidence(self):
+        prs = [dict(state='merged', merged_at=stamp(-168)),
+               dict(state='merged', merged_at=stamp(-169)),
+               dict(state='merged', merged_at=stamp(1)),
+               dict(state='open', waiting='ci'), dict(state='closed', waiting='review')]
+        jobs = [dict(finished_at=stamp(-1), tests_status='passed', tests_skipped=0),
+                dict(finished_at=stamp(-1), tests_status='passed', tests_skipped=1),
+                dict(finished_at=stamp(-1), tests_status='failed', tests_skipped=0),
+                dict(finished_at=stamp(-1), tests_status='passed'),
+                dict(finished_at=stamp(-200), tests_status='passed', tests_skipped=0),
+                dict(status='running', tests_status='passed', tests_skipped=0)]
+        flow = metrics.compute_flow(jobs, prs, now=NOW)
+        self.assertEqual(flow['prs_merged_7d'], 1)
+        self.assertEqual(flow['prs_open_waiting_ci'], 1)
+        self.assertEqual(flow['prs_open_waiting_review'], 0)
+        self.assertEqual(flow['zero_skip_pass_rate_pct'], 25.0)
+        self.assertEqual(flow['wip_active_jobs'], 1)
+
+    def test_optimization_formula_bounds_determinism_and_absent_evidence(self):
+        workers = [dict(used_pct=20), dict(used_pct=80)]
+        resets = dict(completed_windows=2, utilized_pct_avg=75.0)
+        flow = dict(zero_skip_pass_rate_pct=50.0)
+        result = metrics.compute_optimization_score(workers, resets, flow)
+        self.assertEqual(result['factors'], dict(utilization_balance=40.0,
+                                               waste_avoidance=75.0, gate_throughput=50.0))
+        self.assertEqual(result['score'], 55.0)
+        self.assertEqual(result['grade'], 'D')
+        self.assertEqual(metrics.compute_optimization_score(workers, resets, flow), result)
+        empty = metrics.build_metrics(now=NOW)
+        self.assertEqual(empty['optimization_score']['score'], 0.0)
+        self.assertIsNone(empty['flow']['zero_skip_pass_rate_pct'])
+        for value in (-500, 0, 60, 70, 80, 90, 100, 500, float('nan'), None):
+            score = metrics.compute_optimization_score(
+                [dict(used_pct=value)], dict(completed_windows=1, utilized_pct_avg=value),
+                dict(zero_skip_pass_rate_pct=value))
+            self.assertTrue(0 <= score['score'] <= 100)
+            self.assertIn(score['grade'], ('A', 'B', 'C', 'D'))
+            json.dumps(score, allow_nan=False)
+
+    def test_explicit_clock_must_be_aware(self):
+        for now in (None, 'invalid', datetime(2026, 12, 12)):
+            with self.subTest(now=now), self.assertRaises(ValueError):
+                metrics.build_metrics(now=now)
+
+    def test_generators_match_list_inputs_in_helpers_and_aggregate(self):
+        snapshots = [meter()]
+        jobs = [dict(worker='codex', repo='alpha', status='running'),
+                dict(worker='cursor', repo='beta', finished_at=stamp(-1),
+                     tests_status='passed', tests_skipped=0)]
+        prs = [dict(state='merged', merged_at=stamp(-1)),
+               dict(state='open', waiting='ci'), dict(state='open', waiting='review')]
+        self.assertEqual(metrics.compute_workers(iter(snapshots), iter(jobs), now=NOW),
+                         metrics.compute_workers(snapshots, jobs, now=NOW))
+        self.assertEqual(metrics.compute_flow(iter(jobs), iter(prs), now=NOW),
+                         metrics.compute_flow(jobs, prs, now=NOW))
+        self.assertEqual(metrics.build_metrics(iter(snapshots), iter(jobs), now=NOW,
+                                               pr_records=iter(prs)),
+                         metrics.build_metrics(snapshots, jobs, now=NOW, pr_records=prs))
+
+
+if __name__ == '__main__':
+    unittest.main()
