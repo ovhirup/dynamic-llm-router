@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import overnight_runner, security
 from test_overnight_runner_340 import FakeRunner, board_item, preflight_json
 from test_run_log import completed

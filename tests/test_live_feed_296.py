@@ -6,6 +6,7 @@ import re
 import unittest
 
 from test_live_feed_v2 import SECRET, FeedFixture, sidecar_plan
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import allocation_dispatch, cli, live_jobs_feed, security, watch
 
 

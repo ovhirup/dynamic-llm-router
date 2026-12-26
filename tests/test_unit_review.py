@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import job_dispatch as jd, merge_queue as mq, pr_gate, roles
 from llm_router import unit_review as ur
 from llm_router.adapters import structured_outputs as outputs

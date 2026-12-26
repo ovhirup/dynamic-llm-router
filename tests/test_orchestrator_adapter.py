@@ -7,6 +7,7 @@ import sys
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router.adapters import NativeOrchestrator
 import test_job_dispatch
 

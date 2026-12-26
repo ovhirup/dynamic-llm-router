@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import cli, selection, unit_worktrees, wave_runner
 import test_allocation_cli
 import test_allocation_dispatch

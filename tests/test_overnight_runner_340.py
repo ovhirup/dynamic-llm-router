@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import cli, overnight_runner
 
 REPO = 'example-owner/example-repo'

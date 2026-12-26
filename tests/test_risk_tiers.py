@@ -1,6 +1,7 @@
 """Tests for approval gates by price of undo (#105): risk tiers decided in code."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import risk_tiers
 from test_job_dispatch import (
     job_setup,

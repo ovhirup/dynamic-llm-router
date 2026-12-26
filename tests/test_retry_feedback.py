@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import retry_feedback
 from test_job_dispatch import (
     job_setup,

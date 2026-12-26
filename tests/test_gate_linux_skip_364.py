@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import gate
 from llm_router import job_dispatch as jd
 

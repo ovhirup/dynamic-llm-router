@@ -3,6 +3,7 @@ import os
 import subprocess
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import context_navigator
 import test_job_dispatch as job_fixtures
 

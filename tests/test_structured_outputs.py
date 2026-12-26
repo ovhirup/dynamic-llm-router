@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import stackwich
 from llm_router.adapters import structured_outputs as outputs
 from test_batch_runner import PASS, BatchTests

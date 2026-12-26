@@ -1,6 +1,7 @@
 """Tests for tiered model routing inside workers (#91): decision ladder, 100K guard, Explore.md, and eval comparison."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import tiered_routing
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import claude_token_meter, handoff
 from test_job_dispatch import (
     job_setup,

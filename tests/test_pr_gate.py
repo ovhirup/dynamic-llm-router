@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from llm_router import alerts
 from helpers import load_policy, TERM
+from llm_router import alerts
 from llm_router import cli, pr_gate as pg
 
 IST = ZoneInfo('Asia/Kolkata')

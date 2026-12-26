@@ -3,6 +3,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import meters
 
 NOW = datetime(2026, 10, 31, 9, 0, tzinfo=timezone.utc)

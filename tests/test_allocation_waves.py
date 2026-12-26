@@ -3,6 +3,7 @@ from copy import deepcopy
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import allocation_dispatch, unit_worktrees, wave_runner
 from llm_router import selection
 import test_allocation_selection

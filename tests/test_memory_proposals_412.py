@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 
 import test_job_dispatch
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import job_dispatch as jd
 from llm_router import task_dispatch as td
 from llm_router import stackwich
