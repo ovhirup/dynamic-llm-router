@@ -1358,3 +1358,43 @@ class StackwichJobTests(unittest.TestCase):
         result = self.job(test_cmd='true')
         self.assertEqual(result['status'], 'blocked_by_leak_check', result)
         self.assertEqual(len(result['attempts']), 1)
+
+
+class JobResume545Tests(unittest.TestCase):
+    def setUp(self):
+        self.case = JobTests()
+        self.case.setUp()
+        self.repo = self.case.repo
+        self.policy = self.case.policy
+        self.task = self.case.task
+        self.base = self.case.base
+        self.case.worker("open('out.txt','w').write('partial\\n')")
+
+    def tearDown(self):
+        self.case.tearDown()
+
+    def test_dispatch_refusal_releases_output_stamp_claim(self):
+        def select(chars, **kw):
+            return {'eligible': [], 'reason': 'no_eligible_worker'}
+        result = jd.run_job(self.repo, self.task, policy=self.policy, select=select, test_cmd='true')
+        self.assertEqual(result['status'], 'refused')
+        self.assertFalse(result['workers'])
+        stamp = result['output_stamp']
+        claim = self.base / 'out' / f'{stamp}-job.json'
+        self.assertFalse(claim.exists())
+
+    def test_retry_resumes_existing_branch_with_prior_job_record(self):
+        import shutil
+        branch = 'router/resume-545'
+        first = self.case.job(branch=branch, test_cmd='true', keep=True)
+        self.assertEqual(first['branch'], branch)
+        tip = git(self.repo, 'rev-parse', branch)
+        self.assertNotEqual(tip, first['base_sha'])
+        shutil.rmtree(Path(first['worktree']))
+        second = self.case.job(branch=branch, test_cmd='true', keep=True)
+        self.assertNotEqual(second['status'], 'refused')
+        self.assertEqual(second['branch'], branch)
+        self.assertEqual(second['job_id'], first['job_id'])
+        self.assertTrue(Path(second['worktree']).is_dir())
+        self.assertEqual(git(self.repo, 'rev-parse', branch), tip)
+        self.assertFalse(any('already exists' in w for w in second.get('warnings', [])))

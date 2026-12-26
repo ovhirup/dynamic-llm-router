@@ -364,6 +364,40 @@ def _install_publish_hook(clone, repo, branch):
     _git(clone, 'config', '--local', 'router.branch', branch, check=True)
 
 
+def _branch_tip(repo, branch):
+    return _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
+
+
+def _find_job_by_branch(policy, branch):
+    jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
+    if not jobs_dir.is_dir():
+        return None
+    for path in sorted(jobs_dir.glob('*.json'), key=lambda item: item.stat().st_mtime, reverse=True):
+        try:
+            job = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        if job.get('branch') == branch:
+            return job
+    return None
+
+
+def _resume_job_clone(repo, home, worktree, branch):
+    """Reattach a worktree on an existing job branch after a prior timeout or refusal (#545)."""
+    clone = home / '.git'
+    if not clone.is_dir():
+        raise Refused('cannot resume: job clone is missing')
+    if worktree.exists() and (worktree / '.git').is_file():
+        return
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    _git(clone, 'worktree', 'prune')
+    try:
+        _git(clone, 'worktree', 'add', '-q', str(worktree), branch, check=True)
+    except Refused:
+        _git(clone, 'worktree', 'add', '-q', '-f', str(worktree), branch, check=True)
+    _git(worktree, 'config', 'core.hooksPath', str(clone / 'hooks'), check=True)
+
+
 def _create_job_clone(repo, home, worktree, branch, base_sha):
     """Check out `branch` at `worktree` from a private clone of `repo` (#402).
 
@@ -954,6 +988,22 @@ def hops(summary):
     return out
 
 
+def release_output_stamp(policy, summary):
+    """Drop the output-stamp claim when dispatch never reached a worker run (#545)."""
+    stamp = summary.get('output_stamp')
+    job_id = summary.get('job_id')
+    if not stamp or not job_id:
+        return
+    from . import live_jobs_feed
+    out_dir = td._router_path(policy, 'output_dir', 'logs/task-output')
+    jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
+    try:
+        (Path(out_dir) / f'{stamp}-job.json').unlink()
+    except OSError:
+        pass
+    live_jobs_feed.delete_stamp_record(jobs_dir, job_id)
+
+
 def reserve_output_stamp(out_dir, stamp, job_id):
     """Claim a unique output stamp (`stamp`, `stamp-2`, ...) for one job in `out_dir`; return it.
 
@@ -1099,11 +1149,17 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         raise Refused(f'base {base_ref!r} is not a commit')
     slug = slugify(task_path.stem)
     exists = lambda name: _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{name}').returncode == 0
+    resume_job = None
     if branch is not None:
         if _git(repo, 'check-ref-format', '--branch', branch).returncode != 0:
             raise Refused(f'invalid branch name {branch!r}')
         if exists(branch):
-            raise Refused(f'branch {branch} already exists')
+            tip = _branch_tip(repo, branch)
+            if not tip or tip == base_sha:
+                raise Refused(f'branch {branch} already exists')
+            resume_job = _find_job_by_branch(policy, branch)
+            if resume_job is None:
+                raise Refused(f'branch {branch} already exists')
     root = _path(policy, 'worktree_root', 'worktrees')
     prefix = policy['run_job'].get('branch_prefix', 'router/')
     from . import live_jobs_feed
@@ -1126,10 +1182,16 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                 return path, candidate
             n += 1
 
-    worktree, branch = pick_names()
+    if resume_job is not None:
+        worktree = Path(resume_job['worktree'])
+        branch = resume_job['branch']
+        job_id = resume_job['job_id']
+    else:
+        worktree, branch = pick_names()
     if _git(repo, 'check-ref-format', '--branch', branch).returncode != 0:
         raise Refused(f'invalid branch name {branch!r}')
-    job_id = worktree.name
+    if resume_job is None:
+        job_id = worktree.name
     if record_decision is not None and orchestrator_decision is not None:
         orchestrator_decision = record_decision(orchestrator_decision)
         detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
@@ -1166,12 +1228,13 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         before = main_state(repo)
         # The names were picked before the lock was held. Another start in this repository may have used
         # them and finished in between, so pick again now that no other start here can interleave.
-        worktree, branch = pick_names()
-        if worktree.name != job_id:
-            if requested_branch is not None and exists(requested_branch):
-                raise Refused(f'branch {requested_branch} already exists')
-            job_id = worktree.name
-            summary.update(job_id=job_id, branch=branch, worktree=str(worktree))
+        if resume_job is None:
+            worktree, branch = pick_names()
+            if worktree.name != job_id:
+                if requested_branch is not None and exists(requested_branch):
+                    raise Refused(f'branch {requested_branch} already exists')
+                job_id = worktree.name
+                summary.update(job_id=job_id, branch=branch, worktree=str(worktree))
         worktree.parent.mkdir(parents=True, exist_ok=True)
         # Worker logs and live events are named by this stamp; jobs started in the same second (any repo) must
         # never share it, or they would write into each other's files and show in each other's live lane.
@@ -1183,7 +1246,11 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         stamp = summary['output_stamp'] = reserve_output_stamp(out_dir, stamp, job_id)
         try:
             live_jobs_feed.write_stamp_record(jobs_dir, job_id, stamp)
-            _create_job_clone(repo, _clone_home(policy, job_id), worktree, branch, base_sha)
+            home = _clone_home(policy, job_id)
+            if resume_job is not None:
+                _resume_job_clone(repo, home, worktree, branch)
+            else:
+                _create_job_clone(repo, home, worktree, branch, base_sha)
         except BaseException:
             try:
                 (out_dir / f'{stamp}-job.json').unlink()
@@ -1224,6 +1291,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             summary['warnings'].append(f'{type(error).__name__}: {security.redact(str(error))[:300]}')
         finally:
             _finish(policy, summary, repo, worktree, branch, base_sha, keep)
+            if not summary.get('workers') and summary.get('status') in ('refused', 'handoff_to_orchestrator'):
+                release_output_stamp(policy, summary)
             after = main_state(repo)
             summary['main_checkout_untouched'] = after == before
             if after != before:
@@ -2116,6 +2185,12 @@ def _finish(policy, summary, repo, worktree, branch, base_sha, keep):
 
 
 # ---- jobs / cleanup ----------------------------------------------------------------
+
+def dispatch_unit_lane_tick(policy, units, state, now, start, *, evidences=None):
+    """One unit-lane scheduler tick; see `scheduler.unit_lane_tick`."""
+    from . import scheduler
+    return scheduler.unit_lane_tick(policy, units, state, now, start, evidences=evidences)
+
 
 def list_jobs(policy=None, limit=20, job_id=None):
     policy = policy or config.load_policy()

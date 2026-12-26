@@ -55,3 +55,23 @@ run while you are logged out: `loginctl enable-linger $USER`.
 llm-router status     # meters, age, resets, eligibility, open alerts
 llm-router alerts     # list; `llm-router alerts ack --id <id>` to acknowledge
 ```
+
+## Unit lane pacing (#545)
+
+When several DAG units share a lane, `scheduler.unit_lane_tick` (also exposed as
+`job_dispatch.dispatch_unit_lane_tick`) starts at most one unit per caller tick. Policy keys live under
+`scheduler.lane`:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `start_slots` | 1 | Maximum in-flight unit starts |
+| `start_interval_seconds` | 0 | Minimum seconds between starts that actually dispatch |
+
+A queued unit whose allowed workers are all excluded (ineligible, restricted, no quota headroom, or zero
+capability) is parked with reason `no_eligible_worker`. It is not passed to the launch callback, does not
+consume a start slot, and does not advance the start interval. Units that still have at least one eligible
+allowed worker start as before.
+
+`run-job` retries on an existing branch resume the saved worktree when a prior job record exists and the
+branch tip is ahead of base. Dispatch-only failures (`refused`, `handoff_to_orchestrator` with no worker
+run) release the output-stamp claim so a later retry is not blocked (#545).

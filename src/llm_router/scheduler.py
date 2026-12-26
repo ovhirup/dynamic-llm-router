@@ -124,3 +124,82 @@ def assign(policy, unit_kind, evidences, now):
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
+
+
+def eligible_parallel_workers(policy, unit, evidences, now):
+    """Parallel-pool workers allowed for `unit` with positive capability x headroom x pace."""
+    from . import task_dag
+    kind = 'code'
+    allowed = unit.get('workers')
+    eligible, excluded = [], {}
+    for worker in pool(policy):
+        if worker not in task_dag.PARALLEL_POOL:
+            continue
+        if allowed is not None and worker not in allowed:
+            excluded[worker] = 'unit_worker_restriction'
+            continue
+        if capability(policy, worker, kind) <= 0:
+            excluded[worker] = 'unit_capability'
+            continue
+        evidence = (evidences or {}).get(worker)
+        cap = capability(policy, worker, kind)
+        room = headroom(policy, worker, evidence, now)
+        if cap * room * pace(evidence, now) <= 0:
+            excluded[worker] = 'no_quota_headroom'
+            continue
+        eligible.append(worker)
+    return eligible, excluded
+
+
+def lane_limits(policy):
+    lane = ((policy.get('scheduler') or {}).get('lane') or {})
+    slots = max(1, int(lane.get('start_slots', 1)))
+    interval = timedelta(seconds=max(0.0, float(lane.get('start_interval_seconds', 0))))
+    return slots, interval
+
+
+def unit_lane_state(units=()):
+    """Mutable lane state for `unit_lane_tick` (queue order, in-flight units, pacing)."""
+    return {'queue': [unit['id'] for unit in units], 'running': {}, 'parked': {}, 'launches': 0}
+
+
+def unit_lane_tick(policy, units, state, now, start, *, evidences=None):
+    """Try to start at most one queued unit when lane slots and start interval allow.
+
+    Units with no eligible allowed worker stay queued/parked: they do not consume a start slot, do not
+    advance the start interval, and are not passed to `start`.
+    """
+    by_id = {unit['id']: unit for unit in units}
+    slots, interval = lane_limits(policy)
+    result = {'started': [], 'parked': [], 'slots_full': False, 'interval_wait': False}
+    running = state.setdefault('running', {})
+    parked = state.setdefault('parked', {})
+    if len(running) >= slots:
+        result['slots_full'] = True
+        return result
+    anchor = state.get('interval_anchor')
+    if anchor is not None and interval.total_seconds() > 0:
+        if now - selection._timestamp(anchor) < interval:
+            result['interval_wait'] = True
+            return result
+    for uid in state.get('queue') or []:
+        if uid in running:
+            continue
+        unit = by_id.get(uid)
+        if unit is None:
+            continue
+        eligible, excluded = eligible_parallel_workers(policy, unit, evidences, now)
+        if not eligible:
+            parked[uid] = {'reason': 'no_eligible_worker', 'excluded': excluded}
+            if uid not in result['parked']:
+                result['parked'].append(uid)
+            continue
+        parked.pop(uid, None)
+        worker = eligible[0]
+        job_id = start(unit, worker)
+        running[uid] = {'worker': worker, 'job_id': job_id}
+        state['interval_anchor'] = now.isoformat()
+        state['launches'] = state.get('launches', 0) + 1
+        result['started'].append({'id': uid, 'worker': worker, 'job_id': job_id})
+        break
+    return result
