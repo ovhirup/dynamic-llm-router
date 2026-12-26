@@ -233,12 +233,11 @@
           ]
         },
         "review": {
-          "ranked": [
+          "summaries": [
             {
               "worker": "cursor",
-              "rank": 1,
-              "score": 80.0,
               "sample_size": 10,
+              "verdict_mix": {"approve": 8, "revise": 2},
               "burn": {
                 "status": "ok",
                 "used_pct": 91.0,
@@ -267,7 +266,7 @@
         "window_days": 7,
         "sample_floor": 5,
         "coding": {"ranked": [], "insufficient_evidence": []},
-        "review": {"ranked": [], "insufficient_evidence": []},
+        "review": {"summaries": [], "insufficient_evidence": []},
         "failures": {"infrastructure_count": 1, "worker_caused_count": 2, "infrastructure_kinds": {}, "worker_failure_kinds": {}}
       }
     ],

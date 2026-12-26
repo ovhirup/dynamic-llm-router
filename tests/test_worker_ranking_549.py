@@ -65,11 +65,29 @@ class WorkerRanking549Tests(unittest.TestCase):
         self.assertEqual(ranked[0]['rank'], 1)
         self.assertTrue(any(p['job_id'] == 'ok-0' for p in ranked[0]['proof']))
 
-    def test_review_scores_use_verdicts(self):
+    def test_review_shows_verdict_mix_without_numeric_score(self):
         rows = [review_row('cursor', f'r-{i}', 'approve' if i % 2 == 0 else 'revise') for i in range(6)]
         ranking = worker_ranking.build_worker_ranking(rows, (), now=NOW)
-        ranked = ranking['windows'][0]['review']['ranked'][0]
-        self.assertEqual(ranked['score'], 50.0)
+        summary = ranking['windows'][0]['review']['summaries'][0]
+        self.assertEqual(summary['verdict_mix'], {'approve': 3, 'revise': 3})
+        self.assertNotIn('score', summary)
+        self.assertNotIn('rank', summary)
+
+    def test_revise_counts_against_subject_coder_not_reviewer(self):
+        rows = [review_row('cursor', f'r-{i}', 'revise', hours=-i) for i in range(6)]
+        for row in rows:
+            row['subject_worker'] = 'codex'
+        rows.extend([coding_row('codex', f'base-{i}', hours=-i) for i in range(6)])
+        ranking = worker_ranking.build_worker_ranking(rows, (), now=NOW)
+        coding = ranking['windows'][0]['coding']['ranked']
+        self.assertEqual(len(coding), 1)
+        self.assertEqual(coding[0]['worker'], 'codex')
+        self.assertLess(coding[0]['score'], 100.0)
+        review = ranking['windows'][0]['review']['summaries'][0]
+        self.assertEqual(review['verdict_mix'], {'revise': 6})
+
+    def test_coerce_run_records_rejects_path_string(self):
+        self.assertEqual(worker_ranking.coerce_run_records('/tmp/results.json'), ())
 
     def test_output_has_no_private_paths_or_repo_slugs(self):
         rows = [coding_row('codex', f'safe-{i}') for i in range(6)]

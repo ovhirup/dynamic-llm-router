@@ -1,7 +1,8 @@
-"""Capacity- and strength-aware reordering on top of meter-aware selection (#549).
+"""Capacity-aware reordering on top of meter-aware selection (#549).
 
-When meter evidence is missing or stale for a candidate, that worker's slot is left unchanged so
-legacy routing behaviour is preserved.
+Coding ranking strength may nudge coder ordering slightly; review summaries never influence
+reviewer picks. When meter evidence is missing or stale for a candidate, that worker's slot is
+left unchanged so legacy routing behaviour is preserved.
 """
 from datetime import datetime
 
@@ -39,7 +40,7 @@ def _headroom_from_snapshot(snapshot, name):
 
 
 def apply(allocation, snapshot, *, role=None, ranking=None, task_chars=0, author_worker=None):
-    """Reorder unpaced metered slots toward higher capacity runway and recorded strength."""
+    """Reorder unpaced metered slots toward higher capacity runway (and coding strength for coders)."""
     if role is not None and role not in ('coder', 'judge', 'advisor'):
         return allocation
     order = allocation.get('order') or []
@@ -59,8 +60,9 @@ def apply(allocation, snapshot, *, role=None, ranking=None, task_chars=0, author
         runway = capacity_runway(remaining, seconds)
         if runway is None:
             continue
-        strength_role = 'review' if role in ('judge', 'advisor') else 'coding'
-        strength = worker_ranking.ranking_strength(ranking, strength_role, name) or 0.0
+        strength = 0.0
+        if role in (None, 'coder'):
+            strength = worker_ranking.ranking_strength(ranking, 'coding', name) or 0.0
         bias = 0.0
         if role in ('judge', 'advisor') and author_worker and name == author_worker:
             bias -= 1.0

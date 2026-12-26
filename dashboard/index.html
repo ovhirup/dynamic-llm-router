@@ -301,8 +301,9 @@
     <section aria-labelledby="ranking-heading" id="ranking-section" hidden>
       <h2 id="ranking-heading">Worker ranking &amp; proof</h2>
       <p class="meta" id="ranking-formula">
-        Scores use the weights in
-        <a class="doc-link" href="../docs/worker-ranking.md" id="ranking-doc-link">worker-ranking.md</a>.
+        Coding scores use the weights in
+        <a class="doc-link" href="../docs/worker-ranking.md" id="ranking-doc-link">worker-ranking.md</a>;
+        review rows show verdict counts only.
         Infrastructure failures are counted separately and never enter worker scores.
       </p>
       <p class="meta" id="ranking-failures"></p>
@@ -578,7 +579,7 @@
       seg.className = "alloc-seg";
       seg.style.width = (row.share_pct || 0) + "%";
       seg.style.background = REPO_COLORS[i % REPO_COLORS.length];
-      seg.title = displayRepoName(row) + " " + row.share_pct + "%";
+      seg.title = escapeHtml(displayRepoName(row)) + " " + (row.share_pct || 0) + "%";
       bar.appendChild(seg);
 
       const bw = row.by_worker || {};
@@ -638,31 +639,53 @@
     $("ranking-failures").textContent +=
       " · Window " + active.label + ": infrastructure " + (fail.infrastructure_count || 0) +
       ", worker-caused " + (fail.worker_caused_count || 0) + ".";
-    renderRankRole("rank-coding", active.coding);
-    renderRankRole("rank-review", active.review);
+    renderRankRole("rank-coding", active.coding, "coding");
+    renderRankRole("rank-review", active.review, "review");
   }
 
-  function renderRankRole(elementId, roleSection) {
+  function formatVerdictMix(mix) {
+    if (!mix) return "—";
+    return Object.keys(mix).sort().map(function (k) { return k + " " + mix[k]; }).join(", ");
+  }
+
+  function renderRankRole(elementId, roleSection, roleKind) {
     const el = $(elementId);
     el.innerHTML = "";
     if (!roleSection) {
       el.innerHTML = "<p class=\"meta\">No data</p>";
       return;
     }
-    (roleSection.ranked || []).forEach(function (row) {
-      const div = document.createElement("div");
-      div.className = "meta";
-      const burn = row.burn || {};
-      const burnLine = burn.status === "ok"
-        ? "Burn " + fmtRate(burn.burn_rate_pct_per_hour) + " · " + fmtPct(burn.remaining_pct) + " left · reset " + formatCountdown(burn.seconds_to_reset)
-        : burn.status === "stale" ? "Meter stale" : "Meter missing";
-      div.innerHTML =
-        "<p><strong>#" + row.rank + " " + escapeHtml(row.worker) + "</strong> · score " + row.score +
-        " · n=" + row.sample_size + "</p>" +
-        "<p>" + escapeHtml(burnLine) + "</p>" +
-        renderProofList(row.proof);
-      el.appendChild(div);
-    });
+    if (roleKind === "review") {
+      (roleSection.summaries || []).forEach(function (row) {
+        const div = document.createElement("div");
+        div.className = "meta";
+        const burn = row.burn || {};
+        const burnLine = burn.status === "ok"
+          ? "Burn " + fmtRate(burn.burn_rate_pct_per_hour) + " · " + fmtPct(burn.remaining_pct) + " left · reset " + formatCountdown(burn.seconds_to_reset)
+          : burn.status === "stale" ? "Meter stale" : "Meter missing";
+        div.innerHTML =
+          "<p><strong>" + escapeHtml(row.worker) + "</strong> · n=" + row.sample_size +
+          " · " + escapeHtml(formatVerdictMix(row.verdict_mix)) + "</p>" +
+          "<p>" + escapeHtml(burnLine) + "</p>" +
+          renderProofList(row.proof);
+        el.appendChild(div);
+      });
+    } else {
+      (roleSection.ranked || []).forEach(function (row) {
+        const div = document.createElement("div");
+        div.className = "meta";
+        const burn = row.burn || {};
+        const burnLine = burn.status === "ok"
+          ? "Burn " + fmtRate(burn.burn_rate_pct_per_hour) + " · " + fmtPct(burn.remaining_pct) + " left · reset " + formatCountdown(burn.seconds_to_reset)
+          : burn.status === "stale" ? "Meter stale" : "Meter missing";
+        div.innerHTML =
+          "<p><strong>#" + row.rank + " " + escapeHtml(row.worker) + "</strong> · score " + row.score +
+          " · n=" + row.sample_size + "</p>" +
+          "<p>" + escapeHtml(burnLine) + "</p>" +
+          renderProofList(row.proof);
+        el.appendChild(div);
+      });
+    }
     (roleSection.insufficient_evidence || []).forEach(function (row) {
       const div = document.createElement("div");
       div.className = "meta";
@@ -680,7 +703,7 @@
     if (!proof || !proof.length) return "";
     const items = proof.map(function (p) {
       const bits = ["job " + escapeHtml(p.job_id || "—")];
-      if (p.pr_number != null) bits.push("PR " + p.pr_number);
+      if (p.pr_number != null) bits.push("PR " + escapeHtml(String(p.pr_number)));
       if (p.review_verdict) bits.push("verdict " + escapeHtml(p.review_verdict));
       if (p.tests_status) bits.push("tests " + escapeHtml(p.tests_status));
       if (p.tests_skipped != null) bits.push("skipped " + p.tests_skipped);

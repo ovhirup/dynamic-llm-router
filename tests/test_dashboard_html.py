@@ -409,6 +409,23 @@ class DashboardHtmlTests(unittest.TestCase):
         now_ms = int(now.timestamp() * 1000)
         self.assertEqual(_remaining_reset_seconds(self.html, worker, gen_iso, now_ms), 0)
 
+    def test_ranking_render_escapes_user_strings(self) -> None:
+        self.assertIn("escapeHtml(row.worker)", self.html)
+        self.assertIn("escapeHtml(formatVerdictMix(row.verdict_mix))", self.html)
+        self.assertIn("escapeHtml(String(p.pr_number))", self.html)
+        match = SCRIPT_BLOCK.search(self.html)
+        self.assertIsNotNone(match)
+        escaped = subprocess.check_output(
+            [
+                "node",
+                "-e",
+                _extract_js_function(match.group(1), "escapeHtml")
+                + '\nprocess.stdout.write(escapeHtml(\'<img x="y">\'));',
+            ],
+            text=True,
+        )
+        self.assertEqual(escaped, "&lt;img x=&quot;y&quot;&gt;")
+
     def test_worker_ranking_section_and_formula_link(self) -> None:
         self.assertIn('id="ranking-section"', self.html)
         self.assertIn('worker-ranking.md', self.html)

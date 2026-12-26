@@ -28,13 +28,15 @@ Let `success_rate` be committed or otherwise successful coding outcomes over att
 coding_score = 100 × (0.6 × success_rate + 0.4 × gate_rate)
 ```
 
-## Review score (0–100)
+## Review activity (no numeric rank)
 
-```
-review_score = 100 × (approve_count / attributed_review_attempts)
-```
+Reviewers are listed with **attempt counts and verdict mix** (`approve`, `revise`, `reject`, `other`). Approval rate is not scored because more approvals are not inherently better.
 
-`review_verdict` values `approve` or `approved` count as success; `revise` counts as failure.
+A `revise` verdict counts as a worker-caused **`independent_revise`** failure on the **coder** identified by `subject_worker` (or `coded_by`, `change_worker`, `author_worker` on the review record). It does not penalize the reviewer.
+
+## Run records input
+
+`run_job.run_results` and the `run_results` selection argument must be a **list of record mappings** (same fields as attributed scheduler runs). A bare filesystem path string is ignored until a loader exists.
 
 ## Proof bundle
 
@@ -46,4 +48,4 @@ The dashboard may flag one worker when fresh quota rows show a burn rate and rem
 
 ## Capacity rebalancing
 
-When run results are configured, selection may reorder eligible workers toward higher remaining capacity relative to reset, weighted slightly by recent ranking strength. Grok Bot and Grok Build stay off DLR coding and review jobs; missing meters leave the prior order unchanged.
+When run results are configured, selection may reorder eligible workers toward higher remaining capacity relative to reset, with a small nudge from **coding** ranking strength only (review summaries never affect reviewer selection). **Grok Build** is excluded from DLR jobs unless `run_job.allow_grok_build` is explicitly `true`; **Grok Bot** (`grok-bot`) is orchestrator handback only and is not a parallel reviewer/coder candidate. Missing meters leave the prior order unchanged.

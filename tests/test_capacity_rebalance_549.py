@@ -57,6 +57,26 @@ class CapacityRebalance549Tests(unittest.TestCase):
         self.assertEqual(result['worker'], 'cursor')
         self.assertIn('capacity_rebalance', result['allocation']['reasons']['cursor'])
 
+    def test_review_verdict_mix_does_not_promote_frequent_approvers(self):
+        cache = {
+            'cursor': observation('cursor', 50, 24),
+            'codex': observation('codex', 50, 24),
+        }
+        policy = load_policy(worker_order=['cursor', 'codex'])
+        policy['claude_account_check'] = {'enabled': False}
+        for worker in ('cursor', 'codex'):
+            policy.setdefault('quota', {}).setdefault(worker, {}).update(enabled=True)
+        approvals = review_rows('cursor', 6, verdict='approve')
+        revises = review_rows('codex', 6, verdict='revise')
+        biased = selection.select(
+            1000, policy=policy, now=NOW, io=fake_io(cache), cached_only=True,
+            role='judge', run_results=approvals + revises,
+        )
+        neutral = selection.select(
+            1000, policy=policy, now=NOW, io=fake_io(cache), cached_only=True, role='judge',
+        )
+        self.assertEqual(biased['eligible'], neutral['eligible'])
+
     def test_grok_bot_and_grok_build_not_eligible_for_dlr_coding(self):
         policy = load_policy(worker_order=['grok-build', 'grok-bot', 'codex', 'cursor'])
         policy['claude_account_check'] = {'enabled': False}

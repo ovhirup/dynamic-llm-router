@@ -580,10 +580,12 @@ def select(task_chars, policy=None, cached_only=False, now=None, io=None, consul
     if role is None:
         _prefer_underused(allocation, snapshot)
     _prioritize_refills(allocation, snapshot, now)
-    records = (run_results if run_results is not None
-               else (policy.get('run_job') or {}).get('run_results'))
+    from . import worker_ranking
+    raw_results = (run_results if run_results is not None
+                   else (policy.get('run_job') or {}).get('run_results'))
+    records = worker_ranking.coerce_run_records(raw_results)
     if records:
-        from . import capacity_rebalance, worker_ranking
+        from . import capacity_rebalance
         ranking = worker_ranking.build_worker_ranking(records, (), now=now)
         capacity_rebalance.apply(
             allocation, snapshot, role=role, ranking=ranking,

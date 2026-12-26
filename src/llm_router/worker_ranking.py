@@ -2,8 +2,11 @@
 
 Reuses worker capacity rows from telemetry_metrics.compute_workers; does not re-derive meters.
 Output is limited to public worker ids, counts, percentages, and timestamps for later sanitization.
+
+``run_records`` must be an iterable of mapping records (see ``coerce_run_records``); a bare path
+string is ignored so misconfiguration cannot crash selection.
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import timedelta
 import re
 
@@ -93,9 +96,38 @@ def _coding_success(record):
     return False
 
 
-def _review_success(record):
-    verdict = (record.get('review_verdict') or '').lower()
-    return verdict in ('approve', 'approved')
+_REVISE_SUBJECT_KEYS = ('subject_worker', 'coded_by', 'change_worker', 'author_worker')
+
+
+def coerce_run_records(value):
+    """Return a tuple of record dicts; reject path strings and other non-list shapes."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return ()
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(item for item in value if isinstance(item, dict))
+
+
+def _revise_subject(record):
+    for key in _REVISE_SUBJECT_KEYS:
+        name = _name(record.get(key))
+        if name != 'unknown':
+            return name
+    return None
+
+
+def _synthetic_revise_failure(review_record, subject):
+    return dict(
+        worker=subject,
+        role='coding',
+        job_id=review_record.get('job_id'),
+        finished_at=review_record.get('finished_at'),
+        failure_kind='independent_revise',
+        failure_class='worker',
+        ok=False,
+    )
 
 
 def _proof_row(record):
@@ -129,12 +161,41 @@ def _score_coding(rows):
     return score, proof
 
 
-def _score_review(rows):
-    if not rows:
-        return None, []
-    successes = sum(_review_success(row) for row in rows)
-    score = round(100.0 * successes / len(rows), 2)
-    return score, [_proof_row(row) for row in rows]
+def _verdict_bucket(verdict):
+    value = (verdict or '').lower()
+    if value in ('approve', 'approved'):
+        return 'approve'
+    if value == 'revise':
+        return 'revise'
+    if value in ('reject', 'rejected'):
+        return 'reject'
+    return 'other'
+
+
+def _summarize_review(rows):
+    mix = Counter()
+    for row in rows:
+        mix[_verdict_bucket(row.get('review_verdict'))] += 1
+    return dict(sorted(mix.items())), [_proof_row(row) for row in rows]
+
+
+def _review_entries(by_worker, min_attempts):
+    summaries = []
+    insufficient = []
+    for worker in sorted(by_worker):
+        rows = by_worker[worker]
+        count = len(rows)
+        if count < min_attempts:
+            insufficient.append(dict(
+                worker=worker,
+                label='insufficient evidence',
+                sample_size=count,
+                proof=[_proof_row(row) for row in rows],
+            ))
+            continue
+        verdict_mix, proof = _summarize_review(rows)
+        summaries.append(dict(worker=worker, sample_size=count, verdict_mix=verdict_mix, proof=proof))
+    return summaries, insufficient
 
 
 def _rank_entries(by_worker, role, scorer, min_attempts):
@@ -237,7 +298,7 @@ def build_worker_ranking(run_records=(), worker_rows=(), *, now=None, min_attemp
                          recent_days=RECENT_WINDOW_DAYS):
     """Return dashboard-ready ranking for overall and recent windows."""
     now = _clock(now)
-    run_records = list(run_records)
+    run_records = list(coerce_run_records(run_records))
     worker_rows = list(worker_rows)
     windows = []
     for window_id, label, days in (
@@ -255,10 +316,17 @@ def build_worker_ranking(run_records=(), worker_rows=(), *, now=None, min_attemp
                 continue
             if not _in_window(record, now, days):
                 continue
-            (coding if role == 'coding' else review)[worker].append(record)
+            if role == 'coding':
+                coding[worker].append(record)
+                continue
+            review[worker].append(record)
+            if _verdict_bucket(record.get('review_verdict')) == 'revise':
+                subject = _revise_subject(record)
+                if subject and subject != 'unknown':
+                    coding[subject].append(_synthetic_revise_failure(record, subject))
         coding_ranked, coding_low = _rank_entries(coding, 'coding', _score_coding, min_attempts)
-        review_ranked, review_low = _rank_entries(review, 'review', _score_review, min_attempts)
-        for bucket in (coding_ranked, coding_low, review_ranked, review_low):
+        review_summaries, review_low = _review_entries(review, min_attempts)
+        for bucket in (coding_ranked, coding_low, review_summaries, review_low):
             _attach_burn(bucket, worker_rows)
         windows.append(dict(
             id=window_id,
@@ -266,7 +334,7 @@ def build_worker_ranking(run_records=(), worker_rows=(), *, now=None, min_attemp
             window_days=days,
             sample_floor=min_attempts,
             coding=dict(ranked=coding_ranked, insufficient_evidence=coding_low),
-            review=dict(ranked=review_ranked, insufficient_evidence=review_low),
+            review=dict(summaries=review_summaries, insufficient_evidence=review_low),
             failures=_failure_totals(run_records, now, days),
         ))
     return dict(

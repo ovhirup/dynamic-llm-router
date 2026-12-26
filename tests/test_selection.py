@@ -36,6 +36,14 @@ class SelectionRankingIntegrationTests(unittest.TestCase):
         joined = ' '.join(result['allocation']['reasons'].values())
         self.assertNotIn('capacity_rebalance', joined)
 
+    def test_run_results_path_string_does_not_crash_select(self):
+        cache = {'claude': observation('claude', 20, 2), 'codex': observation('codex', 5, 24 * 5),
+                 'cursor': observation('cursor', 1, 24 * 20)}
+        policy = self.policy()
+        policy['run_job'] = {'run_results': '/state/metrics/run_records.json'}
+        result = selection.select(1000, policy=policy, now=NOW, io=fake_io(cache), cached_only=True)
+        self.assertIn(result['worker'], WORKERS)
+
     def test_small_task_bias_can_promote_codex_when_run_results_configured(self):
         cache = {'claude': observation('claude', 80, 24), 'codex': observation('codex', 12, 12),
                  'cursor': observation('cursor', 70, 48)}
