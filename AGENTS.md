@@ -5,6 +5,11 @@ Whichever coding tool or agent receives the prompt (`cursor`, `claude`, `codex`,
 Never store secrets in shared repository memory.
 Monthly: cut lines no worker used; move settled Open lines to Decisions.
 
+Read [`docs/lessons-learned.md`](docs/lessons-learned.md) before starting work.
+Add concrete lessons from successes, delays, and failures through the normal branch and PR,
+within authorized scope, with non-author review and human merge approval. Existing review,
+test, leak, scope, push and merge restrictions still apply.
+
 ## Decisions
 
 - 2026-12-07: No worker approves its own fix.

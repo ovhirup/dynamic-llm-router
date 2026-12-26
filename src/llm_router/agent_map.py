@@ -9,7 +9,7 @@ Provides:
 """
 from pathlib import Path
 
-from . import security
+from . import lessons_prompt, security
 
 MAX_MAP_CHARS = 4000
 
@@ -17,6 +17,11 @@ DEFAULT_AGENTS_MD = """\
 # Shared Agent Map
 
 Whichever coding tool receives the prompt starts from this map.
+
+Read [`docs/lessons-learned.md`](docs/lessons-learned.md) before starting work.
+Add concrete lessons from successes, delays, and failures through the normal branch and PR,
+within authorized scope, with non-author review and human merge approval. Existing test,
+leak, scope, push and merge gates still apply.
 
 ## Where things live
 
@@ -43,6 +48,10 @@ DEFAULT_CLAUDE_MD = """\
 # Claude Code Instructions
 
 Read and follow [`AGENTS.md`](AGENTS.md) for the repository map, standing decisions ([`docs/decisions.md`](docs/decisions.md)), learnings ([`docs/learnings.md`](docs/learnings.md)), and test commands.
+
+Read [`docs/lessons-learned.md`](docs/lessons-learned.md) before starting work. Add concrete
+lessons from successes, delays, and failures through the normal branch and PR, within
+authorized scope, with non-author review and human merge approval. Existing gates still apply.
 """
 
 DEFAULT_DECISIONS_MD = """\
@@ -84,7 +93,7 @@ def init_map(repo_root, force=False):
 
 
 def load_repo_map(repo_root, max_chars=MAX_MAP_CHARS):
-    """Read `AGENTS.md`, including Decisions and Open, plus optional decisions/learnings files for prompt injection."""
+    """Read the map and optional memory, reserving room for current public lessons."""
     root = Path(repo_root).expanduser().resolve()
     parts = []
     for rel in ('AGENTS.md', 'docs/decisions.md', 'docs/learnings.md'):
@@ -96,7 +105,11 @@ def load_repo_map(repo_root, max_chars=MAX_MAP_CHARS):
                 continue
             if text:
                 parts.append(f'### `{rel}`\n{security.redact(text)}')
-    if not parts:
-        return ''
-    combined = '## Repository Agent Map\n\n' + '\n\n'.join(parts)
-    return combined[:max_chars]
+    combined = '## Repository Agent Map\n\n' + '\n\n'.join(parts) if parts else ''
+    block = lessons_prompt.render(root)
+    if not block:
+        return combined[:max_chars]
+    # A long map must not silently truncate the lessons at its tail.
+    block = block[:max(0, max_chars)]
+    remaining = max_chars - len(block) - 2
+    return combined[:remaining] + '\n\n' + block if combined and remaining > 0 else block

@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 
-from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, gate, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
+from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, gate, handoff, lessons, lessons_prompt, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
 from . import task_dispatch as td
 from . import shared_skills
 from .adapters import NativeOrchestrator, Orchestrator, structured_outputs
@@ -158,7 +158,7 @@ def _stronger_review(summary, worktree, paths, reviewer, policy):
     prompt_path = None
     try:
         packet = _job_review_packet(summary, worktree, paths)
-        prompt = unit_review.review_prompt(packet)
+        prompt = lessons_prompt.append_to_task(worktree, unit_review.review_prompt(packet))
         prompt_path = unit_review._write_prompt(Path(worktree), prompt)
         report = unit_review.dispatch_review(packet, prompt, policy, reviewer=reviewer)
     except Exception as error:  # an unreviewed change is never treated as approved
@@ -1763,6 +1763,8 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
         summary['leak_check'] = result.get('leak_check')
         summary['blocked_by_leak_check'] = result.get('blocked_by_leak_check', False)
         if summary['blocked_by_leak_check'] or (required and (result.get('leak_check') or {}).get('status') != 'clean'):
+            if warning := lessons_prompt.repeated_fixture_warning(result.get('leak_check')):
+                summary['warnings'].append(warning)
             summary['blocked_by_leak_check'] = True
             summary['status'] = 'blocked_by_leak_check'
             summary['attempts'].append({'attempt': cycle, 'worker': selected, 'ok': False,
