@@ -30,7 +30,15 @@ class SummaryParsingTests(unittest.TestCase):
 
     def test_ok_with_skips_is_counted(self):
         summary = cse.parse_unittest_summary('Ran 5 tests in 0.1s\n\nOK (skipped=2)\n')
-        self.assertEqual((summary['tests'], summary['skipped'], summary['ok']), (5, 2, True))
+        self.assertEqual((summary['tests'], summary['skipped'], summary['ok']), (5, 2, False))
+
+    def test_every_decorated_success_is_blocked(self):
+        for decoration in ('expected failures=1', 'unexpected successes=1', 'skipped=0', 'unknown=1'):
+            with self.subTest(decoration=decoration):
+                summary = cse.parse_unittest_summary(f'Ran 5 tests in 1s\n\nOK ({decoration})\n')
+                self.assertFalse(summary['ok'])
+                self.assertFalse(cse.evaluate(HEAD, run=run(),
+                                             log_text=cse.evidence_line(summary, HEAD))['ready'])
 
     def test_failed_summary(self):
         summary = cse.parse_unittest_summary('Ran 9 tests in 1s\n\nFAILED (failures=1, errors=2, skipped=1)\n')
@@ -48,7 +56,7 @@ class SummaryParsingTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def _main(self, text):
+    def _main(self, text, checkout=HEAD):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'suite.log'
             path.write_text(text)
@@ -58,7 +66,7 @@ class CliTests(unittest.TestCase):
             os.environ['GITHUB_STEP_SUMMARY'] = str(summary_file)
             try:
                 with contextlib.redirect_stdout(out):
-                    code = cse.main([str(path), '--head', HEAD])
+                    code = cse.main([str(path), '--head', HEAD, '--checkout', checkout])
             finally:
                 if old is None:
                     os.environ.pop('GITHUB_STEP_SUMMARY', None)
@@ -78,6 +86,29 @@ class CliTests(unittest.TestCase):
         code, out, _ = self._main('interrupted\n')
         self.assertEqual(code, 1)
         self.assertIn('tests=0', out)
+
+    def test_cli_binds_to_checked_out_commit(self):
+        code, out, _ = self._main('Ran 4 tests in 0.2s\n\nOK\n', checkout=OTHER)
+        self.assertEqual(code, 1)
+        record = cse.parse_evidence(out)[0]
+        self.assertEqual(record['head'], OTHER)
+        self.assertFalse(record['ok'])
+        self.assertFalse(cse.evaluate(HEAD, run=run(), log_text=out)['ready'])
+        self.assertEqual(self._main('Ran 4 tests in 1s\n\nOK\n', checkout=HEAD[:12])[0], 1)
+
+    def test_cli_rejects_decorated_success(self):
+        for decoration in ('expected failures=1', 'skipped=0', 'unexpected successes=1', 'unknown=1'):
+            with self.subTest(decoration=decoration):
+                code, out, _ = self._main(f'Ran 4 tests in 1s\n\nOK ({decoration})\n')
+                self.assertEqual(code, 1)
+                self.assertIn('result=failed', out)
+
+    def test_workflow_tests_pr_checkout_and_measures_actual_head(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/ci.yml').read_text()
+        suite_job = workflow.split('  test:\n', 1)[1].split('  dlr-check:\n', 1)[0]
+        self.assertIn('ref: ${{ github.event.pull_request.head.sha || github.sha }}', suite_job)
+        self.assertIn('--checkout "$(git rev-parse HEAD)"', suite_job)
+        self.assertIn('python -m unittest discover -t . -s . -v', suite_job)
 
 
 class ReadinessTests(unittest.TestCase):

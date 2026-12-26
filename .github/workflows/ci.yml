@@ -18,6 +18,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -33,7 +35,7 @@ jobs:
         shell: bash
         env:
           SUITE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python -m llm_router.ci_suite_evidence "$RUNNER_TEMP/full-suite.log" --head "$SUITE_HEAD"
+        run: python -m llm_router.ci_suite_evidence "$RUNNER_TEMP/full-suite.log" --head "$SUITE_HEAD" --checkout "$(git rev-parse HEAD)"
       - name: CLI smoke
         env:
           LLM_ROUTER_CONFIG_DIR: ${{ runner.temp }}/cfg
