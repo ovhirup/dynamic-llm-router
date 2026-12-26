@@ -17,6 +17,7 @@ import subprocess
 import time
 
 from . import alerts, approval_audit, config, security
+from . import ci_suite_evidence
 from . import task_dispatch as td
 ACTIONS = ('push', 'merge')
 MERGE_METHODS = ('merge', 'squash', 'rebase')
@@ -747,6 +748,31 @@ def _ci_alert(policy, job_id, result, watch, now):
     return alerts.raise_alert(policy, f'ci:{job_id}:{sha}:{status}', 'ci', text, level=level, now=now)
 
 
+def full_suite_evidence(policy, job, settings, head):
+    """GitHub full-suite evidence for the exact head (#553), when the repo sets `ci_full_suite_workflow`.
+
+    Returns None when the repo has not opted in. Otherwise reads the newest run of that workflow for
+    `head` and its `DLR-SUITE` test-count line; anything but a completed, successful run with >0 tests
+    and 0 skips for exactly this head is reported as blocked."""
+    workflow = settings.get('ci_full_suite_workflow')
+    if not workflow:
+        return None
+    listed = _gh(policy, settings, job['repo'], 'run', 'list', '--commit', head, '--workflow', str(workflow),
+                 '--json', 'databaseId,headSha,status,conclusion', '--limit', '20')
+    runs = _json(listed, None) if listed.returncode == 0 else None
+    if not isinstance(runs, list):
+        return {'status': 'missing', 'ready': False, 'head': head, 'evidence': None, 'run': None,
+                'why': 'gh run list failed: ' + _err(listed)}
+    run, status = ci_suite_evidence.pick_run(runs, head)
+    if status:
+        return ci_suite_evidence.evaluate(head, run_status=status)
+    log_text = None
+    if (run.get('status') or '').lower() == 'completed' and (run.get('conclusion') or '').lower() == 'success':
+        logs = _gh(policy, settings, job['repo'], 'run', 'view', str(run.get('databaseId')), '--log', timeout=300)
+        log_text = logs.stdout if logs.returncode == 0 else ''
+    return ci_suite_evidence.evaluate(head, run=run, log_text=log_text)
+
+
 # ---- (5) merge -----------------------------------------------------------------------------
 
 def merge(job_id, policy=None, now=None):
@@ -776,6 +802,12 @@ def merge(job_id, policy=None, now=None):
         raise Refused(f'required checks not green ({state["status"]}): missing={state.get("missing")} '
                       f'failing={state.get("failing")} pending={state.get("pending")}'
                       + (f'; suggested: {state["suggested_action"]}' if state.get('suggested_action') else ''))
+    suite = full_suite_evidence(policy, job, settings, head)
+    if suite is not None:
+        gate['full_suite'] = {key: suite.get(key) for key in ('status', 'why', 'head', 'run', 'evidence')}
+        save_gate(policy, job_id, gate)
+        if not suite['ready']:
+            raise Refused(f'GitHub full suite not ready ({suite["status"]}): {suite["why"]}')
     steps = []
     if state.get('is_draft'):
         ready = _gh(policy, settings, job['repo'], 'pr', 'ready', str(number))
@@ -788,8 +820,11 @@ def merge(job_id, policy=None, now=None):
         raise Refused('gh pr merge failed (branch protection is never bypassed): ' + _err(merged))
     _mark_used(policy, approval, now)
     steps.append(f'merged with --{method}')
-    gate['merged'] = {'sha': head, 'method': method, 'at': now_local(now).isoformat(timespec='seconds')}
+    merged_at = now_local(now).isoformat(timespec='seconds')
+    lead = ci_suite_evidence.lead_time_seconds(job.get('started_at'), merged_at)
+    gate['merged'] = {'sha': head, 'method': method, 'at': merged_at, 'lead_time_seconds': lead}
     save_gate(policy, job_id, gate)
     alerts.raise_alert(policy, f'merge:{job_id}:{head}', 'merge', f'merged PR #{number} for {job_id} at {head[:10]}',
                        level='info', now=now)
-    return {'job_id': job_id, 'pr': number, 'head': head, 'method': method, 'steps': steps, 'merged': True}
+    return {'job_id': job_id, 'pr': number, 'head': head, 'method': method, 'steps': steps, 'merged': True,
+            'lead_time_seconds': lead}

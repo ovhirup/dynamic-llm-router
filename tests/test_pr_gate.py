@@ -505,6 +505,73 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(pg.Refused, 'already used'):
             pg.merge(JOB, policy=self.policy, now=NOW)
 
+    # (#553) GitHub CI as the single full-suite gate
+    def opt_in_full_suite(self, runs=None, log_text=None, started_at='2026-10-17T16:30:00+05:30'):
+        self.settings['ci_full_suite_workflow'] = 'CI'
+        self.write_settings()
+        self.job['started_at'] = started_at
+        self.write_job()
+        runs = runs if runs is not None else [{'databaseId': 41, 'headSha': self.head, 'status': 'completed',
+                                               'conclusion': 'success'}]
+        if log_text is None:
+            log_text = f'test\tFull-suite test count\tDLR-SUITE head={self.head} tests=812 skipped=0 ' \
+                       f'failures=0 errors=0 result=ok\n'
+        self.respond('run list', {'stdout': json.dumps(runs)})
+        self.respond('run view', {'stdout': log_text})
+
+    def test_merge_with_full_suite_evidence_records_lead_time(self):
+        self.pushed()
+        self.approve('merge')
+        self.opt_in_full_suite()
+        result = pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertTrue(result['merged'])
+        self.assertEqual(result['lead_time_seconds'], 5400)
+        gate = pg.load_gate(self.policy, JOB)
+        self.assertEqual(gate['full_suite']['status'], 'passed')
+        self.assertEqual(gate['full_suite']['evidence']['tests'], 812)
+        self.assertEqual(gate['merged']['lead_time_seconds'], 5400)
+        list_call = [c for c in self.calls() if c[:2] == ['run', 'list']][0]
+        self.assertIn(self.head, list_call)
+
+    def test_merge_blocked_by_missing_bad_or_stale_full_suite(self):
+        self.pushed()
+        self.approve('merge')
+        good = {'databaseId': 41, 'headSha': self.head, 'status': 'completed', 'conclusion': 'success'}
+        line = 'DLR-SUITE head={head} tests={tests} skipped={skipped} failures=0 errors=0 result=ok\n'
+        cases = {
+            'missing': ([], None),
+            'stale': ([{**good, 'headSha': 'f' * 40}], None),
+            'failed': ([{**good, 'conclusion': 'failure'}], None),
+            'cancelled': ([{**good, 'conclusion': 'cancelled'}], None),
+            'skipped': ([good], line.format(head=self.head, tests=812, skipped=3)),
+            'incomplete': ([{**good, 'status': 'in_progress', 'conclusion': ''}], None),
+            'zero_tests': ([good], line.format(head=self.head, tests=0, skipped=0)),
+        }
+        for status, (runs, log_text) in cases.items():
+            with self.subTest(status=status):
+                self.opt_in_full_suite(runs=runs, log_text=log_text)
+                with self.assertRaisesRegex(pg.Refused, rf'full suite not ready \({status}\)'):
+                    pg.merge(JOB, policy=self.policy, now=NOW)
+                self.assertEqual(pg.load_gate(self.policy, JOB)['full_suite']['status'], status)
+        self.opt_in_full_suite(log_text='no test count here\n')
+        with self.assertRaisesRegex(pg.Refused, r'full suite not ready \(incomplete\)'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.respond('run list', {'rc': 1, 'stderr': 'gh down'})
+        with self.assertRaisesRegex(pg.Refused, r'full suite not ready \(missing\)'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] in (['pr', 'merge'], ['pr', 'ready'])])
+
+    def test_full_suite_gate_still_requires_exact_head_approval_and_green_checks(self):
+        self.pushed()
+        self.opt_in_full_suite()
+        with self.assertRaisesRegex(pg.Refused, 'no merge approval'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.approve('merge')
+        self.respond('pr checks', checks({**{n: 'pass' for n in REQUIRED}, 'ios unit tests': 'fail'}))
+        with self.assertRaisesRegex(pg.Refused, 'not green'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'merge']])
+
     def test_merge_config_guards(self):
         self.pushed()
         self.approve('merge')
