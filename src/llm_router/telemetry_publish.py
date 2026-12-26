@@ -18,6 +18,15 @@ import tempfile
 from . import security
 
 
+# Only reviewed public identities may become labels or dictionary keys.
+_PUBLIC_WORKERS = {
+    "claude": "Claude", "codex": "Codex", "cursor": "Cursor",
+    "grok-build": "Grok Build", "grok-bot": "Grok Bot",
+    "developer": "Developer", "local": "Local",
+}
+_PUBLIC_REPOS = frozenset(("dynamic-llm-router", "ovhirup/dynamic-llm-router"))
+
+
 class PublicSnapshotError(ValueError):
     """A snapshot was refused; messages never contain input values or paths."""
 
@@ -52,18 +61,10 @@ def _choice(value, choices):
     return value
 
 
-def _text(value, *, identifier=False, repo=False):
-    if not isinstance(value, str) or not value or len(value) > 200:
-        raise PublicSnapshotError("Invalid public label")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise PublicSnapshotError("Unsafe public label")
-    pattern = (r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?"
-               if repo else r"[A-Za-z0-9][A-Za-z0-9_-]*")
-    if (identifier or repo) and not re.fullmatch(pattern, value):
-        raise PublicSnapshotError("Unsafe public identifier")
-    if not repo and any(char in value for char in "@/\\~"):
-        raise PublicSnapshotError("Unsafe public label")
-    return value
+def _public_worker_id(value):
+    if isinstance(value, str) and value in _PUBLIC_WORKERS:
+        return value
+    return None
 
 
 def _timestamp(value, *, nullable=False):
@@ -81,30 +82,19 @@ def _timestamp(value, *, nullable=False):
 
 
 def _worker_shares(value):
-    return {_text(worker, identifier=True): _number(share, maximum=100)
-            for worker, share in _object(value).items()}
-
-
-def _private_repo_terms(metrics):
-    """Keep complete private identifiers; owners and name parts can be public."""
-    terms = []
-    for entry in _list(metrics.get("repo_allocation")):
-        entry = _object(entry)
-        if entry.get("visibility") == "private":
-            name = entry.get("repo")
-            if not isinstance(name, str) or not name:
-                raise PublicSnapshotError("Invalid private repository identifier")
-            terms.append(name)
-    return tuple(terms)
+    return {worker: _number(share, maximum=100)
+            for worker, share in _object(value).items()
+            if _public_worker_id(worker) is not None}
 
 
 def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
-    """Copy only v1.0 fields, combining private repos into one numeric bucket.
+    """Copy v1.0 fields with fixed public identities and anonymous repo totals.
 
     Unknown visibility is refused rather than assumed public. Unknown fields,
     including idea titles, job metadata, and nested extension data, are omitted.
-    Public names must be intentionally public; publish_snapshot applies the
-    private-terms and secret-pattern gate to all surviving strings and keys.
+    Unknown workers are omitted; only explicitly approved public repos are named.
+    publish_snapshot scans all surviving strings and keys for explicit private
+    terms and secret patterns.
     """
     metrics = _object(metrics)
     if metrics.get("schema_version") != "1.0" or type(metrics.get("refresh_interval_seconds")) is not int or metrics["refresh_interval_seconds"] != 300:
@@ -114,9 +104,12 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     workers = []
     for worker in _list(metrics.get("workers")):
         worker = _object(worker)
+        worker_id = _public_worker_id(worker.get("id"))
+        if worker_id is None:
+            continue
         workers.append({
-            "id": _text(worker.get("id"), identifier=True),
-            "label": _text(worker.get("label")),
+            "id": worker_id,
+            "label": _PUBLIC_WORKERS[worker_id],
             **{field: _number(worker.get(field), maximum=100, nullable=True)
                for field in ("used_pct", "remaining_pct")},
             "burn_rate_pct_per_hour": _number(worker.get("burn_rate_pct_per_hour"), nullable=True),
@@ -129,14 +122,17 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     history = []
     for window in _list(resets.get("history")):
         window = _object(window)
+        worker_id = _public_worker_id(window.get("worker"))
+        if worker_id is None:
+            continue
         history.append({
             "window_end": _timestamp(window.get("window_end")),
-            "worker": _text(window.get("worker"), identifier=True),
+            "worker": worker_id,
             **{field: _number(window.get(field), maximum=100)
                for field in ("utilized_pct", "wasted_pct")},
         })
     allocations = []
-    bucket = {"repo": _text(private_repo_label), "visibility": "private",
+    bucket = {"repo": _choice(private_repo_label, ("Private Repos",)), "visibility": "private",
               "share_pct": 0.0, "jobs_count": 0, "by_worker": {}}
     private_count = 0
     for entry in _list(metrics.get("repo_allocation")):
@@ -145,14 +141,15 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         share = _number(entry.get("share_pct"), maximum=100)
         count = _number(entry.get("jobs_count"), integer=True)
         by_worker = _worker_shares(entry.get("by_worker"))
-        if visibility == "private":
+        repo = entry.get("repo")
+        if visibility == "private" or not isinstance(repo, str) or repo not in _PUBLIC_REPOS:
             private_count += 1
             bucket["share_pct"] += share
             bucket["jobs_count"] += count
             for worker, value in by_worker.items():
                 bucket["by_worker"][worker] = bucket["by_worker"].get(worker, 0.0) + value
         else:
-            allocations.append({"repo": _text(entry.get("repo"), repo=True),
+            allocations.append({"repo": repo,
                                 "visibility": visibility, "share_pct": share,
                                 "jobs_count": count, "by_worker": by_worker})
     if private_count:
@@ -189,11 +186,6 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
             "health": _choice(backlog.get("health"), ("healthy", "low", "critical")),
         },
     }
-    # Also protect callers using the sanitizer directly from private repo names
-    # accidentally copied into public labels or dictionary keys.
-    _scan_public(result, json.dumps(result, ensure_ascii=False, allow_nan=False),
-                 (), repo_terms=_private_repo_terms(metrics),
-                 private_repo_label=private_repo_label)
     return result
 
 
@@ -209,64 +201,13 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _repo_term_pattern(term):
-    # Letters extend a token; digits, underscores, and hyphens end it when they
-    # join a private name to other text (for example cedar_bot or name2).
-    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z])", re.IGNORECASE)
-
-
-def _mask_repo_scan_exempts(text, private_repo_label):
-    """Hide the fixed aggregate label and visibility value from repo-term scans."""
-    masked = re.sub(r'"visibility": "private"', '"visibility": "\x00"', text)
-    masked = re.sub(r'"repo": "' + re.escape(private_repo_label) + r'"',
-                    '"repo": "\x00"', masked)
-    return masked
-
-
-def _repo_term_path_exempt(path, value, private_repo_label):
-    if len(path) == 3 and path[0] == "repo_allocation" and isinstance(path[1], int):
-        if path[2] == "visibility" and value == "private":
-            return True
-        if path[2] == "repo" and value == private_repo_label:
-            return True
-    return False
-
-
-def _repo_terms_leak(metrics, patterns, *, private_repo_label, path=()):
-    if isinstance(value := metrics, str):
-        if _repo_term_path_exempt(path, value, private_repo_label):
-            return False
-        return any(pattern.search(value) for pattern in patterns)
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if _repo_terms_leak(key, patterns, private_repo_label=private_repo_label, path=path + (key,)):
-                return True
-            if _repo_terms_leak(item, patterns, private_repo_label=private_repo_label, path=path + (key,)):
-                return True
-        return False
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            if _repo_terms_leak(item, patterns, private_repo_label=private_repo_label, path=path + (index,)):
-                return True
-        return False
-    return False
-
-
-def _scan_public(metrics, serialized, terms, *, repo_terms=(), private_repo_label="Private Repos"):
+def _scan_public(metrics, serialized, terms):
     try:
-        # Automatic repository terms are complete identifiers, matched as whole
-        # tokens. Explicit private terms retain the scanner's substring matching.
-        repo_patterns = [_repo_term_pattern(term) for term in repo_terms]
-        masked = _mask_repo_scan_exempts(serialized, private_repo_label)
         # JSON escaping can hide quotes/newlines from a text scanner. Scan the
         # exact document AND every decoded key/value with the same DLR rules.
         for text in (serialized, *_strings(metrics)):
             if security.scan_text(text, terms):
                 raise PublicSnapshotError("Public snapshot refused by leak scan")
-        if any(pattern.search(masked) for pattern in repo_patterns):
-            raise PublicSnapshotError("Public snapshot refused by leak scan")
-        if _repo_terms_leak(metrics, repo_patterns, private_repo_label=private_repo_label):
-            raise PublicSnapshotError("Public snapshot refused by leak scan")
     except PublicSnapshotError:
         raise
     except Exception:
@@ -291,8 +232,7 @@ def publish_snapshot(metrics, output_dir, *, private_terms_path="private_terms.t
             raise PublicSnapshotError("Invalid public snapshot private terms")
         public = sanitize_metrics_for_public(metrics, private_repo_label=private_repo_label)
         serialized = json.dumps(public, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-        _scan_public(public, serialized, terms, repo_terms=_private_repo_terms(metrics),
-                     private_repo_label=private_repo_label)
+        _scan_public(public, serialized, terms)
         output = Path(output_dir)
         output.mkdir(parents=True, exist_ok=True)
         destination = output / "metrics.json"

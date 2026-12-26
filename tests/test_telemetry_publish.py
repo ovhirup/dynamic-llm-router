@@ -41,7 +41,7 @@ def sample_metrics():
                                 "worker": "codex", "utilized_pct": 80.0,
                                 "wasted_pct": 20.0}]},
         "repo_allocation": [
-            {"repo": "example/public", "visibility": "public", "share_pct": 40.0,
+            {"repo": "ovhirup/dynamic-llm-router", "visibility": "public", "share_pct": 40.0,
              "jobs_count": 4, "by_worker": {"codex": 40.0}},
             {"repo": "hidden/cedar", "visibility": "private", "share_pct": 35.0,
              "jobs_count": 3, "by_worker": {"codex": 25.0, "claude": 10.0}},
@@ -78,14 +78,14 @@ class SanitizerTests(unittest.TestCase):
             self.assertNotIn(value, serialized)
         self.assertEqual(metrics, before)
 
-    def test_configurable_bucket_and_no_private_repos(self):
+    def test_fixed_bucket_and_no_private_repos(self):
         metrics = sample_metrics()
-        result = sanitize_metrics_for_public(metrics, private_repo_label="Private Work")
-        self.assertEqual(result["repo_allocation"][-1]["repo"], "Private Work")
+        with self.assertRaises(PublicSnapshotError):
+            sanitize_metrics_for_public(metrics, private_repo_label="Private Work")
         metrics["repo_allocation"] = metrics["repo_allocation"][:1]
         self.assertEqual(sanitize_metrics_for_public(metrics), metrics)
 
-    def test_rejects_invalid_schema_and_unsafe_text_without_echo(self):
+    def test_rejects_invalid_schema_and_unknown_visibility(self):
         for field, value in (("schema_version", "2.0"), ("generated_at", "fake@example.test"),
                              ("refresh_interval_seconds", 60)):
             with self.subTest(field=field):
@@ -93,12 +93,6 @@ class SanitizerTests(unittest.TestCase):
                 metrics[field] = value
                 with self.assertRaises(PublicSnapshotError):
                     sanitize_metrics_for_public(metrics)
-        for value in ("/Users/synthetic", "fake@example.test", "feature/hidden", "bad\nlabel"):
-            metrics = sample_metrics()
-            metrics["workers"][0]["label"] = value
-            with self.assertRaises(PublicSnapshotError) as caught:
-                sanitize_metrics_for_public(metrics)
-            self.assertNotIn(value, str(caught.exception))
         metrics = sample_metrics()
         metrics["repo_allocation"][1]["visibility"] = "unknown"
         with self.assertRaises(PublicSnapshotError):
@@ -162,8 +156,13 @@ class PublisherTests(unittest.TestCase):
             with self.subTest(case=value[:2]):
                 metrics = sample_metrics()
                 metrics["workers"][0]["label"] = value
+                # Exercise the scan gate even if a future sanitizer regresses.
+                public = sanitize_metrics_for_public(metrics)
+                public["workers"][0]["label"] = value
                 with self.assertRaises(PublicSnapshotError) as caught:
-                    self.publish(metrics)
+                    with patch("llm_router.telemetry_publish.sanitize_metrics_for_public",
+                               return_value=public):
+                        self.publish(metrics)
                 self.assertNotIn(value, str(caught.exception))
                 self.assertEqual(destination.read_bytes(), good)
                 self.assertEqual(list(self.output.iterdir()), [destination])
@@ -175,104 +174,89 @@ class PublisherTests(unittest.TestCase):
         fake_value = "madeup" + "value"
         self.terms.write_text('never"public', encoding="utf-8")
         for label in (f'{config_label}{chr(61)}"{fake_value}"', 'never"public'):
-            metrics = sample_metrics()
-            metrics["workers"][0]["label"] = label
-            with self.assertRaises(PublicSnapshotError):
-                self.publish(metrics)
-            self.assertEqual(destination.read_bytes(), good)
+            for public in ({"label": label}, {label: 1}):
+                with self.subTest(public=public):
+                    with patch("llm_router.telemetry_publish.sanitize_metrics_for_public",
+                               return_value=public):
+                        with self.assertRaises(PublicSnapshotError):
+                            self.publish()
+                    self.assertEqual(destination.read_bytes(), good)
 
     def test_explicit_private_terms_still_match_substrings(self):
         destination = self.publish()
         good = destination.read_bytes()
-        private_term = "synthetic-" + "restricted"
-        metrics = sample_metrics()
-        metrics["workers"][0]["label"] = "prefix" + private_term.upper() + "suffix"
+        private_term = "oDe"
         for source in ("file", "argument"):
             with self.subTest(source=source):
                 self.terms.write_text(private_term if source == "file" else "", encoding="utf-8")
                 terms = (private_term,) if source == "argument" else ()
                 with self.assertRaises(PublicSnapshotError):
-                    self.publish(metrics, private_terms=terms)
+                    self.publish(private_terms=terms)
                 self.assertEqual(destination.read_bytes(), good)
 
-    def test_public_repo_sharing_private_owner_publishes(self):
-        metrics = sample_metrics()
-        metrics["repo_allocation"][0]["repo"] = "hidden/public"
-        result = json.loads(self.publish(metrics).read_text())
-        self.assertEqual(result["repo_allocation"][0], metrics["repo_allocation"][0])
-        self.assertEqual(result["repo_allocation"][-1]["repo"], "Private Repos")
-        self.assertEqual(len(result["repo_allocation"]), 2)
-
-    def test_generic_private_repo_names_publish(self):
-        for name in ("repos", "private"):
-            with self.subTest(name=name):
-                metrics = sample_metrics()
-                metrics["repo_allocation"][1]["repo"] = "hidden/" + name
-                result = json.loads(self.publish(metrics).read_text())
-                self.assertEqual(result["repo_allocation"][-1], {
-                    "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
-                    "jobs_count": 5, "by_worker": {"codex": 25.0, "claude": 35.0},
-                })
-                self.assertNotIn("hidden/" + name, json.dumps(result))
-
-    def test_private_identifier_substrings_in_public_labels_publish(self):
-        for repo in ("hidden/ai", "ai"):
-            with self.subTest(repo=repo):
-                metrics = sample_metrics()
-                metrics["repo_allocation"][1]["repo"] = repo
-                metrics["workers"][0]["label"] = "Daily repair"
-                result = json.loads(self.publish(metrics).read_text())
-                self.assertEqual(result["workers"][0]["label"], "Daily repair")
-
-    def test_private_full_identifier_in_public_repo_is_refused(self):
-        destination = self.publish()
-        good = destination.read_bytes()
-        for repo in ("hidden/cedar", "HIDDEN/CEDAR"):
-            with self.subTest(repo=repo):
-                metrics = sample_metrics()
-                metrics["repo_allocation"][0]["repo"] = repo
-                with self.assertRaises(PublicSnapshotError):
-                    sanitize_metrics_for_public(metrics)
-                with self.assertRaises(PublicSnapshotError):
-                    self.publish(metrics)
-                self.assertEqual(destination.read_bytes(), good)
-
-    def test_private_identifier_as_whole_token_is_refused(self):
-        destination = self.publish()
-        good = destination.read_bytes()
-        for label in ("Cedar", "Working on CEDAR today", "Worker (cedar)", "Worker cedar."):
+    def test_private_worker_labels_are_replaced_by_fixed_public_labels(self):
+        for label in ("Cedar", "Working on CEDAR today", "cedar_bot", "cedar2",
+                      "cedar-bot", "2cedar", "hidden/name_v2", "/Users/synthetic",
+                      "fake@example.test", "bad\nlabel", None, {"private": "cedar"}):
             with self.subTest(label=label):
                 metrics = sample_metrics()
                 metrics["repo_allocation"][1]["repo"] = "cedar"
                 metrics["workers"][0]["label"] = label
-                with self.assertRaises(PublicSnapshotError):
-                    sanitize_metrics_for_public(metrics)
-                with self.assertRaises(PublicSnapshotError):
-                    self.publish(metrics)
-                self.assertEqual(destination.read_bytes(), good)
+                result = json.loads(self.publish(metrics).read_text())
+                self.assertEqual(result["workers"][0], sample_metrics()["workers"][0])
+                self.assertNotIn("cedar", json.dumps(result).lower())
 
-    def test_private_identifier_join_variants_are_refused(self):
-        cases = (
-            ("cedar", "cedar_bot"),
-            ("cedar", "cedar2"),
-            ("cedar", "cedar-bot"),
-            ("hidden/name_v2", "prefix hidden/name_v2 suffix"),
-        )
-        destination = self.publish()
-        good = destination.read_bytes()
-        for repo, label in cases:
-            with self.subTest(repo=repo, label=label):
+    def test_supported_workers_have_fixed_labels_everywhere(self):
+        for worker_id, label in (("claude", "Claude"), ("codex", "Codex"),
+                                 ("cursor", "Cursor"), ("grok-build", "Grok Build"),
+                                 ("grok-bot", "Grok Bot"), ("developer", "Developer"),
+                                 ("local", "Local")):
+            with self.subTest(worker_id=worker_id):
                 metrics = sample_metrics()
-                metrics["repo_allocation"][1]["repo"] = repo
-                metrics["workers"][0]["label"] = label
-                with self.assertRaises(PublicSnapshotError):
-                    sanitize_metrics_for_public(metrics)
-                with self.assertRaises(PublicSnapshotError):
-                    self.publish(metrics)
-                self.assertEqual(destination.read_bytes(), good)
+                metrics["workers"][0].update(id=worker_id, label="2cedar")
+                metrics["resets"]["history"][0]["worker"] = worker_id
+                metrics["repo_allocation"][0]["by_worker"] = {worker_id: 40.0}
+                result = json.loads(self.publish(metrics).read_text())
+                self.assertEqual(result["workers"][0]["id"], worker_id)
+                self.assertEqual(result["workers"][0]["label"], label)
+                self.assertEqual(result["resets"]["history"][0]["worker"], worker_id)
+                self.assertEqual(result["repo_allocation"][0]["by_worker"], {worker_id: 40.0})
+                self.assertNotIn("cedar", json.dumps(result).lower())
 
-    def test_bare_private_and_repos_repository_names_publish(self):
-        for name in ("private", "repos"):
+    def test_unknown_worker_identities_are_omitted_everywhere(self):
+        for worker_id in ("2cedar", "cedar_bot", "hidden/name_v2", "Codex"):
+            with self.subTest(worker_id=worker_id):
+                metrics = sample_metrics()
+                metrics["workers"].append(dict(metrics["workers"][0], id=worker_id))
+                metrics["resets"]["history"].append(
+                    dict(metrics["resets"]["history"][0], worker=worker_id))
+                for entry in metrics["repo_allocation"]:
+                    entry["by_worker"][worker_id] = 10.0
+                result = json.loads(self.publish(metrics).read_text())
+                expected = sanitize_metrics_for_public(sample_metrics())
+                self.assertEqual(result, expected)
+
+    def test_only_approved_public_repositories_are_named(self):
+        for name in ("dynamic-llm-router", "ovhirup/dynamic-llm-router"):
+            metrics = sample_metrics()
+            metrics["repo_allocation"][0]["repo"] = name
+            result = json.loads(self.publish(metrics).read_text())
+            self.assertEqual(result["repo_allocation"][0], metrics["repo_allocation"][0])
+        for name in ("hidden/public", "hidden/cedar", "HIDDEN/CEDAR", "2cedar", None):
+            with self.subTest(name=name):
+                metrics = sample_metrics()
+                metrics["repo_allocation"][0]["repo"] = name
+                result = json.loads(self.publish(metrics).read_text())
+                self.assertEqual(result["repo_allocation"], [{
+                    "repo": "Private Repos", "visibility": "private", "share_pct": 100.0,
+                    "jobs_count": 9, "by_worker": {"codex": 65.0, "claude": 35.0},
+                }])
+        metrics = sample_metrics()
+        metrics["repo_allocation"][0]["visibility"] = "private"
+        self.assertEqual(len(json.loads(self.publish(metrics).read_text())["repo_allocation"]), 1)
+
+    def test_private_names_matching_schema_and_enum_words_publish(self):
+        for name in ("jobs", "review", "private", "repos", "idle", "codex", "1.0"):
             with self.subTest(name=name):
                 metrics = sample_metrics()
                 metrics["repo_allocation"][1]["repo"] = name
@@ -321,7 +305,7 @@ class PublisherTests(unittest.TestCase):
         private_term = "synthetic-" + "restricted"
         self.terms.write_text(private_term, encoding="utf-8")
         metrics = sample_metrics()
-        metrics["workers"][0]["label"] = private_term
+        metrics["repo_allocation"][0]["visibility"] = "unknown"
         source.write_text(json.dumps(metrics), encoding="utf-8")
         bad = subprocess.run(command, capture_output=True, text=True, env=env)
         self.assertNotEqual(bad.returncode, 0)

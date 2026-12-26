@@ -53,9 +53,9 @@ destination = publish_snapshot(
 )
 ```
 
-The library also accepts additional `private_terms` and a `private_repo_label`
-keyword, defaulting to `"Private Repos"`. The CLI accepts
-`--private-repo-label`. Scheduled runs use the default label.
+The library also accepts additional `private_terms`. The `private_repo_label`
+keyword and CLI `--private-repo-label` accept only the fixed approved label
+`"Private Repos"`; custom labels refuse publication.
 
 ## Public-safety boundary
 
@@ -63,26 +63,29 @@ keyword, defaulting to `"Private Repos"`. The CLI accepts
 allowlist. It drops every unrecognized field at every level, including job
 metadata, idea titles, issue titles, branches, paths, and email metadata. It does
 not mutate the raw input. The `backlog` object exposes only ready/idea counts,
-estimated runway, and health. Numeric fields, categories, identifiers, and UTC
+estimated runway, and health. Numeric fields, categories, and UTC
 timestamps are validated; malformed data and unknown repository visibility
 refuse publication.
 
-All entries marked `visibility: "private"` become a single `"Private Repos"`
-entry with summed `share_pct`, `jobs_count`, and numeric `by_worker` shares. Its
-visibility stays `"private"`; original names and extra metadata are omitted.
-Public repository names and worker identities remain public labels. Only put
-intentionally public names in those contract fields. Path and email shaped
-labels are rejected; the denylist must cover private names or local usernames
-that could otherwise look like ordinary public labels. Complete private repository
-identifiers (such as `hidden/cedar`) are automatically denied elsewhere in the
-output as case-insensitive whole tokens. Underscores, digits, and hyphens that
-join a private name to other text count as token boundaries (for example
-`cedar_bot`, `cedar2`, or `hidden/name_v2`). Owner and name components are not
-separately denied: a public repository may share a private repository's owner,
-and private repositories named `repos` or `private` do not collide with the
-aggregate label or visibility. A complete private identifier appearing as a
-whole token still refuses the snapshot. Explicit denylist terms retain their
-case-insensitive substring matching.
+Worker identifiers and labels come from a fixed mapping: `claude` (Claude),
+`codex` (Codex), `cursor` (Cursor), `grok-build` (Grok Build), `grok-bot`
+(Grok Bot), `developer` (Developer), and `local` (Local). Input worker labels
+are discarded. Unknown workers are omitted from worker rows, reset history,
+and allocation shares; repository totals still include their work.
+
+Only `dynamic-llm-router` and `ovhirup/dynamic-llm-router` are approved public
+repository identifiers. An approved name is published only when its visibility
+is explicitly `"public"`. Every other repository, even one marked public,
+joins a single `"Private Repos"` entry with summed `share_pct`, `jobs_count`,
+and numeric shares for known workers. Its visibility stays `"private"`;
+original names and extra metadata are omitted. Unknown visibility still refuses
+publication. Adding a public repository or worker requires reviewing the fixed
+allowlists in `telemetry_publish.py`.
+
+Private repository names are never used as automatic text patterns. Names such
+as `jobs`, `review`, `private`, or `repos` therefore cannot block fixed schema
+fields or enum values. Explicit denylist terms retain their case-insensitive
+substring matching across the complete output, including approved labels.
 
 Before creating an output file, `publish_snapshot` runs DLR's
 `security.scan_text` engine (the same secret patterns and private-term matching
