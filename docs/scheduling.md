@@ -55,3 +55,18 @@ run while you are logged out: `loginctl enable-linger $USER`.
 llm-router status     # meters, age, resets, eligibility, open alerts
 llm-router alerts     # list; `llm-router alerts ack --id <id>` to acknowledge
 ```
+
+## Manual-transfer commit attribution (#545)
+
+Manual transfers land commits with the repository owner as the git author. Supported **commit body**
+metadata (not the git author name) records which worker wrote the code:
+
+- `Router-Code-Worker: <worker>` — code author on manual-transfer commits.
+- `Workers: a, b` — used only when the commit changed non-report paths; the last listed worker is
+  treated as the coder. Report-only continuations that touch only `.lane/report.md` (or other
+  `.lane/*` notes and `.llm-router-handoff.md`) do not add a code author.
+
+`scheduler.commit_code_workers`, `scheduler.branch_code_authors`, `scheduler.choose_independent_reviewer`,
+and `scheduler.independent_review_decision` implement this for reviewer selection. Unknown git author alone
+does not block independent review when metadata names the real code author and another eligible
+non-author reviewer remains.

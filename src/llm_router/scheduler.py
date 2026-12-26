@@ -15,6 +15,7 @@ capable and has headroom left.
 An explicit allocation.reset_rule prioritizes fresh required 5-hour, weekly or monthly
 allowances inside its reset cutoff, before comparing ordinary scores.
 """
+import re
 from datetime import timedelta
 
 from . import adaptive, capabilities, config, quota_service, scorecards, selection
@@ -22,6 +23,131 @@ from . import adaptive, capabilities, config, quota_service, scorecards, selecti
 FALLBACK = 'grok-bot'
 WEEK = timedelta(days=7)
 WEEKLY = 'weekly'
+
+# Lane report / handoff paths never confer code authorship (#545).
+_REPORT_ONLY_PREFIXES = ('.lane/',)
+_REPORT_ONLY_PATHS = frozenset({'.lane/report.md', '.llm-router-handoff.md'})
+_CODE_WORKER = re.compile(r'^Router-Code-Worker:\s*([A-Za-z0-9._-]+)\s*$', re.M)
+_WORKERS = re.compile(r'^Workers:\s*(.+)$', re.M)
+_WORKER_NAME = re.compile(r'^[a-z0-9][a-z0-9._-]*$')
+
+
+def _normalize_paths(changed_paths):
+    return tuple(str(p).replace('\\', '/').lstrip('/') for p in (changed_paths or ()))
+
+
+def _worker_names(raw):
+    names = []
+    for part in re.split(r'[,;]\s*', (raw or '').strip()):
+        name = part.strip().lower()
+        if name and _WORKER_NAME.match(name):
+            names.append(name)
+    return names
+
+
+def report_only_commit(changed_paths):
+    """True when every changed path is a lane report or other non-code router note."""
+    paths = _normalize_paths(changed_paths)
+    if not paths:
+        return False
+    for path in paths:
+        if path in _REPORT_ONLY_PATHS:
+            continue
+        if any(path.startswith(prefix) for prefix in _REPORT_ONLY_PREFIXES):
+            continue
+        return False
+    return True
+
+
+def commit_code_workers(*, message, changed_paths=()):
+    """Workers that authored code in one commit, using supported body metadata (#545).
+
+    ``Router-Code-Worker`` names the coder on manual-transfer commits whose git author is the
+    repository owner. A ``Workers:`` line attributes code only when non-report paths changed; report-only
+    continuations are ignored.
+    """
+    if report_only_commit(changed_paths):
+        return []
+    body = message or ''
+    explicit = _CODE_WORKER.search(body)
+    if explicit:
+        return [explicit.group(1).lower()]
+    workers = _WORKERS.search(body)
+    if not workers:
+        return []
+    names = _worker_names(workers.group(1))
+    if not names:
+        return []
+    paths = _normalize_paths(changed_paths)
+    if not paths:
+        return [names[-1]]
+    if report_only_commit(paths):
+        return []
+    return [names[-1]]
+
+
+def branch_code_authors(commits):
+    """Sorted unique code-author workers across commit records with ``message`` and optional ``changed``."""
+    authors = set()
+    for commit in commits or ():
+        if not isinstance(commit, dict):
+            continue
+        authors.update(commit_code_workers(message=commit.get('message', ''),
+                                           changed_paths=commit.get('changed') or commit.get('changed_paths')))
+    return sorted(authors)
+
+
+def _review_code_authors(commits, git_author_worker=None):
+    authors = set(branch_code_authors(commits))
+    if git_author_worker:
+        authors.add(str(git_author_worker).lower())
+    return sorted(authors)
+
+
+def choose_independent_reviewer(policy, *, commits, owners, evidences, now, git_author_worker=None):
+    """Pick an eligible reviewer who did not author the branch code (#545)."""
+    eligible = [w for w in (owners or ()) if w]
+    if git_author_worker is None and not branch_code_authors(commits):
+        return None
+    code_authors = set(_review_code_authors(commits, git_author_worker))
+    candidates = [w for w in eligible if w not in code_authors]
+    if not candidates:
+        return None
+    scores = assign(policy, 'code', evidences or {}, now).get('scores') or {}
+    order = {w: index for index, w in enumerate(policy['worker_order'])}
+
+    def rank(worker):
+        return (-(scores.get(worker) or {}).get('score', 0), order.get(worker, len(order)))
+
+    for reviewer in sorted(candidates, key=rank):
+        decision = independent_review_decision(
+            commits=commits, reviewer=reviewer, eligible_reviewers=eligible,
+            git_author_worker=git_author_worker)
+        if decision['allowed']:
+            return reviewer
+    return None
+
+
+def independent_review_decision(*, commits, reviewer, eligible_reviewers, git_author_worker=None):
+    """Whether an independent review may proceed (#545).
+
+    Unknown git author alone does not block review when supported metadata names code authors and
+    another eligible non-author reviewer remains.
+    """
+    code_authors = _review_code_authors(commits, git_author_worker)
+    eligible = [w for w in (eligible_reviewers or ()) if w]
+    if reviewer in code_authors:
+        return {'allowed': False, 'reason': 'reviewer_authored_code', 'code_authors': code_authors}
+    if reviewer not in eligible:
+        return {'allowed': False, 'reason': 'reviewer_ineligible', 'code_authors': code_authors}
+    non_author_eligible = [w for w in eligible if w not in code_authors]
+    if git_author_worker is None and not branch_code_authors(commits):
+        return {'allowed': False, 'reason': 'unknown_git_author', 'code_authors': code_authors}
+    if not non_author_eligible:
+        return {'allowed': False, 'reason': 'no_eligible_reviewer', 'code_authors': code_authors}
+    if reviewer not in non_author_eligible:
+        return {'allowed': False, 'reason': 'reviewer_ineligible', 'code_authors': code_authors}
+    return {'allowed': True, 'reason': 'ok', 'code_authors': code_authors}
 
 
 def capability(policy, worker, unit_kind):

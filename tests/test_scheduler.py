@@ -102,6 +102,23 @@ class SchedulerTests(unittest.TestCase):
         p = policy(['codex', 'grok-bot'], ineligible={'grok-bot': 'paused'})
         self.assertIsNone(scheduler.assign(p, 'code', ev, NOW)['worker'])
 
+    def test_choose_independent_reviewer_uses_scheduler_scores_not_first_owner(self):
+        message = """router: manual change
+
+Router-Code-Worker: codex
+"""
+        commits = [{'message': message, 'changed': ['src/foo.py']}]
+        p = policy(['codex', 'claude', 'cursor'])
+        evidences = {
+            'codex': evidence('codex', 5),
+            'claude': evidence('claude', 10),
+            'cursor': evidence('cursor', 60),
+        }
+        pick = scheduler.choose_independent_reviewer(
+            p, commits=commits, owners=['codex', 'claude', 'cursor'],
+            evidences=evidences, now=NOW)
+        self.assertEqual(pick, 'claude')
+
 
 if __name__ == '__main__':
     unittest.main()
