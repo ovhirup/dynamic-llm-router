@@ -368,8 +368,9 @@ def _branch_tip(repo, branch):
     return _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
 
 
-def _find_job_by_branch(policy, branch):
+def _find_job_by_branch(policy, branch, repo):
     jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
+    repo_key = str(repo)
     if not jobs_dir.is_dir():
         return None
     for path in sorted(jobs_dir.glob('*.json'), key=lambda item: item.stat().st_mtime, reverse=True):
@@ -377,9 +378,17 @@ def _find_job_by_branch(policy, branch):
             job = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError):
             continue
-        if job.get('branch') == branch:
+        if job.get('branch') == branch and job.get('repo') == repo_key:
             return job
     return None
+
+
+def _saved_worktree_missing(worktree):
+    return not worktree.exists() or not (worktree / '.git').is_file()
+
+
+def _worker_validation_sha(summary):
+    return summary.get('worker_validation_sha') or summary['base_sha']
 
 
 def _resume_job_clone(repo, home, worktree, branch):
@@ -1157,8 +1166,11 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             tip = _branch_tip(repo, branch)
             if not tip or tip == base_sha:
                 raise Refused(f'branch {branch} already exists')
-            resume_job = _find_job_by_branch(policy, branch)
+            resume_job = _find_job_by_branch(policy, branch, repo)
             if resume_job is None:
+                raise Refused(f'branch {branch} already exists')
+            prior_worktree = Path(resume_job['worktree'])
+            if not _saved_worktree_missing(prior_worktree):
                 raise Refused(f'branch {branch} already exists')
     root = _path(policy, 'worktree_root', 'worktrees')
     prefix = policy['run_job'].get('branch_prefix', 'router/')
@@ -1248,7 +1260,12 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             live_jobs_feed.write_stamp_record(jobs_dir, job_id, stamp)
             home = _clone_home(policy, job_id)
             if resume_job is not None:
+                saved_base = resume_job.get('base_sha')
+                if saved_base:
+                    base_sha = saved_base
+                    summary['base_sha'] = saved_base
                 _resume_job_clone(repo, home, worktree, branch)
+                summary['worker_validation_sha'] = _git(worktree, 'rev-parse', 'HEAD').stdout.strip()
             else:
                 _create_job_clone(repo, home, worktree, branch, base_sha)
         except BaseException:
@@ -1470,7 +1487,7 @@ def _repair_worker_report(policy, summary, worktree, task_path, cycle, worker, r
     """One report-only invocation inside the current cycle. Not a product retry."""
     paths = changed_paths(worktree) - {stackwich.REPORT_PATH}
     before = stackwich.fingerprints(worktree, paths)
-    if resolve_base(worktree, 'HEAD') != summary['base_sha']:
+    if resolve_base(worktree, 'HEAD') != _worker_validation_sha(summary):
         return None, 'repair_worktree_changed'
     repair = {key: value for key, value in options.items()
               if key not in ('exclude', 'tried', '_claude_pinned', 'handoff')}
@@ -1484,7 +1501,7 @@ def _repair_worker_report(policy, summary, worktree, task_path, cycle, worker, r
         result = run_task(task_path, worktree, **repair)
     except Refused:
         return None, 'repair_run_failed'
-    if (resolve_base(worktree, 'HEAD') != summary['base_sha']
+    if (resolve_base(worktree, 'HEAD') != _worker_validation_sha(summary)
             or changed_paths(worktree) - {stackwich.REPORT_PATH} != paths
             or stackwich.fingerprints(worktree, paths) != before):
         return None, 'repair_worktree_changed'
@@ -1936,7 +1953,7 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
                 errors.append('worker invocation did not succeed')
             if not pinned or selected != pinned or (result.get('stackwich') or {}).get('status') != 'required':
                 errors.append('required invocation metadata missing or worker changed')
-            if _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != summary['base_sha']:
+            if _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != _worker_validation_sha(summary):
                 errors.append('worker changed HEAD')
             evidence['errors'] = sorted(set(errors))
             evidence['status'] = 'blocked' if errors else 'verified'
@@ -2027,7 +2044,7 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
             summary['stackwich'] = dict(final_evidence, status='blocked',
                                          errors=final_evidence['errors'] + ['final commit evidence changed'])
             return
-    if _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != summary['base_sha']:
+    if _git(worktree, 'rev-parse', 'HEAD').stdout.strip() != _worker_validation_sha(summary):
         summary['status'] = 'blocked_by_stackwich' if required else 'failed'
         return
     stage_env = _isolated_git_env()
