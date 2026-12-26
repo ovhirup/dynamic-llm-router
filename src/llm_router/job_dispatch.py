@@ -513,6 +513,11 @@ def repo_settings(policy, repo):
 
 NO_TESTS_REASON = 'no test command configured or detected'
 _NPM_PLACEHOLDER = 'no test specified'
+_BLOOD_MISSING_ERROR = 'blood: not found on PATH; install the Blood toolchain to run auto-detected tests'
+BLOOD_AUTO_TEST_CMD = (
+    f'command -v blood >/dev/null 2>&1 || {{ echo {shlex.quote(_BLOOD_MISSING_ERROR)} >&2; exit 127; }}; '
+    'blood check && blood test'
+)
 
 
 def _pytest_configured(is_file, read):
@@ -527,8 +532,19 @@ def _pytest_configured(is_file, read):
     return False
 
 
+def _blood_repo(kind, root, *, base, env):
+    if kind('package.blood', 'blob'):
+        return True
+    if base is None:
+        return any(root.rglob('*.blood'))
+    tree = _git(root, 'ls-tree', '-r', '--name-only', base, env=env)
+    if tree.returncode:
+        return False
+    return any(name.endswith('.blood') for name in tree.stdout.splitlines())
+
+
 def detect_test_cmd(worktree, source_repo=None, *, base=None, env=None):
-    """Infer a test command from a checkout or pinned base tree (Python, Node, Swift)."""
+    """Infer a test command from a checkout or pinned base tree (Python, Node, Swift, Blood)."""
     root = Path(worktree)
     venv = Path(source_repo or root) / '.venv' / 'bin' / 'python'
     python = shlex.quote(str(venv) if venv.is_file() else sys.executable)
@@ -559,6 +575,8 @@ def detect_test_cmd(worktree, source_repo=None, *, base=None, env=None):
         return 'npm test --silent'
     if kind('Package.swift', 'blob'):
         return 'swift test'
+    if _blood_repo(kind, root, base=base, env=env):
+        return BLOOD_AUTO_TEST_CMD
     return None
 
 
