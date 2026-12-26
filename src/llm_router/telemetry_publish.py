@@ -86,7 +86,7 @@ def _worker_shares(value):
 
 
 def _private_repo_terms(metrics):
-    """Reject private identifiers if they reappear in an otherwise public field."""
+    """Keep complete private identifiers; owners and name parts can be public."""
     terms = []
     for entry in _list(metrics.get("repo_allocation")):
         entry = _object(entry)
@@ -94,8 +94,8 @@ def _private_repo_terms(metrics):
             name = entry.get("repo")
             if not isinstance(name, str) or not name:
                 raise PublicSnapshotError("Invalid private repository identifier")
-            terms.extend((name, *name.split("/")))
-    return tuple(term for term in terms if term)
+            terms.append(name)
+    return tuple(terms)
 
 
 def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
@@ -192,7 +192,7 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     # Also protect callers using the sanitizer directly from private repo names
     # accidentally copied into public labels or dictionary keys.
     _scan_public(result, json.dumps(result, ensure_ascii=False, allow_nan=False),
-                 _private_repo_terms(metrics))
+                 (), repo_terms=_private_repo_terms(metrics))
     return result
 
 
@@ -208,12 +208,16 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _scan_public(metrics, serialized, terms):
+def _scan_public(metrics, serialized, terms, *, repo_terms=()):
     try:
+        # Automatic repository terms are complete identifiers, matched as whole
+        # tokens. Explicit private terms retain the scanner's substring matching.
+        repo_patterns = [re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.IGNORECASE)
+                         for term in repo_terms]
         # JSON escaping can hide quotes/newlines from a text scanner. Scan the
         # exact document AND every decoded key/value with the same DLR rules.
         for text in (serialized, *_strings(metrics)):
-            if security.scan_text(text, terms):
+            if security.scan_text(text, terms) or any(pattern.search(text) for pattern in repo_patterns):
                 raise PublicSnapshotError("Public snapshot refused by leak scan")
     except PublicSnapshotError:
         raise
@@ -234,12 +238,12 @@ def publish_snapshot(metrics, output_dir, *, private_terms_path="private_terms.t
         terms = security.load_terms(private_terms_path)
         if terms is None:
             raise PublicSnapshotError("Public snapshot private terms unavailable")
-        terms = [*terms, *private_terms, *_private_repo_terms(_object(metrics))]
+        terms = [*terms, *private_terms]
         if any(not isinstance(term, str) or not term for term in terms):
             raise PublicSnapshotError("Invalid public snapshot private terms")
         public = sanitize_metrics_for_public(metrics, private_repo_label=private_repo_label)
         serialized = json.dumps(public, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-        _scan_public(public, serialized, terms)
+        _scan_public(public, serialized, terms, repo_terms=_private_repo_terms(metrics))
         output = Path(output_dir)
         output.mkdir(parents=True, exist_ok=True)
         destination = output / "metrics.json"

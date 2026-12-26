@@ -73,10 +73,14 @@ visibility stays `"private"`; original names and extra metadata are omitted.
 Public repository names and worker identities remain public labels. Only put
 intentionally public names in those contract fields. Path and email shaped
 labels are rejected; the denylist must cover private names or local usernames
-that could otherwise look like ordinary public labels. Private repository names
-and their owner/name components are automatically denied elsewhere in the
-output too. A collision with a public label therefore refuses the snapshot
-conservatively; it never silently exposes the private identifier.
+that could otherwise look like ordinary public labels. Complete private repository
+identifiers (such as `hidden/cedar`) are automatically denied elsewhere in the
+output as case-insensitive whole tokens. Owner and name components are not
+separately denied: a public repository may share a private repository's owner,
+and private repositories named `repos` or `private` do not collide with the
+aggregate label or visibility. A complete private identifier appearing as a
+whole token still refuses the snapshot. Explicit denylist terms retain their
+case-insensitive substring matching.
 
 Before creating an output file, `publish_snapshot` runs DLR's
 `security.scan_text` engine (the same secret patterns and private-term matching
