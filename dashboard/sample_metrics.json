@@ -1,0 +1,140 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-26T12:00:00Z",
+  "refresh_interval_seconds": 300,
+  "optimization_score": {
+    "score": 82,
+    "grade": "B",
+    "factors": {
+      "utilization_balance": 78,
+      "waste_avoidance": 85,
+      "gate_throughput": 84
+    }
+  },
+  "workers": [
+    {
+      "id": "codex",
+      "label": "Codex",
+      "used_pct": 62.5,
+      "remaining_pct": 37.5,
+      "burn_rate_pct_per_hour": 4.2,
+      "reset_at": "2026-12-26T18:00:00Z",
+      "seconds_to_reset": 21600,
+      "status": "active",
+      "active_jobs": 2
+    },
+    {
+      "id": "claude",
+      "label": "Claude",
+      "used_pct": 48.0,
+      "remaining_pct": 52.0,
+      "burn_rate_pct_per_hour": 3.1,
+      "reset_at": "2026-12-27T00:00:00Z",
+      "seconds_to_reset": 43200,
+      "status": "idle",
+      "active_jobs": 0
+    },
+    {
+      "id": "cursor",
+      "label": "Cursor",
+      "used_pct": 91.0,
+      "remaining_pct": 9.0,
+      "burn_rate_pct_per_hour": 6.8,
+      "reset_at": "2026-12-26T14:30:00Z",
+      "seconds_to_reset": 9000,
+      "status": "active",
+      "active_jobs": 1
+    }
+  ],
+  "resets": {
+    "utilized_pct_avg": 71.4,
+    "wasted_pct_avg": 12.6,
+    "completed_windows": 18,
+    "history": [
+      {
+        "window_end": "2026-12-25T18:00:00Z",
+        "worker": "codex",
+        "utilized_pct": 88.0,
+        "wasted_pct": 5.0
+      },
+      {
+        "window_end": "2026-12-25T18:00:00Z",
+        "worker": "claude",
+        "utilized_pct": 65.0,
+        "wasted_pct": 20.0
+      },
+      {
+        "window_end": "2026-12-25T18:00:00Z",
+        "worker": "cursor",
+        "utilized_pct": 92.0,
+        "wasted_pct": 3.0
+      },
+      {
+        "window_end": "2026-12-24T18:00:00Z",
+        "worker": "codex",
+        "utilized_pct": 74.0,
+        "wasted_pct": 18.0
+      },
+      {
+        "window_end": "2026-12-24T18:00:00Z",
+        "worker": "claude",
+        "utilized_pct": 58.0,
+        "wasted_pct": 28.0
+      },
+      {
+        "window_end": "2026-12-24T18:00:00Z",
+        "worker": "cursor",
+        "utilized_pct": 81.0,
+        "wasted_pct": 9.0
+      }
+    ]
+  },
+  "repo_allocation": [
+    {
+      "repo": "dynamic-llm-router",
+      "visibility": "public",
+      "share_pct": 42.0,
+      "jobs_count": 14,
+      "by_worker": {
+        "codex": 35.0,
+        "claude": 40.0,
+        "cursor": 25.0
+      }
+    },
+    {
+      "repo": "Private Repos",
+      "visibility": "private",
+      "share_pct": 38.0,
+      "jobs_count": 11,
+      "by_worker": {
+        "codex": 30.0,
+        "claude": 25.0,
+        "cursor": 45.0
+      }
+    },
+    {
+      "repo": "docs-site",
+      "visibility": "public",
+      "share_pct": 20.0,
+      "jobs_count": 6,
+      "by_worker": {
+        "codex": 50.0,
+        "claude": 30.0,
+        "cursor": 20.0
+      }
+    }
+  ],
+  "flow": {
+    "prs_merged_7d": 9,
+    "prs_open_waiting_ci": 2,
+    "prs_open_waiting_review": 3,
+    "zero_skip_pass_rate_pct": 100.0,
+    "wip_active_jobs": 3
+  },
+  "backlog": {
+    "ready_issues_count": 12,
+    "ideas_backlog_count": 28,
+    "estimated_runway_days": 6.5,
+    "health": "healthy"
+  }
+}
