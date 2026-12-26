@@ -1,5 +1,7 @@
 """Ledger intake (#550): offline synthetic fixtures only; no network, no real credentials."""
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +46,13 @@ class Harness:
                        owners=list(owners), now=now, known_jobs=known_jobs, **kw)
 
 
+def concurrent(*callbacks):
+    """Run bounded, synchronized callbacks; propagate thread assertions to unittest."""
+    with ThreadPoolExecutor(max_workers=len(callbacks)) as executor:
+        futures = [executor.submit(callback) for callback in callbacks]
+        return [future.result(timeout=10) for future in futures]
+
+
 class PickupTests(unittest.TestCase):
     def test_approved_job_is_claimed_before_start_and_start_is_written_back(self):
         h = Harness(self)
@@ -55,7 +64,7 @@ class PickupTests(unittest.TestCase):
             return 'job-1'
         h.start = start
         result = h.tick()
-        self.assertEqual(seen, ['claimed'])
+        self.assertEqual(seen, ['starting'])
         claim = h.claims.get(1, 'r1')
         self.assertEqual((claim['status'], claim['job_id'], claim['owner']), ('started', 'job-1', 'bot-1'))
         starts = [e for e in h.ledger.events() if e.get('kind') == 'start']
@@ -146,12 +155,42 @@ class ClaimTests(unittest.TestCase):
     def test_concurrent_claims_have_one_winner_with_fencing_token(self):
         h = Harness(self)
         other = li.ClaimStore(h.root / 'claims.json')
-        first = h.claims.claim(1, 'r1', 'bot-1', NOW)
-        second = other.claim(1, 'r1', 'bot-2', NOW)
-        self.assertIsNotNone(first)
-        self.assertIsNone(second)
-        self.assertEqual(first['token'], 1)
+        ready = Barrier(2, timeout=5)
+
+        def claim(store, owner):
+            ready.wait()
+            return store.claim(1, 'r1', owner, NOW)
+
+        results = concurrent(lambda: claim(h.claims, 'bot-1'), lambda: claim(other, 'bot-2'))
+        winners = [result for result in results if result is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(winners[0]['token'], 1)
+        self.assertEqual(other.get(1, 'r1'), winners[0])
         self.assertEqual(other.claim(2, 'r1', 'bot-2', NOW)['token'], 2)
+
+    def test_launch_reservation_rejects_stale_owner_and_is_single_use(self):
+        h = Harness(self)
+        offer = h.claims.claim(1, 'r1', 'bot-1', NOW, status='offered')
+        self.assertIsNone(h.claims.reserve_start(1, 'r1', 'bot-2', offer['token'], NOW))
+        self.assertIsNone(h.claims.reserve_start(1, 'r1', 'bot-1', offer['token'] + 1, NOW))
+        self.assertIsNotNone(h.claims.reserve_start(1, 'r1', 'bot-1', offer['token'], NOW))
+        self.assertIsNone(h.claims.reserve_start(1, 'r1', 'bot-1', offer['token'], NOW))
+
+    def test_uncertain_launch_is_not_retried_and_reconciles_to_unknown(self):
+        h = Harness(self)
+        h.ledger.append(job(1))
+
+        def failed_start(*args):
+            raise RuntimeError('launch outcome unknown')
+
+        h.start = failed_start
+        with self.assertRaisesRegex(RuntimeError, 'launch outcome unknown'):
+            h.tick()
+        self.assertEqual(h.claims.get(1, 'r1')['status'], 'starting')
+        h.start = lambda *args: self.fail('uncertain launch must never be retried')
+        h.tick()
+        h.tick(known_jobs={})
+        self.assertEqual(h.claims.get(1, 'r1')['status'], 'unknown')
 
     def test_restart_with_claim_but_no_job_id_blocks_as_unknown(self):
         h = Harness(self)
@@ -203,6 +242,11 @@ class StaleOwnerTests(unittest.TestCase):
                          'token': offered['token']})
         h.tick(now=NOW + timedelta(minutes=32))
         self.assertEqual(h.started, [])
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-2',
+                         'token': moved['token']})
+        h.tick(now=NOW + timedelta(minutes=33))
+        self.assertEqual(h.started, [(1, 'bot-2', moved['token'])])
+        self.assertEqual(h.claims.get(1, 'r1')['status'], 'started')
 
     def test_confirmed_pickup_starts_with_current_token(self):
         h = Harness(self)
@@ -212,6 +256,96 @@ class StaleOwnerTests(unittest.TestCase):
         h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1', 'token': token})
         h.tick(now=NOW + timedelta(minutes=5))
         self.assertEqual(h.started, [(1, 'bot-1', token)])
+
+    def test_concurrent_confirmed_pickups_launch_once(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        h.tick()
+        offer = h.claims.get(1, 'r1')
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1',
+                         'token': offer['token']})
+        ready = Barrier(2, timeout=5)
+
+        def tick():
+            return li.tick(li.Ledger(h.ledger.path), li.ClaimStore(h.claims.path), key=SIGNING,
+                           approvers=APPROVERS, start=h.start, choose_owner=lambda r, a: a[0],
+                           owners=['bot-1', 'bot-2'], now=NOW,
+                           before_start=lambda r: ready.wait())
+
+        results = concurrent(tick, tick)
+        self.assertEqual(h.started, [(1, 'bot-1', offer['token'])])
+        self.assertEqual(sum(len(r['dispatched']) for r in results), 1)
+        self.assertEqual(len([e for e in h.ledger.events() if e['kind'] == 'start']), 1)
+
+    def test_transfer_before_launch_reservation_fences_old_pickup(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        h.tick()
+        offer = h.claims.get(1, 'r1')
+        dispatch_ready, moved = Event(), Event()
+
+        def before_start(record):
+            dispatch_ready.set()
+            self.assertTrue(moved.wait(5))
+
+        def pickup_tick():
+            h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1',
+                             'token': offer['token']})
+            return h.tick(before_start=before_start)
+
+        def transfer_tick():
+            self.assertTrue(dispatch_ready.wait(5))
+            try:
+                # This tick read its ledger snapshot before the pickup was appended.
+                result = {'transferred': []}
+                li._offered(h.ledger, li.ClaimStore(h.claims.path), job(1, owner='bot-1'), offer,
+                            [], ['bot-1', 'bot-2'], lambda r, a: a[0],
+                            NOW + timedelta(minutes=31), li.PICKUP_TIMEOUT, (), result)
+                self.assertEqual(result['transferred'], [1])
+            finally:
+                moved.set()
+
+        concurrent(pickup_tick, transfer_tick)
+        self.assertEqual(h.started, [])
+        current = h.claims.get(1, 'r1')
+        self.assertEqual((current['owner'], current['status']), ('bot-2', 'offered'))
+        self.assertGreater(current['token'], offer['token'])
+
+    def test_launch_reservation_prevents_stale_transfer(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        h.tick()
+        offer = h.claims.get(1, 'r1')
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1',
+                         'token': offer['token']})
+        launching, transferred = Event(), Event()
+
+        def start(record, owner, token):
+            self.assertEqual(li.ClaimStore(h.claims.path).get(1, 'r1')['status'], 'starting')
+            launching.set()
+            self.assertTrue(transferred.wait(5))
+            h.started.append((record['issue'], owner, token))
+            return 'job-1'
+
+        h.start = start
+
+        def stale_transfer():
+            self.assertTrue(launching.wait(5))
+            try:
+                result = {'transferred': []}
+                li._offered(h.ledger, li.ClaimStore(h.claims.path), job(1, owner='bot-1'), offer,
+                            [], ['bot-1', 'bot-2'], lambda r, a: a[0],
+                            NOW + timedelta(minutes=31), li.PICKUP_TIMEOUT, (), result)
+                self.assertEqual(result['transferred'], [])
+            finally:
+                transferred.set()
+
+        concurrent(h.tick, stale_transfer)
+        claim = h.claims.get(1, 'r1')
+        self.assertEqual((claim['owner'], claim['token'], claim['status']),
+                         ('bot-1', offer['token'], 'started'))
+        self.assertEqual(h.started, [(1, 'bot-1', offer['token'])])
+        self.assertFalse(any(e['kind'] == 'transfer' for e in h.ledger.events()))
 
 
 class WriteBackTests(unittest.TestCase):
@@ -285,6 +419,16 @@ class WakeTests(unittest.TestCase):
 
 
 class SchedulerHookTests(unittest.TestCase):
+    def policy(self, h):
+        return {'worker_order': ['bot-1', 'bot-2', 'bot-3'],
+                'unmetered_workers': ['bot-1', 'bot-2', 'bot-3'],
+                'run_task': {'commands': {}},
+                'scheduler': {'capabilities': {'bot-1': {'code': 1}, 'bot-2': {'code': 0.5},
+                                                'bot-3': {'code': 0.2}},
+                              'ledger': {'enabled': True, 'path': str(h.ledger.path),
+                                         'claims': str(h.claims.path),
+                                         'approvers': list(APPROVERS)}}}
+
     def test_disabled_by_default_does_nothing(self):
         self.assertEqual(scheduler.ledger_tick({}, NOW), {'enabled': False})
         self.assertEqual(scheduler.ledger_tick({'scheduler': {'ledger': {'path': 'x'}}}, NOW),
@@ -293,9 +437,7 @@ class SchedulerHookTests(unittest.TestCase):
     def test_enabled_hook_runs_one_intake_pass(self):
         h = Harness(self)
         h.ledger.append(job(1))
-        cfg = {'enabled': True, 'path': str(h.root / 'ledger.jsonl'),
-               'claims': str(h.root / 'claims.json'), 'approvers': list(APPROVERS)}
-        policy = {'scheduler': {'ledger': cfg}}
+        policy = self.policy(h)
         result = scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start, owners=['bot-1'])
         self.assertEqual(result['dispatched'], [1])
         self.assertEqual(h.started, [(1, 'bot-1', 1)])
@@ -304,6 +446,87 @@ class SchedulerHookTests(unittest.TestCase):
         self.assertEqual(event['kind'], 'failure')
         self.assertEqual(h.escalated, [(event['id'], 'failure')])
         self.assertIsNone(scheduler.ledger_result({}, 1, 'r1', 'failure', {}, NOW, escalate=h.escalate))
+
+    def test_no_eligible_worker_leaves_job_unclaimed(self):
+        for reason in ('no_order', 'incapable', 'no_quota', 'ineligible', 'unavailable'):
+            with self.subTest(reason=reason):
+                h = Harness(self)
+                h.ledger.append(job(1))
+                policy = self.policy(h)
+                policy['worker_order'] = ['bot-1']
+                if reason == 'no_order':
+                    policy.pop('worker_order')
+                elif reason == 'incapable':
+                    policy['scheduler']['capabilities']['bot-1'] = {'docs': 1}
+                elif reason == 'no_quota':
+                    policy['unmetered_workers'] = []
+                    policy['quota'] = {'bot-1': {'usage_threshold_percent': 80}}
+                elif reason == 'ineligible':
+                    policy['ineligible'] = {'bot-1': 'paused'}
+                owners = ['bot-2'] if reason == 'unavailable' else ['bot-1']
+                result = scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start, owners=owners)
+                self.assertEqual(result['dispatched'], [])
+                self.assertEqual(h.started, [])
+                self.assertEqual(h.claims.all(), {})
+                self.assertEqual(h.ledger.events(), [])
+
+    def test_available_candidates_are_scored_instead_of_substituting_first_owner(self):
+        h = Harness(self)
+        h.ledger.append(job(1))
+        policy = self.policy(h)
+        # bot-1 wins overall but is unavailable; bot-3 is first available but scores below bot-2.
+        scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start, owners=['bot-3', 'bot-2'])
+        self.assertEqual(h.started, [(1, 'bot-2', 1)])
+
+    def test_pickup_rechecks_eligibility_and_transfers_to_eligible_available_owner(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        policy = self.policy(h)
+        scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start,
+                              owners=['bot-1', 'bot-3', 'bot-2'])
+        offer = h.claims.get(1, 'r1')
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1',
+                         'token': offer['token']})
+        policy['ineligible'] = {'bot-1': 'paused'}
+        scheduler.ledger_tick(policy, NOW + timedelta(minutes=1), key=SIGNING, start=h.start,
+                              owners=['bot-1', 'bot-3', 'bot-2'])
+        self.assertEqual(h.started, [])
+        scheduler.ledger_tick(policy, NOW + timedelta(minutes=31), key=SIGNING, start=h.start,
+                              owners=['bot-1', 'bot-3', 'bot-2'])
+        moved = h.claims.get(1, 'r1')
+        self.assertEqual(moved['owner'], 'bot-2')
+        self.assertGreater(moved['token'], offer['token'])
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-2',
+                         'token': moved['token']})
+        scheduler.ledger_tick(policy, NOW + timedelta(minutes=32), key=SIGNING, start=h.start,
+                              owners=['bot-1', 'bot-3', 'bot-2'])
+        self.assertEqual(h.started, [(1, 'bot-2', moved['token'])])
+
+    def test_unavailable_assigned_owner_cannot_start_after_pickup(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        policy = self.policy(h)
+        scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start, owners=['bot-2'])
+        offer = h.claims.get(1, 'r1')
+        h.ledger.append({'type': 'pickup', 'issue': 1, 'revision': 'r1', 'owner': 'bot-1',
+                         'token': offer['token']})
+        scheduler.ledger_tick(policy, NOW + timedelta(minutes=1), key=SIGNING, start=h.start,
+                              owners=['bot-2'])
+        self.assertEqual(h.started, [])
+        self.assertEqual(h.claims.get(1, 'r1')['status'], 'offered')
+
+    def test_no_eligible_transfer_target_keeps_existing_offer(self):
+        h = Harness(self)
+        h.ledger.append(job(1, owner='bot-1'))
+        policy = self.policy(h)
+        scheduler.ledger_tick(policy, NOW, key=SIGNING, start=h.start, owners=['bot-1', 'bot-2'])
+        offer = h.claims.get(1, 'r1')
+        policy['scheduler']['capabilities']['bot-2'] = {'docs': 1}
+        result = scheduler.ledger_tick(policy, NOW + timedelta(minutes=31), key=SIGNING,
+                                       start=h.start, owners=['bot-1', 'bot-2'])
+        self.assertEqual(result['transferred'], [])
+        self.assertEqual(h.claims.get(1, 'r1'), offer)
+        self.assertEqual(h.started, [])
 
     def test_enabled_without_signing_material_blocks(self):
         cfg = {'enabled': True, 'path': 'unused', 'claims': 'unused', 'approvers': ['owner-a']}

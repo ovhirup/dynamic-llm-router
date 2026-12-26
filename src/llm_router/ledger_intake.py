@@ -1,8 +1,8 @@
 """Ledger intake (#550): pick up approved jobs from an external coordination ledger, write results back.
 
-The ledger is an append-only JSONL file another tool maintains. This module never polls: the
-scheduler calls `tick` from its existing tick (see `scheduler.ledger_tick`), and the feature stays off
-unless `scheduler.ledger.enabled` is set.
+The ledger is an append-only JSONL file another tool maintains. This module never polls:
+`scheduler.ledger_tick` exposes one pass for an existing tick caller, whose integration is still
+required. The feature stays off unless `scheduler.ledger.enabled` is set.
 
 Record types read from the ledger:
 - job:    {'type': 'job', 'issue', 'revision', 'approval': {'owner', 'revision', 'sig'}, 'owner'?,
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import security
 
-ACTIVE = {'claimed', 'offered', 'started', 'running', 'finished', 'blocked', 'unknown'}
+ACTIVE = {'claimed', 'offered', 'starting', 'started', 'running', 'finished', 'blocked', 'unknown'}
 JOB_STATES = {'running', 'finished', 'failed'}
 RESULT_STATUS = {'completion': 'finished', 'failure': 'failed', 'blocker': 'blocked'}
 ESCALATE = {'failure', 'blocker'}
@@ -147,12 +147,17 @@ class ClaimStore:
             self._save(data)
             return claim
 
-    def update(self, issue, revision, token=None, new_token=False, **fields):
-        """Update a claim; with `token`, only if it still holds that token (fencing)."""
+    def update(self, issue, revision, token=None, new_token=False, expected_status=None,
+               expected_owner=None, **fields):
+        """Compare and update under one lock; token, status and owner checks fence stale ticks."""
         with _locked(self.path):
             data = self._load()
             claim = data['claims'].get(f'{issue}@{revision}')
             if claim is None or (token is not None and claim['token'] != token):
+                return None
+            if expected_status is not None and claim['status'] not in expected_status:
+                return None
+            if expected_owner is not None and claim['owner'] != expected_owner:
                 return None
             if new_token:
                 claim['token'] = data['next_token']
@@ -162,19 +167,27 @@ class ClaimStore:
             return claim
 
     def can_start(self, issue, revision, owner, token):
+        """Advisory only: launch must use reserve_start's atomic transition."""
         claim = self.get(issue, revision)
         return bool(claim) and claim['owner'] == owner and claim['token'] == token \
             and claim['status'] in ('claimed', 'offered')
 
+    def reserve_start(self, issue, revision, owner, token, now):
+        """Durably reserve the single launch before invoking any worker callback."""
+        return self.update(issue, revision, token=token, expected_owner=owner,
+                           expected_status=('claimed', 'offered'), status='starting',
+                           updated_at=now.isoformat())
+
     def reconcile(self, known_jobs):
         """After a restart: match in-flight claims to real job ids; anything unmatched becomes unknown."""
         for claim in list(self.all().values()):
-            if claim['status'] not in ('claimed', 'started', 'running'):
+            if claim['status'] not in ('claimed', 'starting', 'started', 'running'):
                 continue
             state = known_jobs.get(claim['job_id']) if claim['job_id'] else None
             status = state if state in JOB_STATES else 'unknown'
             if status != claim['status']:
-                self.update(claim['issue'], claim['revision'], token=claim['token'], status=status)
+                self.update(claim['issue'], claim['revision'], token=claim['token'],
+                            expected_status=(claim['status'],), status=status)
 
 
 def _latest_jobs(records):
@@ -237,13 +250,21 @@ def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_
     current = next((r for r in reversed(fresh) if r.get('type') == 'job' and _same(r.get('issue'), claim['issue'])
                     and _same(r.get('revision'), claim['revision'])), record)
     if str(record['issue']) in held_issues(fresh) or not approved(fresh, current, key, approvers):
-        claims.update(claim['issue'], claim['revision'], token=claim['token'], status='cancelled')
-        result['cancelled'].append(claim['issue'])
+        cancelled = claims.update(claim['issue'], claim['revision'], token=claim['token'],
+                                  expected_owner=claim['owner'],
+                                  expected_status=('claimed', 'offered'), status='cancelled')
+        if cancelled is not None:
+            result['cancelled'].append(claim['issue'])
         return
-    job_id = start(current, claim['owner'], claim['token'])
-    claims.update(claim['issue'], claim['revision'], token=claim['token'], status='started', job_id=job_id,
+    reserved = claims.reserve_start(claim['issue'], claim['revision'], claim['owner'],
+                                    claim['token'], now)
+    if reserved is None:
+        return
+    job_id = start(current, reserved['owner'], reserved['token'])
+    claims.update(claim['issue'], claim['revision'], token=reserved['token'],
+                  expected_status=('starting',), status='started', job_id=job_id,
                   updated_at=now.isoformat())
-    ledger.append_event(_event('start', claim, now, worker=claim['owner'], job_id=job_id,
+    ledger.append_event(_event('start', reserved, now, worker=reserved['owner'], job_id=job_id,
                                started_at=now.isoformat()))
     result['dispatched'].append(claim['issue'])
 
@@ -252,16 +273,18 @@ def _offered(ledger, claims, record, claim, records, owners, choose_owner, now, 
     picked = any(r.get('type') == 'pickup' and _same(r.get('issue'), claim['issue'])
                  and _same(r.get('revision'), claim['revision']) and r.get('owner') == claim['owner']
                  and r.get('token') == claim['token'] for r in records)
-    if picked:
+    if picked and claim['owner'] in owners \
+            and choose_owner(record, [claim['owner']]) == claim['owner']:
         _dispatch(ledger, claims, record, claim, *ctx, result)
         return
     if now - datetime.fromisoformat(claim['updated_at']) < pickup_timeout:
         return
     available = [o for o in owners if o != claim['owner']]
     target = choose_owner(record, available) if available else None
-    if target is None:
+    if target not in available:
         return
     moved = claims.update(claim['issue'], claim['revision'], token=claim['token'], new_token=True,
+                          expected_status=('offered',), expected_owner=claim['owner'],
                           owner=target, updated_at=now.isoformat())
     if moved is not None:
         ledger.append_event(_event('transfer', moved, now, **{'from': claim['owner'], 'to': target}))
@@ -302,7 +325,7 @@ def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, kn
                 ledger.append_event(_event('offer', offer, now, to=record['owner']))
             continue
         owner = choose_owner(record, list(owners))
-        claim = claims.claim(issue, revision, owner, now) if owner else None
+        claim = claims.claim(issue, revision, owner, now) if owner in owners else None
         if claim is not None:
             _dispatch(ledger, claims, record, claim, *ctx, result)
     return result

@@ -2,7 +2,9 @@
 
 Optional. The scheduler can take approved jobs from an external coordination ledger and write results
 back to it. The feature is **off by default** and does nothing unless `scheduler.ledger.enabled` is `true`.
-It adds no timer or polling: the caller's existing tick calls `scheduler.ledger_tick(...)` once per tick.
+It adds no timer or polling. `scheduler.ledger_tick(...)` performs one intake pass, but no existing
+scheduler tick calls it in this checkout. Connecting that caller remains required for done-check 1;
+the caller is outside this change's allowed paths.
 
 Code: `src/llm_router/ledger_intake.py` (ledger, claims, wake rule) and two thin entry points in
 `src/llm_router/scheduler.py` (`ledger_tick`, `ledger_result`). Tests: `tests/test_ledger_intake_550.py`.
@@ -31,13 +33,24 @@ caller (`key=`) and is never read from policy or stored in the repository.
   `1` and `"1"` match.
 - **Claims.** One durable claim per `issue@revision`, written atomically (lock + fsync + replace) before
   any worker starts, with a monotonically increasing fencing token. Once an issue has an active, running,
-  finished or blocked claim it is not dispatched again, for any revision.
+  finished or blocked claim it is not dispatched again, for any revision. Immediately before launch,
+  `reserve_start` atomically checks owner, token and `claimed|offered` status and persists `starting`.
+  Only the winning reservation invokes the worker callback. `can_start` is advisory and cannot reserve
+  a launch. Concurrent confirmed pickups therefore produce one launch and one start event.
 - **Restart.** Pass `known_jobs` (real job id -> `running|finished|failed`) on the first tick after a
-  restart. In-flight claims with no matching job id become `unknown`, and `unknown` blocks the issue until
-  a person resolves it.
+  restart. In-flight claims, including `starting` reservations, with no matching job id become `unknown`,
+  and `unknown` blocks the issue until a person resolves it. If launch raises or crashes before its job id
+  is saved, the reservation is retained rather than retried because the worker might already be running.
 - **Stale owners.** A record with an assigned `owner` is offered to that owner. Without a `pickup`
   record carrying the current token inside the timeout, it moves to one other available owner with a new
-  token, and a `transfer` event is written. The old owner's token no longer passes `can_start`.
+  token, and a `transfer` event is written. Transfer atomically checks that the old owner/token is still
+  `offered`; it cannot change a launch already reserved as `starting`. A transfer that wins first fences
+  the old pickup out of `reserve_start`, so it cannot launch even if it previously passed `can_start`.
+- **Eligibility.** Selection scores only configured workers in the available-owner list, using the
+  scheduler's existing capability, quota and ineligible-worker rules. With no eligible choice (including
+  a missing worker order), no worker is chosen and no unassigned claim is created. There is no fallback
+  to the first available owner. Assigned pickup rechecks eligibility and availability; transfer also
+  requires an eligible available replacement.
 - **Write-back.** `start` (worker, job id, start time), `completion` (branch, commit, PR, tests),
   `failure` and `blocker` events are appended with stable ids (`kind:issue:revision:token`), so repeats
   are no-ops. Only allow-listed fields are written and every value goes through `security.redact`.
@@ -51,7 +64,8 @@ caller (`key=`) and is never read from policy or stored in the repository.
 ## Requirements questioned or removed
 
 - **New scheduler loop.** Removed. `scheduler.py` only scores workers. The intake runs as one function
-  the existing tick calls, so it adds no timer or daemon.
+  intended for an existing tick, so it adds no timer or daemon. There is no operational tick entry point
+  in the allowed files; wiring intake into the intended caller remains an open scope gap.
 - **New notification channel.** Removed. Escalation reuses `alerts.raise_alert`, and routine results
   stay in the ledger.
 - **Automatic retry of failed jobs.** Questioned and left out. A failed revision is not retried
@@ -61,4 +75,4 @@ caller (`key=`) and is never read from policy or stored in the repository.
 - **Release-on-revoke for running jobs.** Out of scope. A revoke stops dispatch but does not stop a
   worker that has already started.
 - **Live activation.** Not done. No live config was changed, and nothing calls `ledger_tick` until an
-  operator wires it in.
+  integration change wires it into the existing tick and supplies signing material and a launch callback.

@@ -129,8 +129,8 @@ def assign(policy, unit_kind, evidences, now):
 def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=None, evidences=None):
     """Optional ledger intake pass for the caller's existing tick (#550); off unless explicitly enabled.
 
-    `key` is the approval signing material, supplied by the caller and never read from policy. Owners are
-    chosen with `assign` when the policy has a worker order, else the first available owner."""
+    `key` is the approval signing material, supplied by the caller and never read from policy.
+    Owners must be available and eligible under `assign`; no eligible candidate means no dispatch."""
     cfg = (policy.get('scheduler') or {}).get('ledger') or {}
     if cfg.get('enabled') is not True:
         return {'enabled': False}
@@ -143,11 +143,9 @@ def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=No
     def choose_owner(record, available):
         if not available:
             return None
-        if policy.get('worker_order'):
-            pick = assign(policy, record.get('kind', 'code'), evidences or {}, now)['worker']
-            if pick in available:
-                return pick
-        return available[0]
+        eligible_policy = dict(policy, worker_order=[w for w in policy.get('worker_order', [])
+                                                   if w in available])
+        return assign(eligible_policy, record.get('kind', 'code'), evidences or {}, now)['worker']
 
     result = ledger_intake.tick(
         *_ledger_stores(cfg), key=key, approvers=tuple(cfg.get('approvers') or ()), start=start,
