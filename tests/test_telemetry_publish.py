@@ -1,0 +1,252 @@
+"""Offline public snapshot tests; all sensitive-looking data is synthetic."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from llm_router.telemetry_publish import (
+    PublicSnapshotError,
+    generate_launchagent_plist,
+    publish_snapshot,
+    sanitize_metrics_for_public,
+)
+
+
+def sample_metrics():
+    return {
+        "schema_version": "1.0",
+        "generated_at": "2026-12-12T12:00:00Z",
+        "refresh_interval_seconds": 300,
+        "optimization_score": {
+            "score": 80, "grade": "B",
+            "factors": {"utilization_balance": 80, "waste_avoidance": 90,
+                        "gate_throughput": 70},
+        },
+        "workers": [{"id": "codex", "label": "Codex", "used_pct": 20.0,
+                     "remaining_pct": 80.0, "burn_rate_pct_per_hour": None,
+                     "reset_at": None, "seconds_to_reset": None,
+                     "status": "idle", "active_jobs": 0}],
+        "resets": {"utilized_pct_avg": 80.0, "wasted_pct_avg": 20.0,
+                   "completed_windows": 1,
+                   "history": [{"window_end": "2026-12-12T10:00:00Z",
+                                "worker": "codex", "utilized_pct": 80.0,
+                                "wasted_pct": 20.0}]},
+        "repo_allocation": [
+            {"repo": "example/public", "visibility": "public", "share_pct": 40.0,
+             "jobs_count": 4, "by_worker": {"codex": 40.0}},
+            {"repo": "hidden/cedar", "visibility": "private", "share_pct": 35.0,
+             "jobs_count": 3, "by_worker": {"codex": 25.0, "claude": 10.0}},
+            {"repo": "hidden/birch", "visibility": "private", "share_pct": 25.0,
+             "jobs_count": 2, "by_worker": {"claude": 25.0}},
+        ],
+        "flow": {"prs_merged_7d": 2, "prs_open_waiting_ci": 1,
+                 "prs_open_waiting_review": 0, "zero_skip_pass_rate_pct": None,
+                 "wip_active_jobs": 0},
+        "backlog": {"ready_issues_count": 4, "ideas_backlog_count": 9,
+                    "estimated_runway_days": 2.5, "health": "healthy"},
+    }
+
+
+class SanitizerTests(unittest.TestCase):
+    def test_private_aggregation_and_canonical_allowlist(self):
+        metrics = sample_metrics()
+        private_term = "synthetic-" + "confidential"
+        metrics["ideas"] = [{"title": private_term}]
+        metrics["backlog"]["titles"] = [private_term]
+        metrics["workers"][0]["path"] = "/Users/synthetic/work"
+        metrics["repo_allocation"][1].update(
+            issue_title=private_term, branch="feature/hidden", email="fake@example.test")
+        before = copy.deepcopy(metrics)
+        result = sanitize_metrics_for_public(metrics)
+        self.assertEqual(result["repo_allocation"], [metrics["repo_allocation"][0], {
+            "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
+            "jobs_count": 5, "by_worker": {"codex": 25.0, "claude": 35.0},
+        }])
+        self.assertEqual(result["backlog"], sample_metrics()["backlog"])
+        self.assertEqual(set(result), set(sample_metrics()))
+        serialized = json.dumps(result)
+        for value in (private_term, "hidden/", "feature/hidden", "fake@", "/Users/"):
+            self.assertNotIn(value, serialized)
+        self.assertEqual(metrics, before)
+
+    def test_configurable_bucket_and_no_private_repos(self):
+        metrics = sample_metrics()
+        result = sanitize_metrics_for_public(metrics, private_repo_label="Private Work")
+        self.assertEqual(result["repo_allocation"][-1]["repo"], "Private Work")
+        metrics["repo_allocation"] = metrics["repo_allocation"][:1]
+        self.assertEqual(sanitize_metrics_for_public(metrics), metrics)
+
+    def test_rejects_invalid_schema_and_unsafe_text_without_echo(self):
+        for field, value in (("schema_version", "2.0"), ("generated_at", "fake@example.test"),
+                             ("refresh_interval_seconds", 60)):
+            with self.subTest(field=field):
+                metrics = sample_metrics()
+                metrics[field] = value
+                with self.assertRaises(PublicSnapshotError):
+                    sanitize_metrics_for_public(metrics)
+        for value in ("/Users/synthetic", "fake@example.test", "feature/hidden", "bad\nlabel"):
+            metrics = sample_metrics()
+            metrics["workers"][0]["label"] = value
+            with self.assertRaises(PublicSnapshotError) as caught:
+                sanitize_metrics_for_public(metrics)
+            self.assertNotIn(value, str(caught.exception))
+        metrics = sample_metrics()
+        metrics["repo_allocation"][1]["visibility"] = "unknown"
+        with self.assertRaises(PublicSnapshotError):
+            sanitize_metrics_for_public(metrics)
+
+    def test_rejects_nonfinite_boolean_negative_and_non_numeric_counts(self):
+        for value in (float("nan"), float("inf"), True, -1, "title"):
+            metrics = sample_metrics()
+            metrics["backlog"]["ideas_backlog_count"] = value
+            with self.subTest(value=value), self.assertRaises(PublicSnapshotError):
+                sanitize_metrics_for_public(metrics)
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.terms = self.root / "private_terms.txt"
+        self.terms.write_text("# Synthetic terms only\n", encoding="utf-8")
+        self.output = self.root / "site"
+
+    def publish(self, metrics=None, **kwargs):
+        return publish_snapshot(sample_metrics() if metrics is None else metrics,
+                                self.output, private_terms_path=self.terms, **kwargs)
+
+    def test_atomic_write_same_directory_and_preserve_dashboard(self):
+        self.output.mkdir()
+        dashboard = self.output / "index.html"
+        dashboard.write_text("dashboard", encoding="utf-8")
+        destination = self.output / "metrics.json"
+        destination.write_text("last good", encoding="utf-8")
+        replace = os.replace
+        observed = []
+
+        def checked_replace(source, target):
+            self.assertEqual(Path(source).parent, self.output)
+            self.assertEqual(Path(target), destination)
+            self.assertEqual(destination.read_text(), "last good")
+            observed.append(json.loads(Path(source).read_text()))
+            replace(source, target)
+
+        with patch("llm_router.telemetry_publish.os.replace", side_effect=checked_replace):
+            self.assertEqual(self.publish(), destination)
+        self.assertEqual(json.loads(destination.read_text()), observed[0])
+        self.assertEqual(dashboard.read_text(), "dashboard")
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["index.html", "metrics.json"])
+
+    def test_secret_and_private_term_refusal_preserves_previous_file(self):
+        private_term = "synthetic-" + "restricted"
+        self.terms.write_text(private_term, encoding="utf-8")
+        fake_vendor_value = "sk-" + "a" * 24
+        label = "VENDOR_" + "CREDENTIAL"
+        val = "synthetic" + "value"
+        fake_env_line = f"{label}{chr(61)}{val}"
+        config_label = "client_" + "secret"
+        fake_config_line = f'{config_label}{chr(61)}"{val}"'
+        destination = self.publish()
+        good = destination.read_bytes()
+        for value in (fake_vendor_value, fake_env_line, fake_config_line, private_term.upper()):
+            with self.subTest(case=value[:2]):
+                metrics = sample_metrics()
+                metrics["workers"][0]["label"] = value
+                with self.assertRaises(PublicSnapshotError) as caught:
+                    self.publish(metrics)
+                self.assertNotIn(value, str(caught.exception))
+                self.assertEqual(destination.read_bytes(), good)
+                self.assertEqual(list(self.output.iterdir()), [destination])
+
+    def test_scans_strings_after_json_escaping_and_private_identifiers(self):
+        destination = self.publish()
+        good = destination.read_bytes()
+        for value in ("hidden/cedar", "hidden", "cedar"):
+            metrics = sample_metrics()
+            metrics["workers"][0]["label"] = value
+            with self.assertRaises(PublicSnapshotError):
+                self.publish(metrics)
+            self.assertEqual(destination.read_bytes(), good)
+        config_label = "client_" + "secret"
+        fake_value = "madeup" + "value"
+        self.terms.write_text('never"public', encoding="utf-8")
+        for label in (f'{config_label}{chr(61)}"{fake_value}"', 'never"public'):
+            metrics = sample_metrics()
+            metrics["workers"][0]["label"] = label
+            with self.assertRaises(PublicSnapshotError):
+                self.publish(metrics)
+
+    def test_missing_terms_and_scanner_errors_fail_closed_before_writing(self):
+        self.terms.unlink()
+        with self.assertRaises(PublicSnapshotError):
+            self.publish()
+        self.assertFalse(self.output.exists())
+        self.terms.write_text("", encoding="utf-8")
+        with patch("llm_router.telemetry_publish.security.scan_text", side_effect=OSError("synthetic")):
+            with self.assertRaises(PublicSnapshotError):
+                self.publish()
+        self.assertFalse(self.output.exists())
+
+    def test_replace_failure_preserves_good_file_and_cleans_temp(self):
+        destination = self.publish()
+        good = destination.read_bytes()
+        with patch("llm_router.telemetry_publish.os.replace", side_effect=OSError("synthetic")):
+            with self.assertRaises(PublicSnapshotError):
+                self.publish()
+        self.assertEqual(destination.read_bytes(), good)
+        self.assertEqual(list(self.output.iterdir()), [destination])
+
+    def test_cli_success_and_nonzero_refusal_without_sensitive_output(self):
+        source = self.root / "input.json"
+        source.write_text(json.dumps(sample_metrics()), encoding="utf-8")
+        command = [sys.executable, "-m", "llm_router.telemetry_publish", "publish",
+                   "--input", str(source), "--output-dir", str(self.output),
+                   "--private-terms", str(self.terms)]
+        good = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        before = (self.output / "metrics.json").read_bytes()
+        private_term = "synthetic-" + "restricted"
+        self.terms.write_text(private_term, encoding="utf-8")
+        metrics = sample_metrics()
+        metrics["workers"][0]["label"] = private_term
+        source.write_text(json.dumps(metrics), encoding="utf-8")
+        bad = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertNotIn(private_term, bad.stdout + bad.stderr)
+        self.assertEqual((self.output / "metrics.json").read_bytes(), before)
+
+
+class LaunchAgentTests(unittest.TestCase):
+    def test_plist_is_parseable_and_schedules_every_five_minutes(self):
+        content = generate_launchagent_plist(
+            python_path="/opt/dlr env/bin/python", input_path="/opt/dlr/input.json",
+            output_dir="/opt/site & dashboard", private_terms_path="/opt/dlr/private_terms.txt",
+            working_directory="/opt/dlr", label="org.example.dlr.snapshot")
+        plist = plistlib.loads(content)
+        self.assertEqual(plist["StartInterval"], 300)
+        self.assertTrue(plist["RunAtLoad"])
+        self.assertEqual(plist["Label"], "org.example.dlr.snapshot")
+        self.assertEqual(plist["WorkingDirectory"], "/opt/dlr")
+        self.assertEqual(plist["ProgramArguments"], [
+            "/opt/dlr env/bin/python", "-m", "llm_router.telemetry_publish", "publish",
+            "--input", "/opt/dlr/input.json", "--output-dir", "/opt/site & dashboard",
+            "--private-terms", "/opt/dlr/private_terms.txt"])
+        self.assertNotIn("EnvironmentVariables", plist)
+
+    def test_plist_requires_absolute_paths(self):
+        with self.assertRaises(PublicSnapshotError):
+            generate_launchagent_plist(python_path="python", input_path="input.json",
+                                      output_dir="site", private_terms_path="private_terms.txt",
+                                      working_directory=".")
+
+
+if __name__ == "__main__":
+    unittest.main()
