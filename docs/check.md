@@ -124,6 +124,37 @@ For a pull request, check out the history needed to compare with its base.
     llm-router check --repo "$GITHUB_WORKSPACE" --base "$base" --json
 ```
 
+## PR and nightly CI split
+
+Related: #542. This repository's own workflows run a fast gate on pull requests and the full
+matrix on push to `main`, on a nightly schedule (`cron: '17 3 * * *'`, UTC), and on manual
+`workflow_dispatch`. Each workflow keeps the #539 per-PR `concurrency` group, so a new push to a
+PR cancels only that PR's older run, while runs on `main` and scheduled runs are never cancelled.
+
+| Workflow / job | Pull request | Push to `main`, nightly, `workflow_dispatch` |
+| --- | --- | --- |
+| CI / `test` (complete suite, zero skips, `DLR-SUITE` count for the exact head) | `test (ubuntu-latest, 3.11)`, `test (ubuntu-latest, 3.13)`, `test (macos-latest, 3.12)` | `test (<os>, <python>)` for ubuntu-latest and macos-latest × 3.10, 3.11, 3.12, 3.13 |
+| CI / `dlr-check` | runs | runs |
+| CI / `leak-scan` (history scan, home-directory paths) | runs | runs |
+| Gate Ubuntu / `gate` | `gate (3.10)`, `gate (3.12)` | `gate (3.10)` to `gate (3.13)` |
+| Hermetic Git config / `ambient-git-config` | runs | runs |
+| Zero-account quickstart / `quickstart` | ubuntu-latest and macos-latest | ubuntu-latest and macos-latest |
+| Wheel install / `wheel` | ubuntu-latest and macos-latest | ubuntu-latest and macos-latest |
+
+Check names that no longer run on pull requests: `test (ubuntu-latest, 3.10)`,
+`test (ubuntu-latest, 3.12)`, `test (macos-latest, 3.10)`, `test (macos-latest, 3.11)`,
+`test (macos-latest, 3.13)`, `gate (3.11)` and `gate (3.13)`. Zero-account quickstart no longer runs
+on push to a non-`main` branch; the same `quickstart (...)` checks still run on the pull request.
+No check is renamed, and every check that runs on a pull request must still pass with zero skips.
+Every PR still runs the complete suite on Ubuntu with every Python version from 3.10 to 3.13
+(between `test` and `gate`), and once on macOS.
+
+Branch protection rules and the router's `required_checks` setting were not changed.
+The human maintainer must review the required checks and make sure they name only checks that
+still run on pull requests, such as `test (ubuntu-latest, 3.11)`, `dlr-check` and `leak-scan`. If a required check names a job
+dropped from PRs, that check never reports on a PR, and merge stays blocked until the setting is
+updated.
+
 ## Git pre-push hook
 
 Install this script as the executable `pre-push` in your Git hooks directory.

@@ -1,8 +1,17 @@
 name: Zero-account quickstart
 
+# #542: push is limited to main so a PR branch no longer runs this twice (push + pull_request).
 on:
   push:
+    branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
