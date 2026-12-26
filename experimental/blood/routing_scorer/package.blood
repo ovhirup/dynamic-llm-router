@@ -1,0 +1,5 @@
+Package {
+    name: "routing_scorer"
+    entry: "routing_scorer.main"
+    caps: [.Stdio]
+}

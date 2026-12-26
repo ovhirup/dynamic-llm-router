@@ -1,0 +1,82 @@
+namespace routing_scorer
+
+priv fn sample(name: str, cap: f64) -> Worker {
+    Worker {
+        name: name.clone(), capability: cap, unmetered: false, available: true,
+        limit: 80.0, used: 40.0, weekly_known: false, weekly_used: 0.0,
+        week_fraction_left: 0.0, has_deadline: false, deadline: 0.0
+    }
+}
+
+test "capability clamps both ends" {
+    assert capability(-0.1) == 0.0
+    assert capability(0.0) == 0.0
+    assert capability(0.5) == 0.5
+    assert capability(1.0) == 1.0
+    assert capability(1.1) == 1.0
+}
+
+test "headroom guards division and clamps" {
+    assert headroom(false, true, 0.0, 0.0) == 0.0
+    assert headroom(false, true, -1.0, 0.0) == 0.0
+    assert headroom(false, false, 80.0, 0.0) == 0.0
+    assert headroom(false, true, 80.0, 90.0) == 0.0
+    assert headroom(false, true, 80.0, -10.0) == 1.0
+    assert headroom(false, true, 80.0, 40.0) == 0.5
+    assert headroom(true, false, 0.0, 100.0) == 1.0
+}
+
+test "pace default and clamp boundaries" {
+    assert pace(false, 20.0, 0.5) == 1.0
+    assert pace(true, 20.0, 0.0) == 1.0
+    assert pace(true, 20.0, -1.0) == 1.0
+    assert pace(true, 20.0, 0.25) == 2.0
+    assert pace(true, 40.0, 0.5) == 1.2
+    assert pace(true, 120.0, 0.5) == 0.0
+    assert pace(true, 0.0, 2.0) == 1.0
+}
+
+test "best score and stable ties beat fallback" {
+    let a = sample("first", 0.5)
+    let b = sample("second", 1.0)
+    let c = sample("third", 1.0)
+    let result = assign(Case { workers: [a, b, c], fallback_allowed: true })
+    assert result.worker == "second"
+    assert result.reason == "best_score"
+    assert result.scores[1].score == 0.5
+}
+
+test "earliest expiry wins then score then order" {
+    let a = sample("later", 1.0)
+    a.has_deadline = true
+    a.deadline = 20.0
+    let b = sample("earlier-low", 0.25)
+    b.has_deadline = true
+    b.deadline = 10.0
+    let c = sample("earlier-high", 0.5)
+    c.has_deadline = true
+    c.deadline = 10.0
+    let d = sample("equal", 0.5)
+    d.has_deadline = true
+    d.deadline = 10.0
+    let result = assign(Case { workers: [a, b, c, d], fallback_allowed: false })
+    assert result.worker == "earlier-high"
+    assert result.reason == "expiring_allowance"
+}
+
+test "zero score expiry cannot win" {
+    let a = sample("zero", 0.0)
+    a.has_deadline = true
+    a.deadline = 1.0
+    let result = assign(Case { workers: [a], fallback_allowed: true })
+    assert result.worker == "grok-bot"
+    assert result.reason == "no_capable_worker_with_quota"
+    assert result.scores.len() == 1
+}
+
+test "empty or zero pools with no fallback" {
+    let empty = assign(Case { workers: [], fallback_allowed: false })
+    assert empty.worker == ""
+    let zero = assign(Case { workers: [sample("zero", 0.0)], fallback_allowed: false })
+    assert zero.worker == ""
+}

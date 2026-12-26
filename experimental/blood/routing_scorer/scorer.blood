@@ -1,0 +1,96 @@
+namespace routing_scorer
+
+// Policy, evidence validation and clocks are resolved by the Python adapter.
+@derive(std.Json)
+pub struct Worker {
+    pub name: str
+    pub capability: f64
+    pub unmetered: bool
+    pub available: bool
+    pub limit: f64
+    pub used: f64
+    pub weekly_known: bool
+    pub weekly_used: f64
+    pub week_fraction_left: f64
+    pub has_deadline: bool
+    pub deadline: f64
+}
+
+@derive(std.Json)
+pub struct Case {
+    pub workers: Vec<Worker>
+    pub fallback_allowed: bool
+}
+
+@derive(std.Json)
+pub struct Row {
+    pub worker: str
+    pub capability: f64
+    pub headroom: f64
+    pub pace: f64
+    pub score: f64
+}
+
+@derive(std.Json)
+pub struct Assignment {
+    // Empty means Python None; fallback is not part of scores.
+    pub worker: str
+    pub reason: str
+    pub scores: Vec<Row>
+}
+
+pub fn capability(value: f64) -> f64 {
+    std.num.clamp(value, 0.0, 1.0)
+}
+
+priv fn headroom(unmetered: bool, available: bool, limit: f64, used: f64) -> f64 {
+    if unmetered { return 1.0 }
+    if !available || limit <= 0.0 { return 0.0 }
+    std.num.clamp((limit - used) / limit, 0.0, 1.0)
+}
+
+pub fn pace(known: bool, used: f64, fraction: f64) -> f64 {
+    let left = std.num.clamp(fraction, 0.0, 1.0)
+    if !known || left == 0.0 { return 1.0 }
+    std.num.clamp((100.0 - used) / (100.0 * left), 0.0, 2.0)
+}
+
+pub fn assign(input: Case) -> Assignment {
+    let rows: Vec<Row> = []
+    let best: str = ""
+    let best_score: f64 = 0.0
+    let expiring: str = ""
+    let earliest: f64 = 0.0
+    let expiring_score: f64 = 0.0
+    for worker in input.workers {
+        let cap = capability(worker.capability)
+        let room = headroom(worker.unmetered, worker.available, worker.limit, worker.used)
+        let speed = pace(worker.weekly_known, worker.weekly_used, worker.week_fraction_left)
+        let score = cap * room * speed
+        rows.push(Row { worker: worker.name.clone(), capability: cap, headroom: room, pace: speed, score })
+        // Strict comparisons preserve input order for exact ties.
+        if score > best_score {
+            best = worker.name.clone()
+            best_score = score
+        }
+        if score > 0.0 && worker.has_deadline {
+            if expiring.is_empty() || worker.deadline < earliest ||
+                (worker.deadline == earliest && score > expiring_score) {
+                expiring = worker.name.clone()
+                earliest = worker.deadline
+                expiring_score = score
+            }
+        }
+    }
+    if !expiring.is_empty() {
+        return Assignment { worker: expiring, reason: "expiring_allowance", scores: rows }
+    }
+    if best_score > 0.0 {
+        return Assignment { worker: best, reason: "best_score", scores: rows }
+    }
+    Assignment {
+        worker: if input.fallback_allowed { "grok-bot" } else { "" }
+        reason: "no_capable_worker_with_quota"
+        scores: rows
+    }
+}

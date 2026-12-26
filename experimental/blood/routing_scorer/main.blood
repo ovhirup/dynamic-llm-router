@@ -1,0 +1,11 @@
+namespace routing_scorer
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let cases = std.json.decode<Vec<Case>>(text)?
+        let results: Vec<Assignment> = []
+        for input in cases { results.push(assign(input)) }
+        std.sys.Stdio.write_out(std.json.encode(results))?
+    }
+}
