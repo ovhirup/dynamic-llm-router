@@ -206,6 +206,7 @@ def execute_rerun(plan, state, now=None, runner=None):
     runner = runner or _default_runner
     records = list(plan.get('records') or [])
     codes = []
+    accepted = 0
     for job in plan['jobs']:
         if job.get('run_id') and job.get('job_id'):
             argv = ['gh', 'run', 'rerun', str(job['run_id']), '--job', str(job['job_id'])]
@@ -213,12 +214,61 @@ def execute_rerun(plan, state, now=None, runner=None):
             argv = ['gh', 'run', 'rerun', str(job['run_id']), '--failed']
         else:
             continue
-        codes.append(runner(argv))
-    record_rerun(state, plan['head_sha'], now=now)
-    records.append(_record('ci_rerun_requested', plan['pr'], plan['head_sha'], now,
-                           attempt=plan['attempt'], infra=plan['infra'],
-                           jobs=[j['name'] for j in plan['jobs']], exit_codes=codes))
+        code = runner(argv)
+        codes.append(code)
+        if code == 0:
+            accepted += 1
+    if accepted:
+        record_rerun(state, plan['head_sha'], now=now)
+        records.append(_record('ci_rerun_requested', plan['pr'], plan['head_sha'], now,
+                               attempt=plan['attempt'], infra=plan['infra'],
+                               jobs=[j['name'] for j in plan['jobs']], exit_codes=codes))
     return records
+
+
+def checks_from_gh(rows):
+    """Adapt ``gh pr checks --json`` rows for :func:`classify_head`."""
+    out = []
+    for raw in rows or []:
+        bucket = (raw.get('bucket') or '').lower()
+        state = (raw.get('state') or '').upper()
+        conclusion, status = None, 'completed'
+        if bucket == 'cancel' or state == 'CANCELLED':
+            conclusion = 'cancelled'
+        elif bucket in ('pass',) or state in ('SUCCESS', 'NEUTRAL'):
+            conclusion = 'success'
+        elif bucket == 'skipping' or state == 'SKIPPED':
+            conclusion = 'skipped'
+        elif bucket == 'fail' or state in ('FAILURE', 'ERROR', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'):
+            conclusion = 'failure'
+        else:
+            status = 'in_progress'
+        entry = dict(raw)
+        if entry.get('databaseId') is not None and entry.get('id') is None:
+            entry['id'] = entry['databaseId']
+        entry.update(conclusion=conclusion, status=status, html_url=raw.get('link'))
+        out.append(entry)
+    return out
+
+
+def tick_recovery(pr_number, head_sha, checks, state, now=None, *, runner=None, log_path=None,
+                  pr_meta=None, idle_minutes=DEFAULT_IDLE_MINUTES):
+    """Plan reruns and idle-gate wakeups for one poll; persist ``state`` and append records when configured."""
+    now = now or datetime.now(timezone.utc)
+    plan = plan_rerun(pr_number, head_sha, checks, state, now=now)
+    if plan.get('action') == ACTION_RERUN:
+        records = execute_rerun(plan, state, now=now, runner=runner)
+    else:
+        records = list(plan.get('records') or [])
+    wake = None
+    if pr_meta is not None:
+        wake = watchdog_check({**pr_meta, 'number': pr_number, 'head_sha': head_sha}, checks,
+                              now=now, idle_minutes=idle_minutes)
+        if wake:
+            records.append(wake)
+    if records and log_path:
+        emit(records, log_path)
+    return {'plan': plan, 'wake': wake, 'records': records}
 
 
 def load_state(path):

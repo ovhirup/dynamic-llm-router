@@ -100,6 +100,8 @@ class GateTests(unittest.TestCase):
         gh.chmod(0o755)
         policy['pr_gate'] = {'approvals_file': str(base / 'approvals.jsonl'), 'gate_dir': str(base / 'gate'),
                              'reviews_dir': str(base / 'reviews'), 'gh_bin': str(gh), 'approval_ttl_hours': 24,
+                             'recovery_log': str(base / 'ci_recovery.jsonl'),
+                             'recovery_state': str(base / 'ci_recovery_reruns.json'),
                              'ci': {'initial_poll_seconds': 30, 'max_poll_seconds': 120, 'timeout_minutes': 10,
                                     'missing_grace_minutes': 5}}
         self.policy = policy
@@ -458,6 +460,45 @@ class GateTests(unittest.TestCase):
         self.assertEqual(pg.ci(JOB, policy=self.policy, now=NOW)['suggested_action'], pg.NO_CHECKS_YET)
         self.respond('pr view', {'stderr': 'HTTP 502', 'rc': 1})
         self.assertEqual(pg.ci(JOB, policy=self.policy, now=NOW)['status'], 'error')
+
+    def test_ci_recovery_reruns_cancelled_checks(self):
+        self.pushed()
+        rows = []
+        for name in REQUIRED:
+            row = {'name': name, 'bucket': 'pass', 'state': 'SUCCESS', 'workflow': '', 'run_id': 900}
+            if name == REQUIRED[0]:
+                row.update(bucket='cancel', state='CANCELLED', run_id=555, id=77,
+                           link='https://github.com/example/proj/actions/runs/555/job/77')
+            rows.append(row)
+        cancelled = checks({n: 'cancel' if n == REQUIRED[0] else 'pass' for n in REQUIRED})
+        cancelled['stdout'] = json.dumps(rows)
+        passing = all_pass()
+        self.respond('pr checks', [cancelled, passing])
+        self.respond('pr view', [self.view(), self.view()])
+        result = pg.ci(JOB, watch=True, policy=self.policy, now=NOW,
+                       sleep=lambda s: None, clock=lambda: 0.0)
+        self.assertEqual(result['status'], 'passed')
+        reruns = [c for c in self.calls() if c[:3] == ['run', 'rerun', '555']]
+        self.assertEqual(reruns, [['run', 'rerun', '555', '--job', '77']])
+
+    def test_ci_recovery_watchdog_when_green_and_idle(self):
+        self.pushed()
+        gate = pg.load_gate(self.policy, JOB)
+        idle_at = (NOW - timedelta(hours=1)).astimezone(ZoneInfo('UTC')).isoformat()
+        gate['pr']['at'] = idle_at
+        gate['review']['at'] = idle_at
+        pg.save_gate(self.policy, JOB, gate)
+        self.respond('pr view', {'stdout': json.dumps({
+            'headRefOid': self.head, 'state': 'OPEN', 'isDraft': True,
+            'url': 'https://github.com/example/proj/pull/7', 'baseRefName': 'main',
+            'author': {'login': 'codex'},
+        })})
+        self.respond('pr checks', all_pass())
+        pg.ci(JOB, policy=self.policy, now=NOW, sleep=self.fail)
+        log_path = Path(self.policy['pr_gate']['recovery_log'])
+        self.assertIn('pr_watchdog_wake', log_path.read_text())
+        gate = pg.load_gate(self.policy, JOB)
+        self.assertEqual(gate['recovery']['enqueue'], 'non_author_review')
 
     def fail(self, *_):
         raise AssertionError('should not sleep')

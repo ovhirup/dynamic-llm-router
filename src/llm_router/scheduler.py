@@ -124,3 +124,11 @@ def assign(policy, unit_kind, evidences, now):
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
+
+
+def ci_recovery_storage(policy):
+    """Filesystem paths for CI recovery rerun history and structured logs (#539)."""
+    return {
+        'state': config.policy_path(policy, 'pr_gate', 'recovery_state', 'state/ci_recovery_reruns.json'),
+        'log': config.policy_path(policy, 'pr_gate', 'recovery_log', 'logs/ci_recovery.jsonl'),
+    }

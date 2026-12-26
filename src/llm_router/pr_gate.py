@@ -5,7 +5,7 @@ merges without a matching, unexpired approval for the exact head SHA and action;
 invalidates it. Never force-pushes, never pushes the base branch, never uses gh --admin or --auto,
 never deletes branches, never closes/reopens PRs (that is only ever suggested).
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
@@ -16,7 +16,7 @@ import stat
 import subprocess
 import time
 
-from . import alerts, approval_audit, config, security
+from . import alerts, approval_audit, ci_recovery, config, scheduler, security
 from . import task_dispatch as td
 ACTIONS = ('push', 'merge')
 MERGE_METHODS = ('merge', 'squash', 'rebase')
@@ -663,12 +663,12 @@ def evaluate_checks(checks, required):
 
 def poll_ci(policy, job, settings, pr_number):
     view = _gh(policy, settings, job['repo'], 'pr', 'view', str(pr_number), '--json',
-               'headRefOid,state,isDraft,url,baseRefName')
+               'headRefOid,state,isDraft,url,baseRefName,author')
     info = _json(view, None) if view.returncode == 0 else None
     if not isinstance(info, dict):
         return {'status': 'error', 'error': 'gh pr view failed: ' + _err(view)}
     checks = _gh(policy, settings, job['repo'], 'pr', 'checks', str(pr_number), '--json',
-                 'name,state,bucket,workflow,link,completedAt')
+                 'name,state,bucket,workflow,link,completedAt,run_id,databaseId')
     data = _json(checks, None)
     if data is None:
         if 'no checks reported' in (checks.stderr + checks.stdout).lower():
@@ -677,10 +677,70 @@ def poll_ci(policy, job, settings, pr_number):
             return {'status': 'error', 'error': 'gh pr checks failed: ' + _err(checks), 'sha': info.get('headRefOid')}
     result = evaluate_checks(data, settings.get('required_checks'))
     result.update({'sha': info.get('headRefOid'), 'pr_state': info.get('state'), 'is_draft': info.get('isDraft'),
-                   'pr': pr_number, 'url': info.get('url')})
+                   'pr': pr_number, 'url': info.get('url'), 'raw_checks': data, 'pr_info': info})
     if info.get('state') != 'OPEN':
         result['status'] = 'closed' if info.get('state') == 'CLOSED' else result['status']
     return result
+
+
+def _gate_last_activity(gate, head_sha):
+    stamps = []
+    review = gate.get('review') or {}
+    if review.get('sha') == head_sha and review.get('at'):
+        stamps.append(review['at'])
+    ci = gate.get('ci') or {}
+    if ci.get('sha') in (None, head_sha) and ci.get('at'):
+        stamps.append(ci['at'])
+    pr = gate.get('pr') or {}
+    if pr.get('pushed_sha') == head_sha and pr.get('at'):
+        stamps.append(pr['at'])
+    recovery = gate.get('recovery') or {}
+    if recovery.get('head_sha') == head_sha and recovery.get('last_watchdog_at'):
+        stamps.append(recovery['last_watchdog_at'])
+    parsed = [ci_recovery._parse_time(value) for value in stamps]
+    parsed = [value for value in parsed if value is not None]
+    if not parsed:
+        return None
+    return max(parsed).isoformat()
+
+
+def _recovery_pr_meta(gate, info, head_sha):
+    author = ((info or {}).get('author') or {}).get('login') or ''
+    ci = gate.get('ci') or {}
+    review_done = ci.get('status') == 'passed' and ci.get('sha') == head_sha
+    return {
+        'author': author,
+        'state': info.get('state') if isinstance(info, dict) else 'OPEN',
+        'review_done': review_done,
+        'gate_last_activity': _gate_last_activity(gate, head_sha),
+    }
+
+
+def _rerun_runner(policy, settings, repo):
+    def run(argv):
+        return _gh(policy, settings, repo, *argv[1:]).returncode
+    return run
+
+
+def _run_ci_recovery(policy, job, settings, job_id, gate, pr_number, raw_checks, info, head_sha, now):
+    """Cancelled-check reruns and idle review wakeups for one CI poll."""
+    paths = scheduler.ci_recovery_storage(policy)
+    state = ci_recovery.load_state(paths['state'])
+    recovery_checks = ci_recovery.checks_from_gh(raw_checks)
+    meta = _recovery_pr_meta(gate, info, head_sha)
+    outcome = ci_recovery.tick_recovery(
+        pr_number, head_sha, recovery_checks, state,
+        now=now_local(now, policy).astimezone(timezone.utc),
+        runner=_rerun_runner(policy, settings, job['repo']),
+        log_path=paths['log'],
+        pr_meta=meta,
+    )
+    if outcome.get('wake'):
+        stamp = now_local(now).isoformat(timespec='seconds')
+        gate['recovery'] = {'head_sha': head_sha, 'last_watchdog_at': stamp,
+                             'enqueue': outcome['wake'].get('enqueue')}
+    ci_recovery.save_state(paths['state'], state)
+    return outcome
 
 
 def _record_ci(policy, job_id, result, now):
@@ -710,7 +770,20 @@ def ci(job_id, watch=False, timeout_minutes=None, policy=None, now=None, sleep=t
         result = poll_ci(policy, job, settings, number)
         polls += 1
         _record_ci(policy, job_id, result, now)
-        terminal = result['status'] in TERMINAL_CI
+        gate = load_gate(policy, job_id)
+        recovery_class = None
+        if result.get('status') != 'error' and result.get('pr_state') == 'OPEN' and result.get('sha'):
+            recovery = _run_ci_recovery(policy, job, settings, job_id, gate, number,
+                                        result.get('raw_checks') or [], result.get('pr_info') or {},
+                                        result['sha'], now)
+            if recovery.get('wake'):
+                save_gate(policy, job_id, gate)
+            recovery_class = ci_recovery.classify_head(
+                ci_recovery.checks_from_gh(result.get('raw_checks') or []))['state']
+        if recovery_class == ci_recovery.STATE_CANCELLED_ONLY:
+            terminal = False
+        else:
+            terminal = result['status'] in TERMINAL_CI
         if result['status'] == 'missing':
             missing_since = clock() if missing_since is None else missing_since
             terminal = clock() - missing_since >= grace
