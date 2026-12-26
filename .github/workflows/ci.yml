@@ -8,6 +8,13 @@ on:
 permissions:
   contents: read
 
+# Related: #539. One group per workflow and PR ref: a newer commit on the same
+# PR cancels its older run, other PRs never share a group, and push runs (main)
+# get a per-commit group so they are never cancelled or replaced.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
