@@ -97,10 +97,11 @@ def pool(policy):
             if w != FALLBACK and w not in ineligible and not config.blocked_worker(policy, w)]
 
 
-def assign(policy, unit_kind, evidences, now):
+def assign(policy, unit_kind, evidences, now, *, candidates=None, allow_fallback=True):
     """Return {'worker', 'reason', 'scores'} for one unit; evidences maps worker -> evidence or None."""
     scores, deadlines = {}, {}
-    for worker in pool(policy):
+    workers = list(candidates) if candidates is not None else pool(policy)
+    for worker in workers:
         evidence = evidences.get(worker)
         cap, room = capability(policy, worker, unit_kind), headroom(policy, worker, evidence, now)
         scores[worker] = {'capability': cap, 'headroom': room, 'pace': pace(evidence, now),
@@ -120,7 +121,7 @@ def assign(policy, unit_kind, evidences, now):
             return {'worker': best, 'reason': 'expiring_allowance', 'scores': scores}
         best = max(ranked, key=lambda w: scores[w]['score'])  # ties keep worker_order
         return {'worker': best, 'reason': 'best_score', 'scores': scores}
-    if FALLBACK in policy['worker_order'] and FALLBACK not in (policy.get('ineligible') or {}) \
+    if allow_fallback and FALLBACK in policy['worker_order'] and FALLBACK not in (policy.get('ineligible') or {}) \
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
@@ -152,8 +153,12 @@ def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=No
 
     def after_start(phase, claim, fields, at):
         if lessons_on and phase == 'start':
-            lessons_jobs.notify_once(ledger, claim, 'started', at,
+            lessons_jobs.notify_once(ledger, claim, 'started', at, to=fields.get('worker'),
                                      worker=fields.get('worker'), job_id=fields.get('job_id'))
+
+    def on_no_reviewer(ledger, record, claim, at):
+        lessons_jobs.notify_once(ledger, claim, 'blocked', at, reason='no_eligible_reviewer',
+                                 to=claim.get('owner'))
 
     def choose_owner(record, available):
         if not available:
@@ -170,7 +175,8 @@ def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=No
         ledger, claims, key=key, approvers=tuple(cfg.get('approvers') or ()), start=start,
         choose_owner=choose_owner, owners=list(owners), now=now, known_jobs=known_jobs,
         pickup_timeout=timeout, choose_reviewer=choose_reviewer, after_start=after_start if lessons_on else None,
-        on_no_worker=lessons_jobs.check_no_worker if lessons_on else None)
+        on_no_worker=lessons_jobs.check_no_worker if lessons_on else None,
+        on_no_reviewer=on_no_reviewer if lessons_on else None)
     result['enabled'] = True
     result['lessons'] = ingest
     return result
@@ -201,5 +207,5 @@ def ledger_result(policy, issue, revision, kind, details, now, escalate=None, to
     if lessons_cfg.get('enabled') is True and event and kind == 'completion':
         from . import lessons_jobs
         claim = claims.get(issue, revision) or {'issue': issue, 'revision': revision, 'token': event.get('token', 0)}
-        lessons_jobs.notify_once(ledger, claim, 'finished', now)
+        lessons_jobs.notify_once(ledger, claim, 'finished', now, to=claim.get('owner'))
     return event

@@ -231,7 +231,7 @@ def _event(kind, claim, now, **fields):
 
 
 def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_start, result, *,
-              choose_reviewer=None, owners=None, after_start=None):
+              choose_reviewer=None, owners=None, after_start=None, on_no_reviewer=None):
     if before_start is not None:
         before_start(record)
     fresh = ledger.read()
@@ -244,6 +244,15 @@ def _dispatch(ledger, claims, record, claim, key, approvers, start, now, before_
     reviewer = None
     if choose_reviewer is not None:
         reviewer = choose_reviewer(current, claim['owner'], list(owners or []))
+        if current.get('lesson_ref') and not reviewer:
+            claims.update(claim['issue'], claim['revision'], token=claim['token'], status='cancelled')
+            result['cancelled'].append(claim['issue'])
+            blocker = _event('blocker', claim, now, reason='no_eligible_reviewer')
+            ledger.append_event(blocker)
+            if on_no_reviewer is not None:
+                on_no_reviewer(ledger, current, claim, now)
+            result['blocked'].append(claim['issue'])
+            return
         current = dict(current)
         if reviewer:
             current['reviewer'] = reviewer
@@ -265,7 +274,7 @@ def _offered(ledger, claims, record, claim, records, owners, choose_owner, now, 
                  and r.get('token') == claim['token'] for r in records)
     if picked:
         _dispatch(ledger, claims, record, claim, *ctx[:5], result, choose_reviewer=ctx[5], owners=owners,
-                  after_start=ctx[6])
+                  after_start=ctx[6], on_no_reviewer=ctx[7])
         return
     if now - datetime.fromisoformat(claim['updated_at']) < pickup_timeout:
         return
@@ -282,7 +291,7 @@ def _offered(ledger, claims, record, claim, records, owners, choose_owner, now, 
 
 def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, known_jobs=None,
          pickup_timeout=PICKUP_TIMEOUT, before_start=None, choose_reviewer=None, after_start=None,
-         on_no_worker=None):
+         on_no_worker=None, on_no_reviewer=None):
     """One intake pass. `start(record, owner, token)` launches a worker and returns its job id.
 
     `known_jobs` maps real job id -> 'running' | 'finished' | 'failed'; pass it after a restart so claims
@@ -292,8 +301,9 @@ def tick(ledger, claims, *, key, approvers, start, choose_owner, owners, now, kn
         claims.reconcile(known_jobs)
     records = ledger.read()
     held = held_issues(records)
-    ctx = (key, approvers, start, now, before_start, choose_reviewer, after_start)
-    dispatch_kw = {'choose_reviewer': choose_reviewer, 'owners': owners, 'after_start': after_start}
+    ctx = (key, approvers, start, now, before_start, choose_reviewer, after_start, on_no_reviewer)
+    dispatch_kw = {'choose_reviewer': choose_reviewer, 'owners': owners, 'after_start': after_start,
+                   'on_no_reviewer': on_no_reviewer}
     for record in _latest_jobs(records):
         issue, revision = record['issue'], record['revision']
         existing = claims.for_issue(issue)

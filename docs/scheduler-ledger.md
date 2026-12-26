@@ -29,10 +29,12 @@ caller (`key=`) and is never read from policy or stored in the repository.
   rules and lesson ids are skipped. `code_change: false` writes nothing. Sensitive or `held` lessons
   follow the same approval and hold rules as ordinary jobs (no auto-approval on sensitive rows). Safe rows
   can be signed like any other job when signing material and approvers are present. Worker assignment
-  reuses `scheduler.assign`; lesson jobs also record a distinct `reviewer` worker on `start`. When no
-  worker is eligible, a `waiting` event is written and, after `pickup_timeout_minutes`, a single
-  `blocker` plus one `notify` with `phase: blocked`. `start` and `completion` each emit one idempotent
-  `notify` event (`phase: started` / `finished`).
+  reuses `scheduler.assign`; lesson jobs also pick a distinct `reviewer` with the same capability and
+  quota checks, never falling back to the first other owner. If no eligible reviewer exists, the job is
+  not started. When no worker is eligible, a `waiting` event is written and, after
+  `pickup_timeout_minutes`, a single `blocker` plus one `notify` with `phase: blocked`. `start` and
+  `completion` each emit one idempotent `notify` event (`phase: started` / `finished`) addressed with
+  `to` so `route` can wake or defer delivery.
 - **Approval.** A job record needs `approval: {owner, revision, sig}` where `sig` is an HMAC-SHA256 over
   a canonical, type-preserving JSON encoding of the whole job record (everything except `approval`)
   plus the approver. The owner must be in `approvers` and the revision must match the record. Changing

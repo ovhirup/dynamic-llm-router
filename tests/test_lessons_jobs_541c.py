@@ -143,6 +143,55 @@ class LessonIngestTests(unittest.TestCase):
         self.assertEqual(phases.count('started'), 1)
         self.assertEqual(phases.count('finished'), 1)
 
+    def test_no_eligible_reviewer_does_not_start_job(self):
+        h = Harness(self)
+        h.ledger.append({'type': 'lesson', 'id': 'L1', 'rule': 'demo-repo: tighten intake',
+                         'code_change': True})
+        policy = h.policy()
+        policy['ineligible'] = {'bot-2': True}
+        h.tick(policy=policy)
+        self.assertEqual(h.started, [])
+        blockers = [e for e in h.ledger.events() if e.get('kind') == 'blocker']
+        self.assertTrue(any(e.get('reason') == 'no_eligible_reviewer' for e in blockers))
+        notifies = [e for e in h.ledger.events() if e.get('kind') == 'notify' and e.get('phase') == 'blocked']
+        self.assertEqual(len(notifies), 1)
+        self.assertEqual(notifies[0].get('reason'), 'no_eligible_reviewer')
+
+    def test_lesson_job_depends_on_holds_dispatch(self):
+        h = Harness(self)
+        h.ledger.append(job('hold-me'))
+        h.ledger.append({'type': 'hold', 'issue': 'hold-me'})
+        h.ledger.append({'type': 'lesson', 'id': 'L1', 'rule': 'demo-repo: wait on parent',
+                         'code_change': True, 'depends_on': ['hold-me']})
+        h.tick()
+        jobs = [r for r in h.ledger.read() if r.get('type') == 'job' and r.get('lesson_ref')]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].get('depends_on'), ['hold-me'])
+        self.assertEqual(h.started, [])
+
+    def test_dedup_uses_rule_fp_not_truncated_redacted_rule(self):
+        h = Harness(self)
+        long_rule = 'demo-repo: ' + ('scope ' * 80)
+        h.ledger.append({'type': 'lesson', 'id': 'L1', 'rule': long_rule, 'code_change': True})
+        h.tick()
+        jobs = [r for r in h.ledger.read() if r.get('type') == 'job' and r.get('lesson_ref')]
+        self.assertEqual(jobs[0].get('rule_fp'), lj.fingerprint(long_rule))
+        self.assertNotEqual(jobs[0].get('rule'), long_rule)
+        h.ledger.append({'type': 'lesson', 'id': 'L2', 'rule': long_rule, 'code_change': True})
+        h.tick()
+        lesson_jobs = [r for r in h.ledger.read() if r.get('type') == 'job' and r.get('lesson_ref')]
+        self.assertEqual(len(lesson_jobs), 1)
+
+    def test_notify_names_recipient_and_routes_deferred(self):
+        h = Harness(self)
+        h.ledger.append({'type': 'lesson', 'id': 'L1', 'rule': 'demo-repo: path notify',
+                         'code_change': True})
+        h.tick()
+        started = next(e for e in h.ledger.events() if e.get('kind') == 'notify' and e.get('phase') == 'started')
+        self.assertEqual(started.get('to'), h.started[0][1])
+        bots = {started['to']: {'instant': False}}
+        self.assertEqual(li.route(started, bots), {'wake': [], 'deferred': [started['to']]})
+
 
 class LessonHelperTests(unittest.TestCase):
     def test_fingerprint_is_stable(self):

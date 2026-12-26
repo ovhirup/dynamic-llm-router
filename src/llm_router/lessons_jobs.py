@@ -39,7 +39,7 @@ def _known_lesson_refs(records):
     for record in records:
         if record.get('type') == 'job' and record.get('lesson_ref'):
             refs.add(str(record['lesson_ref']))
-            fps.add(fingerprint(record.get('rule', '')))
+            fps.add(record.get('rule_fp') or fingerprint(record.get('rule', '')))
     return refs, fps
 
 
@@ -68,8 +68,12 @@ def ingest(ledger, *, key, approvers, now, enabled=True):
         if dup:
             result['skipped'].append(lid)
             continue
+        rule_text = lesson.get('rule') or ''
         job = {'type': 'job', 'issue': issue, 'revision': REVISION, 'kind': 'code',
-               'lesson_ref': lid, 'rule': security.redact((lesson.get('rule') or '')[:200])}
+               'lesson_ref': lid, 'rule_fp': fp, 'rule': security.redact(rule_text[:200])}
+        deps = lesson.get('depends_on')
+        if deps:
+            job['depends_on'] = [str(d) for d in deps]
         if lesson.get('held'):
             job['held'] = True
         elif is_sensitive(lesson.get('rule', ''), lesson):
@@ -89,12 +93,14 @@ def ingest(ledger, *, key, approvers, now, enabled=True):
     return result
 
 
-def notify_once(ledger, claim, phase, now, **fields):
+def notify_once(ledger, claim, phase, now, *, to=None, **fields):
     """Idempotent user-visible notification tied to one job lifecycle phase."""
     base = {'type': 'event', 'channel': 'notify', 'kind': 'notify', 'phase': phase,
             'issue': claim['issue'], 'revision': claim['revision'], 'token': claim['token'],
-            'at': now.isoformat()}
+            'at': now.isoformat(), 'author': 'router'}
     base['id'] = li.event_id(f'notify-{phase}', claim['issue'], claim['revision'], claim['token'])
+    if to:
+        base['to'] = to
     base.update(fields)
     return ledger.append_event(security.redact_obj(base))
 
@@ -106,13 +112,12 @@ def make_choose_reviewer(policy, evidences, now):
         if not record.get('lesson_ref'):
             return None
         from . import scheduler
-        pool = [w for w in owners if w != owner]
-        if not pool:
+        allowed = set(owners or ())
+        candidates = [w for w in scheduler.pool(policy) if w in allowed and w != owner]
+        if not candidates:
             return None
-        pick = scheduler.assign(policy, record.get('kind', 'code'), evidences or {}, now)['worker']
-        if pick in pool:
-            return pick
-        return pool[0]
+        return scheduler.assign(policy, record.get('kind', 'code'), evidences or {}, now,
+                                candidates=candidates, allow_fallback=False)['worker']
     return choose
 
 
@@ -140,5 +145,6 @@ def check_no_worker(ledger, record, now, pickup_timeout):
     blocker = li._event('blocker', claim_stub, now, reason='no_eligible_worker')
     _, created = ledger.append_event(blocker)
     if created:
-        notify_once(ledger, claim_stub, 'blocked', now, reason='no_eligible_worker')
+        notify_once(ledger, claim_stub, 'blocked', now, reason='no_eligible_worker',
+                    to=(record.get('approval') or {}).get('owner'))
     return created
