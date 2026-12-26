@@ -40,6 +40,23 @@ def review_required(worker):
     return worker in REVIEWED_WORKERS or str(worker or '').startswith('aider')
 
 
+def review_authors(job):
+    """All producers, including workers that handed a partial change to another worker."""
+    names = set(job.get('workers') or [])
+    for attempt in job.get('attempts') or []:
+        names.add(attempt.get('worker'))
+        names.update(row.get('worker') for row in attempt.get('runs') or [])
+    return {str(name).strip().casefold() for name in names if name}
+
+
+def require_independent_review(job, head):
+    review = job.get('review') or {}
+    reviewer = str(review.get('reviewer') or '').strip().casefold()
+    if (review.get('status') != 'recorded' or review.get('verdict') != 'approve'
+            or review.get('head') != head or not reviewer or reviewer in review_authors(job)):
+        raise Refused('independent non-author review approval required for the exact head')
+
+
 def _review_artifact_commit(worktree, commit, paths):
     """A verdict-only review job is already the independent review, not another code change.
 
@@ -99,7 +116,7 @@ def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=N
     policy = policy or config.load_policy()
     if verdict not in ('approve', 'reject'):
         raise Refused('verdict must be approve or reject')
-    if not reviewer:
+    if not str(reviewer or '').strip():
         raise Refused('reviewer identity is required')
     if not re.fullmatch(r'[A-Za-z0-9._-]+', job_id or ''):
         raise Refused('invalid job id')
@@ -119,6 +136,12 @@ def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=N
             raise Refused(f'job {job_id} review is {review.get("status")}, not pending')
         if not job.get('commit'):
             raise Refused(f'job {job_id} has no commit to bind the verdict to')
+        if str(reviewer).strip().casefold() in review_authors(job):
+            raise Refused('reviewer must be independent of every author')
+        if job.get('full_suite') == 'github' and (
+                review.get('head') != job['commit'] or
+                _git(job['repo'], 'rev-parse', f'refs/heads/{job["branch"]}').stdout.strip() != job['commit']):
+            raise Refused('review head is stale; regenerate the exact-head review packet')
         review.update(status='recorded', verdict=verdict, reviewer=reviewer,
                       notes=security.redact((notes or '').strip()[-4000:]), head=job['commit'])
         job['review'] = review
@@ -160,12 +183,15 @@ def _stronger_review(summary, worktree, paths, reviewer, policy):
         packet = _job_review_packet(summary, worktree, paths)
         prompt = unit_review.review_prompt(packet)
         prompt_path = unit_review._write_prompt(Path(worktree), prompt)
-        report = unit_review.dispatch_review(packet, prompt, policy, reviewer=reviewer)
+        reviewers = tuple(name for name in unit_review.REVIEWERS if name.casefold() not in review_authors(summary))
+        report = unit_review.dispatch_review(packet, prompt, policy, reviewer=reviewer, reviewers=reviewers)
     except Exception as error:  # an unreviewed change is never treated as approved
         return {'status': 'error', 'reviewer': getattr(reviewer, '__name__', 'reviewer'),
                 'prompt_file': None if prompt_path is None else str(prompt_path),
                 'notes': f'{type(error).__name__}: {security.redact(str(error))[:300]}'}
     review = _job_review_record(report, prompt_path)
+    if summary.get('full_suite') == 'github':
+        review['head'] = summary['commit']
     if review.get('status') == 'pending' and review.get('reviewer') == DEFAULT_REVIEWER:
         review['next'] = (f'record the verdict: jobs --job {summary["job_id"]} '
                           f'--verdict approve|reject --reviewer {DEFAULT_REVIEWER}')
@@ -560,6 +586,65 @@ def detect_test_cmd(worktree, source_repo=None, *, base=None, env=None):
     if kind('Package.swift', 'blob'):
         return 'swift test'
     return None
+
+
+def github_suite_owned(repo, base, settings):
+    """Pinned workflow ownership survives missing runner configuration; never inspect worker edits."""
+    workflow = _git(repo, 'show', f'{base}:.github/workflows/ci.yml')
+    return bool(settings.get('ci_full_suite_workflow') or
+                (workflow.returncode == 0 and 'llm_router.ci_suite_evidence' in workflow.stdout))
+
+
+def _full_suite_command(command):
+    """Reject unscoped Python discovery commands on the CI-owned local path."""
+    lexer = shlex.shlex(command or '', posix=True, punctuation_chars=';&|()\n')
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    segments, words = [], []
+    for word in lexer:
+        if all(char in ';&|()\n' for char in word):
+            segments.append(words)
+            words = []
+        else:
+            words.append(word)
+    segments.append(words)
+    for words in segments:
+        for index, word in enumerate(words):
+            args = words[index + 1:]
+            if word == 'unittest':
+                if 'discover' not in args:
+                    # `python -m unittest [-v]` is default full discovery too.
+                    if not any(not arg.startswith('-') for arg in args):
+                        return True
+                    continue
+                patterns = [arg.split('=', 1)[1] for arg in args if arg.startswith('--pattern=')]
+                for pos, arg in enumerate(args):
+                    if arg in ('-p', '--pattern') and pos + 1 < len(args):
+                        patterns.append(args[pos + 1])
+                if not patterns or any(not re.fullmatch(r'test_[\w.-]+\.py', p) for p in patterns):
+                    return True
+            elif Path(word).name == 'pytest':
+                targets = [arg for arg in args if not arg.startswith('-')]
+                if not targets or any(not target.split('::', 1)[0].endswith('.py') for target in targets):
+                    return True
+    return False
+
+
+def focused_test_cmd(repo, base, scope, source_repo=None):
+    """Choose only named test modules from the declared scope in the trusted base tree.
+
+    No match means the task needs an explicit focused command, never a full-suite fallback.
+    """
+    files = _git(repo, 'ls-tree', '-r', '--name-only', base, '--', 'tests').stdout.splitlines()
+    modules = sorted({path for path in files if path.startswith('tests/test_') and path.endswith('.py')
+                      and scope and not out_of_scope([path], scope)})
+    if not modules or len(modules) == len([p for p in files if p.startswith('tests/test_') and p.endswith('.py')]):
+        return None
+    venv = Path(source_repo or repo) / '.venv' / 'bin' / 'python'
+    python = shlex.quote(str(venv) if venv.is_file() else sys.executable)
+    return ' && '.join(f'PYTHONPATH=src {python} -m unittest discover -t tests -s tests '
+                       f'-p {shlex.quote(Path(path).name)} -v' for path in modules)
 
 
 def run_tests(policy, cwd, command, timeout, log_path, runner=td.run_bounded, *, temp_dir=None):
@@ -1097,6 +1182,19 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
     base_sha = resolve_base(repo, base_ref)
     if not base_sha:
         raise Refused(f'base {base_ref!r} is not a commit')
+    ci_owned = github_suite_owned(repo, base_sha, settings)
+    if ci_owned:
+        # The legacy configured test_cmd may be the full DLR suite. CI now owns it.
+        focused = test_cmd if test_source == 'cli' and not _full_suite_command(test_cmd) else None
+        focused_source = 'cli' if focused else None
+        if not focused:
+            focused = settings.get('focused_test_cmd')
+            focused_source = 'focused_config' if focused else None
+        if focused and _full_suite_command(focused):
+            raise Refused('focused_test_cmd must name relevant tests; GitHub CI owns the full suite')
+        test_cmd = focused or focused_test_cmd(repo, base_sha, scope, repo)
+        test_source = focused_source or ('focused_scope' if test_cmd else None)
+        allow_no_tests = False
     slug = slugify(task_path.stem)
     exists = lambda name: _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{name}').returncode == 0
     if branch is not None:
@@ -1192,7 +1290,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             live_jobs_feed.delete_stamp_record(jobs_dir, job_id)
             raise
         try:
-            if not test_cmd:  # detected at base, so the worker cannot choose the command that judges it
+            summary['full_suite'] = 'github' if ci_owned else 'local'
+            if not test_cmd and not ci_owned:  # never fall back to local full discovery for CI-owned repos
                 test_cmd = detect_test_cmd(worktree, repo)
                 test_source = 'auto' if test_cmd else None
             summary['test_command'] = security.redact(test_cmd) if test_cmd else None
@@ -1455,6 +1554,12 @@ def _plan_job(policy, summary, worktree, task_text):
     nav_block = context_navigator.format_for_prompt(nav_result) if nav_result else ''
     base_instructions = '\n\n'.join(filter(None, [shared_skills.render_worker_rules(),
                                                handoff.WORKER_INSTRUCTIONS, repo_map, repo_lessons, nav_block]))
+    if summary.get('full_suite') == 'github':
+        base_instructions += ('\n\n## Task test assignment (#553)\n'
+                              'GitHub CI owns the complete DLR suite on the exact PR head. '
+                              'For implementation and review jobs run only relevant local tests: '
+                              f'{summary.get("test_command")}. Do not run local full-suite discovery. '
+                              'The router retains leak, scope and publication approval gates.\n')
     return base_instructions, nav_result
 
 
@@ -2023,7 +2128,11 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
         and not (committed_paths is not None
                  and _review_artifact_commit(worktree, sha, committed_paths)))
     if summary['review_required']:
-        summary['review'] = adapter.judge(_stronger_review, summary, worktree, worker_paths, reviewer, policy)
+        if summary.get('full_suite') == 'github':
+            summary['review'] = {'status': 'pending', 'head': sha, 'reviewer': None,
+                                 'next': 'push with exact-head approval, then run review while GitHub CI runs'}
+        else:
+            summary['review'] = adapter.judge(_stronger_review, summary, worktree, worker_paths, reviewer, policy)
         if summary['review'].get('verdict') == 'reject':
             summary['ok'] = False
             summary['status'] = 'review_rejected'

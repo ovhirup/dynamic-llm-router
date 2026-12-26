@@ -38,7 +38,7 @@ def parse_unittest_summary(text):
     counts = {key: int(value) for key, value in _COUNT_RE.findall(result.group(2) or '')}
     return {'tests': int(ran[-1].group(1)), 'skipped': counts.get('skipped', 0),
             'failures': counts.get('failures', 0), 'errors': counts.get('errors', 0),
-            'ok': result.group(1) == 'OK'}
+            'ok': result.group(0).strip() == 'OK'}
 
 
 def evidence_line(summary, head):
@@ -129,6 +129,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Record the full-suite test count for one PR head (#553).')
     parser.add_argument('log', help='unittest output captured by CI')
     parser.add_argument('--head', required=True, help='exact PR head SHA')
+    parser.add_argument('--checkout', required=True, help='SHA from git rev-parse HEAD in the test checkout')
     args = parser.parse_args(argv)
     try:
         with open(args.log, encoding='utf-8', errors='replace') as handle:
@@ -136,13 +137,18 @@ def main(argv=None):
     except OSError:
         text = ''
     summary = parse_unittest_summary(text)
-    line = evidence_line(summary, args.head)
+    # Never label a merge-ref checkout (or another commit) with the event's PR head.
+    bound = bool(re.fullmatch(r'[0-9a-fA-F]{40}', args.checkout)) and _same_sha(args.checkout, args.head)
+    if not bound and summary:
+        summary = dict(summary, ok=False)
+    line = evidence_line(summary, args.checkout)
     print(line)
     step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if step_summary:
         with open(step_summary, 'a', encoding='utf-8') as handle:
             handle.write(f'`{line}`\n')
-    if not summary or not summary['ok'] or summary['tests'] <= 0 or summary['skipped']:
+    if (not bound or not summary or not summary['ok'] or summary['tests'] <= 0 or summary['skipped']
+            or summary['failures'] or summary['errors']):
         return 1
     return 0
 

@@ -136,6 +136,14 @@ def require_tested_head(job, head):
         raise Refused(f'branch head {head[:12]} does not match tested commit {recorded[:12]}')
 
 
+def _require_job_review(job, head):
+    from . import job_dispatch as jd
+    try:
+        jd.require_independent_review(job, head)
+    except jd.Refused as error:
+        raise Refused(str(error)) from None
+
+
 def guard_branch(policy, job, settings):
     branch, prefix = job['branch'], policy.get('run_job', {}).get('branch_prefix', 'router/')
     base = settings.get('base') or 'main'
@@ -283,7 +291,7 @@ def _ledger_rows(policy, job_id):
         return []
 
 
-def review(job_id, policy=None, now=None, screenshot_runner=None):
+def review(job_id, policy=None, now=None, screenshot_runner=None, reviewer=None):
     policy = _load_policy(policy)
     job = load_job(policy, job_id)
     settings = settings_for(policy, job)
@@ -323,6 +331,41 @@ def review(job_id, policy=None, now=None, screenshot_runner=None):
     (out / 'SUMMARY.md').write_text(_summary_md(summary, stat))
     gate['review'] = {'sha': head, 'at': summary['reviewed_at'], 'leak_check': leak['status'], 'dir': str(out)}
     save_gate(policy, job_id, gate)
+    # Bundle generation remains available before push. Model review is a separate post-push
+    # invocation: it never waits for CI or holds a run-job worker/claim/lock.
+    if (job.get('full_suite') == 'github' and job.get('review_required') is True
+            and (gate.get('pr') or {}).get('pushed_sha') == head):
+        from . import job_dispatch as jd
+        require_tested_head(job, head)
+        with jd.RepoLock(jd._path(policy, 'lock_dir', 'logs/locks'), Path(job['repo'])):
+            path = jd._path(policy, 'jobs_dir', 'logs/jobs') / f'{job_id}.json'
+            current = json.loads(path.read_text())
+            if current.get('commit') != head or head_sha(current) != head:
+                raise Refused('head moved before independent review')
+            # A local clone also supports jobs whose original worktree was pruned, without
+            # changing the source checkout or dropping reviewer patches on cleanup.
+            checkout = out / 'checkout'
+            if not checkout.exists():
+                cloned = _run(['git', 'clone', '--local', '--no-hardlinks', '--no-checkout', '--',
+                               job['repo'], str(checkout)], job['repo'])
+                if cloned.returncode:
+                    raise Refused('cannot prepare exact-head review checkout: ' + _err(cloned))
+                checked = _git(checkout, 'checkout', '--detach', head)
+                if checked.returncode:
+                    raise Refused('cannot check out review head: ' + _err(checked))
+            if (_git(checkout, 'rev-parse', 'HEAD').stdout.strip() != head or
+                    _git(checkout, 'status', '--porcelain').stdout.strip()):
+                raise Refused('review checkout is stale or has preserved changes; inspect it before retrying')
+            paths = _git(job['repo'], 'diff', '--name-only', '--no-renames', job['base_sha'], head).stdout.splitlines()
+            current['review'] = jd._stronger_review(current, checkout, paths, reviewer, policy)
+            if current['review'].get('verdict') == 'approve':
+                _require_job_review(current, head)
+            if current['review'].get('verdict') == 'reject':
+                current.update(ok=False, status='review_rejected')
+            if head_sha(current) != head:
+                raise Refused('head moved during independent review; nothing recorded')
+            path.write_text(json.dumps(security.redact_obj(current), indent=2))
+            summary['independent_review'] = current['review']
     return summary
 
 
@@ -437,7 +480,8 @@ def approve(job_id, action, sha=None, hours=None, note=None, policy=None, now=No
     if action not in ACTIONS:
         raise Refused(f'action must be one of {ACTIONS}')
     job = load_job(policy, job_id)
-    if job.get('review_required') is True and (job.get('review') or {}).get('verdict') != 'approve':
+    if (job.get('full_suite') != 'github' and job.get('review_required') is True
+            and (job.get('review') or {}).get('verdict') != 'approve'):
         raise Refused('stronger-model review required before approving Codex/Cursor/local output')
     guard_branch(policy, job, settings_for(policy, job))
     head = head_sha(job)
@@ -449,6 +493,8 @@ def approve(job_id, action, sha=None, hours=None, note=None, policy=None, now=No
         raise Refused('the review leak check was not clean; nothing to approve')
     if action == 'merge' and (gate.get('pr') or {}).get('pushed_sha') != head:
         raise Refused('push the branch and open the draft PR before approving a merge')
+    if action == 'merge' and job.get('review_required') is True:
+        _require_job_review(job, head)
     stamp = now_local(now)
     ttl = float(hours if hours is not None else _cfg(policy).get('approval_ttl_hours', 24))
     undo_window = float(undo_seconds if undo_seconds is not None else _cfg(policy).get('undo_window_seconds', 300))
@@ -618,11 +664,13 @@ def push(job_id, policy=None, now=None):
 # ---- (4) CI ------------------------------------------------------------------------------
 
 def _bucket(check):
+    if (check.get('state') or '').upper() == 'NEUTRAL':
+        return 'skipped'
     bucket = (check.get('bucket') or '').lower()
     if bucket in ('pass', 'fail', 'pending', 'skipping', 'cancel'):
         return {'cancel': 'fail', 'skipping': 'skipped'}.get(bucket, bucket)
     state = (check.get('state') or '').upper()
-    if state in ('SUCCESS', 'NEUTRAL'):
+    if state == 'SUCCESS':
         return 'pass'
     if state in ('FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'):
         return 'fail'
@@ -636,7 +684,8 @@ def evaluate_checks(checks, required):
     results = {}
     for check in checks or []:
         name, bucket = check.get('name') or '?', _bucket(check)
-        if results.get(name) != 'fail':
+        if {'pass': 0, 'pending': 1, 'skipped': 2, 'fail': 3}.get(results.get(name), -1) < {
+                'pass': 0, 'pending': 1, 'skipped': 2, 'fail': 3}[bucket]:
             results[name] = bucket
     required = list(required or [])
     missing = [name for name in required if name not in results]
@@ -664,7 +713,7 @@ def evaluate_checks(checks, required):
 
 def poll_ci(policy, job, settings, pr_number):
     view = _gh(policy, settings, job['repo'], 'pr', 'view', str(pr_number), '--json',
-               'headRefOid,state,isDraft,url,baseRefName')
+               'headRefOid,state,isDraft,url,baseRefName,mergeable,author,reviews')
     info = _json(view, None) if view.returncode == 0 else None
     if not isinstance(info, dict):
         return {'status': 'error', 'error': 'gh pr view failed: ' + _err(view)}
@@ -678,7 +727,8 @@ def poll_ci(policy, job, settings, pr_number):
             return {'status': 'error', 'error': 'gh pr checks failed: ' + _err(checks), 'sha': info.get('headRefOid')}
     result = evaluate_checks(data, settings.get('required_checks'))
     result.update({'sha': info.get('headRefOid'), 'pr_state': info.get('state'), 'is_draft': info.get('isDraft'),
-                   'pr': pr_number, 'url': info.get('url')})
+                   'pr': pr_number, 'url': info.get('url'), 'mergeable': info.get('mergeable'),
+                   'author': info.get('author'), 'reviews': info.get('reviews')})
     if info.get('state') != 'OPEN':
         result['status'] = 'closed' if info.get('state') == 'CLOSED' else result['status']
     return result
@@ -749,14 +799,12 @@ def _ci_alert(policy, job_id, result, watch, now):
 
 
 def full_suite_evidence(policy, job, settings, head):
-    """GitHub full-suite evidence for the exact head (#553), when the repo sets `ci_full_suite_workflow`.
-
-    Returns None when the repo has not opted in. Otherwise reads the newest run of that workflow for
-    `head` and its `DLR-SUITE` test-count line; anything but a completed, successful run with >0 tests
-    and 0 skips for exactly this head is reported as blocked."""
+    """Mandatory exact-head evidence from a successful required job in the configured workflow."""
     workflow = settings.get('ci_full_suite_workflow')
     if not workflow:
-        return None
+        result = ci_suite_evidence.evaluate(head)
+        result['why'] = 'ci_full_suite_workflow is not configured; refusing to merge without suite evidence'
+        return result
     listed = _gh(policy, settings, job['repo'], 'run', 'list', '--commit', head, '--workflow', str(workflow),
                  '--json', 'databaseId,headSha,status,conclusion', '--limit', '20')
     runs = _json(listed, None) if listed.returncode == 0 else None
@@ -766,11 +814,47 @@ def full_suite_evidence(policy, job, settings, head):
     run, status = ci_suite_evidence.pick_run(runs, head)
     if status:
         return ci_suite_evidence.evaluate(head, run_status=status)
-    log_text = None
-    if (run.get('status') or '').lower() == 'completed' and (run.get('conclusion') or '').lower() == 'success':
-        logs = _gh(policy, settings, job['repo'], 'run', 'view', str(run.get('databaseId')), '--log', timeout=300)
-        log_text = logs.stdout if logs.returncode == 0 else ''
-    return ci_suite_evidence.evaluate(head, run=run, log_text=log_text)
+    result = ci_suite_evidence.evaluate(head, run=run)
+    if result['status'] != 'incomplete' or (run.get('status') or '').lower() != 'completed':
+        return result
+    details = _gh(policy, settings, job['repo'], 'run', 'view', str(run.get('databaseId')), '--json', 'jobs')
+    data = _json(details, {}) if details.returncode == 0 else {}
+    jobs = data.get('jobs', []) if isinstance(data, dict) else []
+    required = [item for item in jobs if item.get('name') in settings.get('required_checks', [])]
+    if not required:
+        result['why'] = 'no required full-suite job in the configured workflow run'
+        return result
+    for item in required:
+        checked = ci_suite_evidence.evaluate(head, run={**run, 'status': item.get('status'),
+                                                       'conclusion': item.get('conclusion')})
+        if (item.get('status') or '').lower() == 'completed' and item.get('conclusion') == 'success':
+            logs = _gh(policy, settings, job['repo'], 'run', 'view', str(run['databaseId']),
+                       '--job', str(item.get('databaseId')), '--log', timeout=300)
+            checked = ci_suite_evidence.evaluate(head, run=run,
+                                                log_text=logs.stdout if logs.returncode == 0 else '')
+        if checked['ready']:
+            checked['job'] = item.get('name')
+            return checked
+        result = checked
+    return result
+
+
+def require_pr_approval(state, head):
+    """GitHub approvals must identify a non-author and name this exact commit.
+
+    The latest submitted state per reviewer wins, so a later rejection/dismissal revokes approval.
+    """
+    author = str((state.get('author') or {}).get('login') or '').strip().casefold()
+    latest = {}
+    for review in state.get('reviews') or []:
+        name = str((review.get('author') or {}).get('login') or '').strip().casefold()
+        if name:
+            latest[name] = review
+    if author and any(name != author and review.get('state') == 'APPROVED'
+                      and (review.get('commit') or {}).get('oid') == head
+                      for name, review in latest.items()):
+        return
+    raise Refused('independent non-author PR approval required for the exact head')
 
 
 # ---- (5) merge -----------------------------------------------------------------------------
@@ -802,12 +886,16 @@ def merge(job_id, policy=None, now=None):
         raise Refused(f'required checks not green ({state["status"]}): missing={state.get("missing")} '
                       f'failing={state.get("failing")} pending={state.get("pending")}'
                       + (f'; suggested: {state["suggested_action"]}' if state.get('suggested_action') else ''))
+    require_pr_approval(state, head)
+    if job.get('review_required') is True:
+        _require_job_review(job, head)
+    if state.get('mergeable') != 'MERGEABLE':
+        raise Refused(f'PR merge is not clean ({state.get("mergeable") or "unknown"})')
     suite = full_suite_evidence(policy, job, settings, head)
-    if suite is not None:
-        gate['full_suite'] = {key: suite.get(key) for key in ('status', 'why', 'head', 'run', 'evidence')}
-        save_gate(policy, job_id, gate)
-        if not suite['ready']:
-            raise Refused(f'GitHub full suite not ready ({suite["status"]}): {suite["why"]}')
+    gate['full_suite'] = {key: suite.get(key) for key in ('status', 'why', 'head', 'run', 'job', 'evidence')}
+    save_gate(policy, job_id, gate)
+    if not suite['ready']:
+        raise Refused(f'GitHub full suite not ready ({suite["status"]}): {suite["why"]}')
     steps = []
     if state.get('is_draft'):
         ready = _gh(policy, settings, job['repo'], 'pr', 'ready', str(number))

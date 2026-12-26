@@ -30,6 +30,8 @@ with open(os.path.join(d, 'calls.jsonl'), 'a') as f:
     f.write(json.dumps(args) + '\n')
 cfg = json.load(open(os.path.join(d, 'responses.json')))
 key = ' '.join(args[:2])
+if key == 'run view' and '--json' in args:
+    key = 'run jobs'
 r = cfg.get(key, {{}})
 if isinstance(r, list):
     cpath = os.path.join(d, 'count-' + key.replace(' ', '-'))
@@ -108,6 +110,7 @@ class GateTests(unittest.TestCase):
                           'pr view': self.view(), 'pr checks': all_pass(),
                           'pr ready': {}, 'pr merge': {}}
         self.save_responses()
+        self.opt_in_full_suite()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -133,6 +136,9 @@ class GateTests(unittest.TestCase):
 
     def view(self, sha=None, draft=True, state='OPEN'):
         return {'stdout': json.dumps({'headRefOid': sha or self.head, 'state': state, 'isDraft': draft,
+                                      'mergeable': 'MERGEABLE', 'author': {'login': 'producer'},
+                                      'reviews': [{'author': {'login': 'reviewer'}, 'state': 'APPROVED',
+                                                   'commit': {'oid': sha or self.head}}],
                                       'url': 'https://github.com/example/proj/pull/7', 'baseRefName': 'main'})}
 
     def save_responses(self):
@@ -517,7 +523,116 @@ class GateTests(unittest.TestCase):
             log_text = f'test\tFull-suite test count\tDLR-SUITE head={self.head} tests=812 skipped=0 ' \
                        f'failures=0 errors=0 result=ok\n'
         self.respond('run list', {'stdout': json.dumps(runs)})
+        self.respond('run jobs', {'stdout': json.dumps({'jobs': [
+            {'databaseId': 99, 'name': REQUIRED[0], 'status': 'completed', 'conclusion': 'success'}]})})
         self.respond('run view', {'stdout': log_text})
+
+    def test_missing_suite_configuration_cannot_bypass_merge_gate(self):
+        self.pushed()
+        self.approve('merge')
+        del self.settings['ci_full_suite_workflow']
+        self.write_settings()
+        with self.assertRaisesRegex(pg.Refused, 'ci_full_suite_workflow is not configured'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertEqual(pg.load_gate(self.policy, JOB)['full_suite']['status'], 'missing')
+        self.assertFalse([c for c in self.calls() if c[:2] in (['pr', 'ready'], ['pr', 'merge'])])
+
+    def test_suite_evidence_must_come_from_a_required_successful_job(self):
+        self.pushed()
+        self.approve('merge')
+        for jobs in ([], [{'databaseId': 99, 'name': 'optional suite', 'status': 'completed',
+                          'conclusion': 'success'}],
+                     [{'databaseId': 99, 'name': REQUIRED[0], 'status': 'completed',
+                       'conclusion': 'skipped'}]):
+            with self.subTest(jobs=jobs):
+                self.respond('run jobs', {'stdout': json.dumps({'jobs': jobs})})
+                with self.assertRaisesRegex(pg.Refused, 'full suite not ready'):
+                    pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] in (['pr', 'ready'], ['pr', 'merge'])])
+
+    def test_merge_requires_non_author_exact_head_pr_approval(self):
+        self.pushed()
+        self.approve('merge')
+        valid = {'author': {'login': 'reviewer'}, 'state': 'APPROVED', 'commit': {'oid': self.head}}
+        cases = [([], {'login': 'producer'}), ([valid], {}),
+                 ([{**valid, 'author': {'login': 'PRODUCER'}}], {'login': 'producer'}),
+                 ([{**valid, 'commit': {'oid': 'f' * 40}}], {'login': 'producer'}),
+                 ([{**valid, 'commit': {}}], {'login': 'producer'}),
+                 ([valid, {**valid, 'state': 'DISMISSED'}], {'login': 'producer'})]
+        for reviews, author in cases:
+            with self.subTest(reviews=reviews, author=author):
+                info = json.loads(self.view()['stdout'])
+                info.update(reviews=reviews, author=author)
+                self.respond('pr view', {'stdout': json.dumps(info)})
+                with self.assertRaisesRegex(pg.Refused, 'non-author PR approval required for the exact head'):
+                    pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'merge']])
+
+    def test_merge_blocks_conflicting_unknown_or_missing_mergeability(self):
+        self.pushed()
+        self.approve('merge')
+        for mergeable in ('CONFLICTING', 'UNKNOWN', None):
+            info = json.loads(self.view()['stdout'])
+            info['mergeable'] = mergeable
+            self.respond('pr view', {'stdout': json.dumps(info)})
+            with self.assertRaisesRegex(pg.Refused, 'merge is not clean'):
+                pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] in (['pr', 'ready'], ['pr', 'merge'])])
+
+    def test_required_skipped_neutral_cancelled_or_duplicate_results_block(self):
+        for state, bucket in (('SKIPPED', 'skipping'), ('NEUTRAL', 'pass'), ('CANCELLED', 'cancel')):
+            with self.subTest(state=state):
+                result = pg.evaluate_checks([{'name': 'suite', 'state': state, 'bucket': bucket},
+                                             {'name': 'suite', 'state': 'SUCCESS', 'bucket': 'pass'}], ['suite'])
+                self.assertEqual(result['status'], 'failed')
+
+    def test_ci_owned_stronger_review_starts_after_push_while_ci_is_pending(self):
+        self.job.update(full_suite='github', review_required=True,
+                        review={'status': 'pending', 'head': self.head})
+        self.write_job()
+        seen = []
+
+        def reviewer(name, packet, prompt, policy):
+            seen.append((name, packet))
+            self.assertEqual(git(packet['worktree'], 'rev-parse', 'HEAD'), self.head)
+            self.assertFalse([c for c in self.calls() if c[:2] in (['run', 'list'], ['pr', 'checks'])])
+            return {'status': 'done', 'text': json.dumps({'schema_version': 1, 'verdict': 'approve',
+                                                         'notes': 'checked exact-head diff'})}
+
+        pg.review(JOB, policy=self.policy, now=NOW, reviewer=reviewer)
+        self.assertEqual(seen, [])
+        self.approve('push')
+        self.push()
+        with self.assertRaisesRegex(pg.Refused, 'non-author review approval required'):
+            self.approve('merge')
+        self.respond('pr checks', checks({name: 'pending' for name in REQUIRED}))
+        result = pg.review(JOB, policy=self.policy, now=NOW, reviewer=reviewer)
+        self.assertEqual([name for name, _ in seen], ['claude'])
+        self.assertEqual(result['independent_review']['head'], self.head)
+        self.job = json.loads((self.base / 'jobs' / f'{JOB}.json').read_text())
+        self.approve('merge')
+        with self.assertRaisesRegex(pg.Refused, 'not green'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+
+    def test_merge_rechecks_stronger_review_identity_and_head_after_approval(self):
+        self.pushed()
+        good = {'status': 'recorded', 'verdict': 'approve', 'reviewer': 'claude', 'head': self.head}
+        self.job.update(full_suite='github', review_required=True, review=good)
+        self.write_job()
+        self.approve('merge')
+        for review in ({**good, 'reviewer': 'CODEX'}, {**good, 'reviewer': ''},
+                       {**good, 'head': 'f' * 40}, {**good, 'head': None},
+                       {**good, 'status': 'pending'}, {**good, 'verdict': 'reject'}):
+            with self.subTest(review=review):
+                self.job['review'] = review
+                self.write_job()
+                with self.assertRaisesRegex(pg.Refused, 'non-author review approval required'):
+                    pg.merge(JOB, policy=self.policy, now=NOW)
+        self.job.update(review=good, attempts=[{'worker': 'claude'}])
+        self.write_job()
+        with self.assertRaisesRegex(pg.Refused, 'non-author review approval required'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'merge']])
 
     def test_merge_with_full_suite_evidence_records_lead_time(self):
         self.pushed()
