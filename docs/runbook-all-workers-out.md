@@ -19,7 +19,7 @@ Keep this procedure under one page. DLR's **never-idle rule** guarantees a job i
    - Only **one** `>=14B` local model runs at a time (`concurrency: 1`) so RAM stays within 16 GB.
    - Dispatch with `--class mechanical` or `--class draft --size draft`:
      ```bash
-     llm-router run-job --repo ~/dev/<repo> --task-file task.md --class mechanical
+     llm-router run-job --repo /path/to/your/checkout --task-file task.md --class mechanical
      ```
 
 3. **Hand off `feature`, `bugfix`, and `review` work to Grok Bot (or the active orchestrator):**
