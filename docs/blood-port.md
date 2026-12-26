@@ -60,20 +60,21 @@ repository root:
 
 ```sh
 cd experimental/blood/routing_scorer
-/Users/abhirupbanerjee/.local/bin/blood --version
-/Users/abhirupbanerjee/.local/bin/blood --db .blood/store check
-/Users/abhirupbanerjee/.local/bin/blood --db .blood/store test
-/Users/abhirupbanerjee/.local/bin/blood --db .blood/store lint
+blood --version
+blood --db .blood/store check
+blood --db .blood/store test
+blood --db .blood/store lint
 ```
 
-Then, from the repository root:
+Then, from the repository root (with the repository virtualenv activated so
+`python` imports this checkout, and with `blood` on your `PATH`):
 
 ```sh
-/Users/abhirupbanerjee/dev/dynamic-llm-router/.venv/bin/python experimental/blood/routing_scorer/differential.py --blood /Users/abhirupbanerjee/.local/bin/blood
-PYTHONPATH=src /Users/abhirupbanerjee/dev/dynamic-llm-router/.venv/bin/python -m unittest discover -t tests -s tests -p 'test_blood_routing_scorer_547.py' -v
+python experimental/blood/routing_scorer/differential.py --blood blood
+PYTHONPATH=src python -m unittest discover -t tests -s tests -p 'test_blood_routing_scorer_547.py' -v
 ```
 
-On another machine, substitute the paths to Python and Blood. The harness
+The harness
 inserts this checkout's `src/` before importing the reference, so an editable
 install pointing to another checkout cannot silently change the oracle. The
 focused unittest command uses `PYTHONPATH=src` for the same reason.
