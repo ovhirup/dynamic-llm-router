@@ -375,8 +375,10 @@ def _copy_source_hooks(repo, common, clone):
     """Copy the source hooks into the clone and return (copied hooks dir, active hooks dir).
 
     A nested hooks dir such as husky's `.husky/_` is copied with its parent directory, so shims that
-    resolve scripts or helpers relative to the parent keep working. The copy is never changed: the
-    active directory is a fresh, unused sibling holding a copy of the hooks plus the publish hook.
+    resolve scripts or helpers relative to the parent keep working. A hooks path that is not a
+    directory (a regular file such as /dev/null, or a missing path) holds no hooks, so nothing from
+    its parent is copied. The copy is never changed: the active directory is a fresh, unused sibling
+    holding a copy of the hooks plus the publish hook.
     """
     source = _source_hooks_dir(repo, common)
     top = _git(repo, 'rev-parse', '--show-toplevel').stdout.rstrip('\n')
@@ -385,7 +387,7 @@ def _copy_source_hooks(repo, common, clone):
     held = [Path(p).resolve() for p in (top or repo, common, Path.home())]
     nested = bool(source.name) and not any(parent.resolve() in (h, *h.parents) for h in held)
     store = Path(tempfile.mkdtemp(prefix='router-hooks-', dir=clone))
-    if nested and parent.is_dir():
+    if nested and source.is_dir() and parent.is_dir():
         shutil.copytree(parent, store / parent.name, ignore_dangling_symlinks=True)
         copied = store / parent.name / source.name
     else:

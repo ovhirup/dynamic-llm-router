@@ -66,11 +66,11 @@ class JobCloneHookTests(unittest.TestCase):
             write(root / decoy / 'keep.txt', 'legitimate helper\n')
         return self.husky_files(root)
 
-    def start_job(self):
-        home = self.base / 'jobs' / 'job-1'
-        worktree = self.base / 'wt' / 'job-1'
+    def start_job(self, job='job-1'):
+        home = self.base / 'jobs' / job
+        worktree = self.base / 'wt' / job
         base = git(self.repo, 'rev-parse', 'HEAD')
-        jd._create_job_clone(self.repo, home, worktree, 'router/job-1', base)
+        jd._create_job_clone(self.repo, home, worktree, f'router/{job}', base)
         return worktree
 
     def commit(self, worktree):
@@ -118,6 +118,24 @@ class JobCloneHookTests(unittest.TestCase):
         head = self.commit(worktree)
         self.assertEqual(self.marked(), ['post-commit'])
         self.assertEqual(git(self.repo, 'rev-parse', 'router/job-1'), head)
+
+    def test_non_directory_hooks_path_never_copies_parent_siblings(self):
+        # A regular file (like /dev/null) or a missing path: its parent's other files are unrelated to hooks.
+        parent = self.base / 'outside' / 'config'
+        write(parent / 'hookfile', 'not a hooks directory\n')
+        write(parent / 'unrelated.txt', 'unrelated sibling\n')
+        write(parent / 'nested' / 'unrelated-too.txt', 'unrelated sibling\n')
+        for name in ('hookfile', 'missing'):
+            with self.subTest(hooks_path=name):
+                git(self.repo, 'config', 'core.hooksPath', str(parent / name))
+                worktree = self.start_job(f'job-{name}')
+                home = self.base / 'jobs' / f'job-{name}'
+                leaked = sorted(p.name for p in home.rglob('*')
+                                if p.name in ('unrelated.txt', 'unrelated-too.txt', 'hookfile', 'nested'))
+                self.assertEqual(leaked, [], 'unrelated parent files were copied into the job clone')
+                head = self.commit(worktree)
+                self.assertEqual(git(self.repo, 'rev-parse', f'router/job-{name}'), head)
+                self.assertEqual(self.marked(), [])
 
     def test_generated_post_commit_is_portable_to_dash(self):
         git(self.repo, 'config', 'core.hooksPath', '.husky/_')
