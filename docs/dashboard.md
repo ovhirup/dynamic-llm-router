@@ -75,7 +75,9 @@ intentionally public names in those contract fields. Path and email shaped
 labels are rejected; the denylist must cover private names or local usernames
 that could otherwise look like ordinary public labels. Complete private repository
 identifiers (such as `hidden/cedar`) are automatically denied elsewhere in the
-output as case-insensitive whole tokens. Owner and name components are not
+output as case-insensitive whole tokens. Underscores, digits, and hyphens that
+join a private name to other text count as token boundaries (for example
+`cedar_bot`, `cedar2`, or `hidden/name_v2`). Owner and name components are not
 separately denied: a public repository may share a private repository's owner,
 and private repositories named `repos` or `private` do not collide with the
 aggregate label or visibility. A complete private identifier appearing as a

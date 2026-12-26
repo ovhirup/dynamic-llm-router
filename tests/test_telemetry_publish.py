@@ -251,6 +251,41 @@ class PublisherTests(unittest.TestCase):
                     self.publish(metrics)
                 self.assertEqual(destination.read_bytes(), good)
 
+    def test_private_identifier_join_variants_are_refused(self):
+        cases = (
+            ("cedar", "cedar_bot"),
+            ("cedar", "cedar2"),
+            ("cedar", "cedar-bot"),
+            ("hidden/name_v2", "prefix hidden/name_v2 suffix"),
+        )
+        destination = self.publish()
+        good = destination.read_bytes()
+        for repo, label in cases:
+            with self.subTest(repo=repo, label=label):
+                metrics = sample_metrics()
+                metrics["repo_allocation"][1]["repo"] = repo
+                metrics["workers"][0]["label"] = label
+                with self.assertRaises(PublicSnapshotError):
+                    sanitize_metrics_for_public(metrics)
+                with self.assertRaises(PublicSnapshotError):
+                    self.publish(metrics)
+                self.assertEqual(destination.read_bytes(), good)
+
+    def test_bare_private_and_repos_repository_names_publish(self):
+        for name in ("private", "repos"):
+            with self.subTest(name=name):
+                metrics = sample_metrics()
+                metrics["repo_allocation"][1]["repo"] = name
+                metrics["repo_allocation"][2]["repo"] = name
+                result = json.loads(self.publish(metrics).read_text())
+                self.assertEqual(result["repo_allocation"][-1], {
+                    "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
+                    "jobs_count": 5, "by_worker": {"codex": 25.0, "claude": 35.0},
+                })
+                serialized = json.dumps(result)
+                self.assertNotIn(f'"repo": "{name}"', serialized)
+                self.assertEqual(sanitize_metrics_for_public(metrics), result)
+
     def test_missing_terms_and_scanner_errors_fail_closed_before_writing(self):
         self.terms.unlink()
         with self.assertRaises(PublicSnapshotError):
