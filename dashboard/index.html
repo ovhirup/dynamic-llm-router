@@ -302,7 +302,8 @@
   let countdownTimer = null;
   let pollTimer = null;
   let lastPayload = null;
-  let secondsOffsetByWorker = {};
+  let workerResetMeta = {};
+  let snapshotGeneratedAt = null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -335,6 +336,22 @@
     if (h > 0) return h + "h " + m + "m";
     if (m > 0) return m + "m " + s + "s";
     return s + "s";
+  }
+
+  function remainingResetSeconds(worker, generatedAt, nowMs) {
+    const now = nowMs != null ? nowMs : Date.now();
+    const reset = parseIso(worker && worker.reset_at);
+    if (reset) {
+      return Math.max(0, Math.floor((reset.getTime() - now) / 1000));
+    }
+    const base = worker && worker.seconds_to_reset;
+    if (base == null) return null;
+    const gen = parseIso(generatedAt);
+    if (gen) {
+      const ageSec = Math.floor((now - gen.getTime()) / 1000);
+      return Math.max(0, Math.floor(base) - ageSec);
+    }
+    return Math.max(0, Math.floor(base));
   }
 
   function minutesAgo(iso) {
@@ -373,24 +390,30 @@
     $("score-grade").textContent = grade;
   }
 
-  function renderWorkers(workers) {
+  function renderWorkers(workers, generatedAt) {
     const grid = $("workers-grid");
     grid.innerHTML = "";
-    secondsOffsetByWorker = {};
+    workerResetMeta = {};
+    snapshotGeneratedAt = generatedAt || null;
     (workers || []).forEach(function (w) {
       const card = document.createElement("div");
       card.className = "worker-card";
       const used = w.used_pct != null ? w.used_pct : 0;
       const badgeClass = "badge " + (w.status || "idle");
+      const remaining = remainingResetSeconds(w, generatedAt);
       card.innerHTML =
         "<h3>" + escapeHtml(w.label || w.id) + "</h3>" +
         "<span class=\"" + badgeClass + "\">" + escapeHtml(w.status || "idle") + "</span>" +
         "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used) + "%\"></span></div>" +
         "<p class=\"meta\">Utilization <strong>" + fmtPct(used) + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
-        "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(w.seconds_to_reset) + "</strong></p>" +
+        "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(remaining) + "</strong></p>" +
         "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : 0) + "</strong></p>";
       grid.appendChild(card);
-      secondsOffsetByWorker[w.id] = w.seconds_to_reset != null ? w.seconds_to_reset : null;
+      workerResetMeta[w.id] = {
+        id: w.id,
+        reset_at: w.reset_at,
+        seconds_to_reset: w.seconds_to_reset
+      };
     });
     startCountdowns();
   }
@@ -398,11 +421,12 @@
   function startCountdowns() {
     if (countdownTimer) clearInterval(countdownTimer);
     countdownTimer = setInterval(function () {
-      Object.keys(secondsOffsetByWorker).forEach(function (id) {
-        if (secondsOffsetByWorker[id] == null) return;
-        secondsOffsetByWorker[id] = Math.max(0, secondsOffsetByWorker[id] - 1);
+      Object.keys(workerResetMeta).forEach(function (id) {
+        const meta = workerResetMeta[id];
+        const remaining = remainingResetSeconds(meta, snapshotGeneratedAt);
+        if (remaining == null) return;
         const el = document.querySelector("[data-reset-worker=\"" + id + "\"]");
-        if (el) el.textContent = formatCountdown(secondsOffsetByWorker[id]);
+        if (el) el.textContent = formatCountdown(remaining);
       });
     }, 1000);
   }
@@ -527,7 +551,7 @@
     lastPayload = data;
     updateLiveStatus(data.generated_at);
     renderScore(data.optimization_score);
-    renderWorkers(data.workers);
+    renderWorkers(data.workers, data.generated_at);
     renderResets(data.resets);
     renderAllocation(data.repo_allocation);
     renderFlow(data.flow, data.backlog);
