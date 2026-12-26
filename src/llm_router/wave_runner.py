@@ -12,13 +12,15 @@ Decisions (v1):
 - A unit whose dependency did not succeed in this run (deferred or failed) is `blocked_by_dependency`.
 - `ok` is false only when a started unit's runner failed; deferrals alone keep it true.
 - After every wave merge_queue.queue_batch gates the finished units. Never pushes, merges or opens a PR.
+- A started unit that ends failed, blocked, refused or without a result emits a handoff event (#543) to
+  handoff_events.event_path(policy) at once. Refused units are never re-dispatched.
 """
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
-from . import agent_map, alerts, config, orchestrator as orch_module, security, task_dag, task_dispatch, traces
-from . import merge_queue
+from . import agent_map, alerts, config, handoff_events, orchestrator as orch_module, security, task_dag, task_dispatch, traces
+from . import merge_queue, runner_health
 from . import unit_worktrees as uw
 from .job_dispatch import Refused, _git
 
@@ -70,6 +72,18 @@ def default_quota_left(units, policy):
     return {w: len(units) for w in eligible if w in task_dag.PARALLEL_POOL}
 
 
+def _unit_outcome_status(outcome, ok):
+    """Never leave a finished unit without a status; default failures to `failed`."""
+    outcome = outcome if isinstance(outcome, dict) else {}
+    status = outcome.get('status')
+    if status:
+        return status
+    if ok:
+        return 'ok'
+    kind = handoff_events.classify(outcome)
+    return kind if kind is not None else 'failed'
+
+
 def default_unit_runner(entry, prompt, policy):
     """Write the unit prompt into its worktree and run the assigned worker there via task_dispatch.run_task.
     The prompt file lives under the worktree's git dir so it never shows up as an uncommitted change."""
@@ -82,8 +96,12 @@ def default_unit_runner(entry, prompt, policy):
                                         policy=policy, role=entry.get('role', 'coder'))
     except task_dispatch.Refused as refusal:
         return {'ok': False, 'status': 'refused', 'reason': str(refusal)}
-    return {'ok': bool(result.get('ok')), 'status': result.get('status') or ('ok' if result.get('ok') else 'failed'),
-            'reason': result.get('reason')}
+    result = result if isinstance(result, dict) else {}
+    ok = bool(result.get('ok'))
+    out = dict(result)
+    out['ok'] = ok
+    out['status'] = _unit_outcome_status(result, ok)
+    return out
 
 
 def _unit_prompt(unit, repo_map=''):
@@ -121,12 +139,14 @@ def _worker_pin(policy, role='coder'):
 
 def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=None, quota_left=None,
               assign=None, unit_runner=None, acquire_slot=None, test_runner=None, orchestrator=None,
-              orchestrator_decision=None, record_decision=None, role=None):
+              orchestrator_decision=None, record_decision=None, role=None, cli_run=None):
     """Assign, create worktrees, run waves, gate after each wave; returns a JSON-serialisable summary.
 
     quota_left: {worker: n} or callable(units, policy) -> {worker: n} (default: current meter evidence).
     assign: callable(units, quota_left) -> {unit id: worker or None} (default task_dag.assign).
     unit_runner(entry, prompt, policy) -> {'ok', 'status'?, 'reason'?} (default runs the real worker).
+    Real workers get one cached CLI health check before dispatch. cli_run injects the version
+    command transport; custom unit_runner calls bypass real CLI checks unless cli_run is supplied.
     role overrides every validated unit's role, including allocation refreshes; otherwise units default to coder.
     Automatic assignment honours the setup role/default worker pin (#212); an explicit assignment wins.
     record_decision(orchestrator_decision) logs a deferred orchestrator switch after the units and
@@ -175,13 +195,41 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     if record_decision is not None and orchestrator_decision is not None:
         orchestrator_decision = record_decision(orchestrator_decision)
         detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
+    check_clis = unit_runner is None or cli_run is not None
     unit_runner = unit_runner or default_unit_runner
     acquire_slot = acquire_slot or task_dispatch.acquire_slot
+    cli_health = {}
+
+    def cli_reason(worker):
+        if not check_clis:
+            return None
+        if worker not in cli_health:
+            commands = (policy.get('run_task') or {}).get('commands') or {}
+            command = commands.get(worker) or []
+            program = command[0] if command else None
+            if program:
+                for placeholder in config.BINARY_DEFAULTS:
+                    if '{' + placeholder + '}' in program:
+                        program = program.replace('{' + placeholder + '}', config.binary(policy, placeholder))
+            argv = [program, '--version'] if program else runner_health.DEFAULT_VERSION_ARGV.get(worker)
+            minimum = ((policy.get('run_job') or {}).get('worker_cli_min_versions') or {}).get(worker)
+            cli_health[worker] = runner_health.check_worker_cli(
+                worker, argv or [worker, '--version'], run=cli_run or runner_health.default_cli_run,
+                min_version=minimum)
+        row = cli_health[worker]
+        return None if row['healthy'] else row['reason']
 
     deferred, runnable = [], {}
     for unit in units:
         worker = assignment.get(unit['id'])
         if worker in task_dag.PARALLEL_POOL:
+            problem = cli_reason(worker)
+            if problem:
+                deferred.append({'id': unit['id'], 'worker': worker,
+                                 'status': 'blocked_cli_health', 'reason': problem})
+                handoff_events.notify_job_result(deferred[-1], policy=policy, unit_id=unit['id'],
+                                                 source='wave_runner')
+                continue
             runnable[unit['id']] = worker
             continue
         why = (allocations.get(unit['id']) or {}).get('pin_blocked') or (
@@ -192,6 +240,8 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     summary = {'batch_id': None, 'orchestrator': detected_orch['orchestrator'],
                'orchestrator_reason': detected_orch['reason'], 'waves': [], 'deferred': deferred,
                'queue': None, 'continuation_brief': None, 'stall_notice': None, 'ok': True}
+    if check_clis:
+        summary['cli_health'] = cli_health
     if role is not None:
         summary['role_pin'] = role
         if role_overrides:
@@ -240,6 +290,9 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
             unmet = [d for d in by_id[uid]['deps'] if d not in succeeded]
             if unmet:  # a dependency was deferred or failed: never build on work that did not land
                 record.update(ok=False, status='blocked_by_dependency', reason=f'unmet deps: {unmet}')
+                handoff_events.notify_job_result(record, policy=policy,
+                                                 job_id=f"{manifest['batch_id']}-{uid}", unit_id=uid,
+                                                 source='wave_runner')
                 summary['deferred'].append(dict(record))
                 results.append(record)
                 continue
@@ -262,6 +315,15 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
                     summary['deferred'].append(dict(record))
                     results.append(record)
                     continue
+                problem = cli_reason(plan['worker'])
+                if problem:
+                    record.update(ok=False, status='blocked_cli_health', reason=problem)
+                    summary['deferred'].append(dict(record))
+                    handoff_events.notify_job_result(record, policy=policy,
+                                                     job_id=f"{manifest['batch_id']}-{uid}", unit_id=uid,
+                                                     source='wave_runner')
+                    results.append(record)
+                    continue
                 entry = uw.update_worker(manifest['batch_id'], uid, plan['worker'],
                                          policy=policy, allocation=plan)
                 entries[uid] = entry
@@ -276,9 +338,12 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
                 results.append(record)
                 continue
             try:
-                outcome = unit_runner(entry, _unit_prompt(by_id[uid], agent_map.load_repo_map(entry['worktree'])), policy) or {}
+                outcome = unit_runner(entry, _unit_prompt(by_id[uid], agent_map.load_repo_map(entry['worktree'])), policy)
+                outcome = outcome if isinstance(outcome, dict) else {}
             except Exception as error:  # one unit's crash must not stop the wave
-                outcome = {'ok': False, 'status': 'error', 'reason': f'{type(error).__name__}: {error}'}
+                refused = isinstance(error, (Refused, task_dispatch.Refused, PermissionError))
+                outcome = {'ok': False, 'status': 'refused' if refused else 'error',
+                           'reason': f'{type(error).__name__}: {error}'}
             finally:
                 if handle is not None:
                     handle.close()
@@ -291,8 +356,13 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
                 results.append(record)
                 continue
             ok = bool(outcome.get('ok'))
-            record.update(ok=ok, status=outcome.get('status') or ('ok' if ok else 'failed'),
-                          reason=outcome.get('reason'))
+            record.update(ok=ok, status=_unit_outcome_status(outcome, ok), reason=outcome.get('reason'))
+            # Emit before tracing or merge-queue work can delay observation of a terminal result.
+            if not ok:
+                handoff_events.notify_job_result(
+                    dict(outcome, status=record['status']), policy=policy,
+                    job_id=outcome.get('job_id') or f"{manifest['batch_id']}-{uid}",
+                    unit_id=uid, source='wave_runner')
             try:  # trace write is best-effort: never abort the wave over it
                 traces.record_span(
                     policy, manifest['batch_id'], name=f'unit:{uid}', kind='unit',

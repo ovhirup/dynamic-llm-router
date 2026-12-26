@@ -16,7 +16,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import run_log, security
+from . import handoff_events, run_log, security
 
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
@@ -243,7 +243,8 @@ def task_file_path(tasks_dir, item):
     return Path(tasks_dir) / f"{slug}-{digest}-{item['number']}.md"
 
 
-def record_job_result(result, *, repository, title, issues, github, private_terms=(), dry_run=False):
+def record_job_result(result, *, repository, title, issues, github, private_terms=(), dry_run=False,
+                      events_path=None, unit_id=None):
     """Record one completed run-job JSON object using the caller's GitHub transport.
 
     Pass the decoded saved result, not process stdout or worker output. PID-only and
@@ -255,9 +256,15 @@ def record_job_result(result, *, repository, title, issues, github, private_term
     a privacy block returns a fixed safe reason, never scanner or exception text.
     Transport errors propagate for caller retry, as in write_run_log. Serialize calls
     for a shared title; replaying a completed result appends another entry.
+
+    A blocked, failed, refused or no-result job emits a
+    handoff event (#543) before any GitHub call, so coordinators see it at once.
+    Emission is best-effort and never changes the returned status.
     """
     if dry_run:
         return {'status': 'dry_run'}
+    handoff_events.notify_job_result(result, path=events_path, unit_id=unit_id, source='overnight_runner')
+    result = result if isinstance(result, dict) else {}
     status = _text(result.get('status'))
     if status in ('finished', 'failed', 'blocked'):
         outcome = status
@@ -300,7 +307,7 @@ def record_job_result(result, *, repository, title, issues, github, private_term
 
 def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, start=default_start,
              limit=DEFAULT_LIMIT, dry_run=True, executable='llm-router', github=None,
-             run_log_title=None, private_terms=()):
+             run_log_title=None, private_terms=(), events_path=None):
     """Plan (and unless dry_run, start) one overnight wave. Returns the plan dict.
 
     Order of work: preflight first, then the board read, then selection. No job starts if no
@@ -310,6 +317,9 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     Terminal results supplied by start are logged when github is configured. The
     default starter returns only a PID: retain dispatch metadata and mark the log
     pending for record_job_result rather than inventing a completed outcome.
+    A start result that already ended blocked, failed or without a result emits a
+    handoff event (#543) immediately, with or without github. events_path overrides
+    the default append-only event file.
     """
     wave_started_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
     preflight = run_preflight(run, executable)
@@ -372,12 +382,22 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
     for job, item in zip(plan['jobs'], planned):
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
         job['started_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        result = start(job['argv'])
+        try:
+            result = start(job['argv'])
+        except Exception as error:
+            result = {'status': 'refused' if isinstance(error, PermissionError) else 'error',
+                      'ok': False, 'reason': f'{type(error).__name__}: {error}'}
         plan['started'].append(result)
-        snapshot = {'started_at': job['started_at'], **result}
+        snapshot = {'started_at': job['started_at'], **(result if isinstance(result, dict) else {})}
+        snapshot.setdefault('job_id', f"overnight-{job['started_at']}-{job['number']}")
+        unit_id = f"{job['repo']}#{job['number']}"
+        if github is None:
+            handoff_events.notify_job_result(snapshot, path=events_path, unit_id=unit_id,
+                                             source='overnight_runner')
         job['run_log'] = record_job_result(
             snapshot, repository=job['repo'], title=plan['run_log_title'],
             issues=(job['number'],), github=github, private_terms=private_terms,
+            events_path=events_path, unit_id=unit_id,
         ) if github is not None else {'status': 'pending', 'reason':
                                      'Record saved run-job JSON with record_job_result and a GitHub transport'}
     return plan
