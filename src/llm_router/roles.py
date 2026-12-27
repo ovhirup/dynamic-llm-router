@@ -66,24 +66,35 @@ def role_order(policy, role):
     if role not in ROLES:
         raise config.ConfigError(f'unknown role {role!r}: use one of {", ".join(ROLES)}')
     custom = ((policy or {}).get('role_order') or {}).get(role)
-    order = list(custom) if isinstance(custom, list) and custom else list(DEFAULT_ROLE_ORDER[role])
+    explicit = isinstance(custom, list)
+    order = list(custom) if explicit else list(DEFAULT_ROLE_ORDER[role])
     if role in NEVER_LOCAL_ROLES:
         order = [w for w in order if w not in ('developer', 'aider-ollama', 'local', 'nativ')]
     if 'setup' in (policy or {}):
         from . import setup_profile
         enabled = setup_profile.validate_setup(policy['setup'])['enabled_workers']
         order = [worker for worker in order if worker in enabled]
-        if config.ORCHESTRATOR in enabled and config.ORCHESTRATOR not in order:
+        if not explicit and config.ORCHESTRATOR in enabled and config.ORCHESTRATOR not in order:
             order.append(config.ORCHESTRATOR)
-    elif config.ORCHESTRATOR not in order:
+    elif not explicit and config.ORCHESTRATOR not in order:
         order.append(config.ORCHESTRATOR)
     return order
 
 
-def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=True):
-    """Pick the best worker for `role` given live budget (`eligible` and `meters`)."""
-    policy = policy or config.load_policy()
+def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=True, *,
+                    exclude=(), author_worker=None):
+    """Pick a worker, or return blocked diagnostics immediately for an empty pool.
+
+    Review callers pass ``author_worker`` and any explicit ``exclude`` list;
+    neither a pin nor the orchestrator fallback can override these exclusions.
+    """
+    from . import setup_health
+    policy = config.load_policy() if policy is None else policy
     order = role_order(policy, role)
+    pin = setup_health.role_pin(policy, role)
+    selection_order = order
+    if pin:
+        selection_order = [pin['worker']] if pin['worker'] in order else []
     if eligible is None:
         sel = selection.select(0, policy=policy, cached_only=cached_only)
         eligible = sel.get('eligible') or []
@@ -94,21 +105,27 @@ def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=T
     eligible_set = set(eligible) | (set() if profile else {config.ORCHESTRATOR})
     threshold = ((policy.get('run_task') or {}).get('pacing') or {}).get('refuse_full_percent', 85)
     candidates = []
+    excluded = set(exclude)
+    gate_reasons = {}
     for worker in order:
-        if worker == config.ORCHESTRATOR:
-            if not profile or (worker in eligible_set and not config.blocked_worker(policy, worker)):
-                candidates.append(worker)
-            continue
-        if config.blocked_worker(policy, worker):
-            continue
-        if worker not in eligible_set:
-            continue
+        reason = setup_health.configured_worker_reason(policy, worker)
         used = meters.get(worker)
-        if type(used) in (int, float) and used >= threshold:
-            continue
-        candidates.append(worker)
-    chosen = candidates[0] if candidates else None if profile else config.ORCHESTRATOR
-    return {
+        if worker in excluded:
+            reason = 'explicit_exclusion'
+        elif role in NEVER_LOCAL_ROLES and worker == author_worker:
+            reason = 'change_author'
+        elif not reason and worker not in selection_order:
+            reason = 'saved_pin_selects_other_worker'
+        elif not reason and worker not in eligible_set:
+            reason = 'not_eligible'
+        elif not reason and worker != config.ORCHESTRATOR and type(used) in (int, float) and used >= threshold:
+            reason = 'pacing_threshold'
+        if reason:
+            gate_reasons[worker] = reason
+        else:
+            candidates.append(worker)
+    chosen = candidates[0] if candidates else None
+    result = {
         'role': role,
         'worker': chosen,
         'candidates': candidates,
@@ -116,6 +133,9 @@ def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=T
         'reason': 'handoff_to_orchestrator' if chosen == config.ORCHESTRATOR else
                   'no_eligible_worker' if chosen is None else 'role_budget_match',
     }
+    result.update(setup_health.selection_diagnostics(
+        policy, role, result, exclude=excluded, author_worker=author_worker, gate_reasons=gate_reasons))
+    return result
 
 
 def _norm_err(text):

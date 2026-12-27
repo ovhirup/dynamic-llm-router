@@ -115,13 +115,56 @@ names, anything under `~/.codex`, and symlinked destinations.
 
 When `setup.json` exists and neither `--config` nor `$LLM_ROUTER_CONFIG` is set, DLR loads
 `defaults <- config.json <- setup.json`: your existing `config.json` (binaries, timezone, custom
-settings) still applies, and is never modified; the setup profile decides worker candidates, role and
-class lists, reserves and orchestrator preferences. Three things from `config.json` always win: tools in
+settings) still applies, and is never modified; the setup profile decides worker candidates,
+explicit routing overrides, reserves and orchestrator preferences. Three things from `config.json` always win: tools in
 `never` are dropped from every list, a meter you set to `"enabled": false` stays off, and your
 `unmetered_workers` are kept alongside the setup ones. With an explicit `--config`/`$LLM_ROUTER_CONFIG`, that
 file is used alone, as before. Without a setup profile nothing changes.
 
 ## Automatic order, explicit overrides
+
+New setup profiles use version 2. They save worker permissions and explicit pins, but leave
+`role_order` and `class_order` empty unless a caller explicitly supplies overrides. An omitted
+list inherits current routing defaults (or the user's existing config override), filtered by setup's
+enabled workers. A saved role list is an explicit override, including an empty list: it does not
+gain workers or a Grok Bot fallback when defaults change. Pressing Enter at a reserve prompt
+also inherits the current default; entering a number saves that explicit reserve.
+
+Version 1 profiles remain supported. Their saved role/class lists have **unknown origin**: DLR
+cannot tell a copied setup snapshot from an intentional exclusion. They continue to apply and
+are never automatically rewritten or dropped, even when they match today's defaults.
+
+Inspect a specifically chosen profile and preview a selective migration:
+
+```sh
+python -m llm_router.setup_health health --profile /path/to/setup.json
+python -m llm_router.setup_health migrate --profile /path/to/setup.json --inherit-role judge
+# After checking the preview, explicitly approve replacing only that saved list:
+python -m llm_router.setup_health migrate --profile /path/to/setup.json --inherit-role judge --apply
+```
+
+Migration is dry-run by default. Repeat `--inherit-role` or `--inherit-class` to select further
+lists; no list is guessed or removed automatically. Applying removes only the selected saved
+lists and first writes a private exact-byte backup using the same guarded atomic writer as setup.
+Unselected lists, worker permissions, pins, reserves and orchestrator preferences remain intact.
+Remaining version 1 entries keep their unknown-origin label. No other config file is read or changed.
+An empty class list still uses the existing class-router fallback; migration removes a saved class
+list so it inherits the caller's current class defaults.
+
+Runner/refresh integrations can call `setup_health.routing_health(policy, saved_profile=fragment,
+eligible=eligible_workers, meters=meters, exclude=excluded_workers, author_worker=producer)`
+with their already merged policy and current observations. It reports every role's saved/default
+differences, provenance, pin, effective configured workers, and eligible workers. Configuration
+capability and current availability are separate: a saved judge list excluding Cursor never reports
+Cursor as enabled for reviews. The module command shows only the named profile plus packaged
+defaults; it does not discover or merge other personal settings or probe live meters.
+
+`roles.select_for_role(..., exclude=excluded_workers, author_worker=producer)` returns
+`status: blocked`, `reason: no_eligible_worker` and `explain` immediately if the pool is empty.
+Its diagnostics include saved lists/pins, exclusions, the producer, bans, enabled workers and
+per-worker rejection reasons. A review author cannot be selected for judge/advisor work, even
+through a saved pin or Grok Bot fallback. Queue and refresh callers must consume these callable
+reports; their integration is separate from this setup change.
 
 Dispatch keeps the #208 automatic order. Only enabled workers are candidates; disabled tools (including
 an auto-appended Grok Bot fallback) are filtered from every worker, class and role list.

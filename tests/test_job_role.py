@@ -37,6 +37,8 @@ class JobRoleTests(unittest.TestCase):
         (self.base / 'terms.txt').write_text('')
         for worker in ('codex', 'grok-build', 'cursor'):
             FakeWorkerHarness('ok').install(self.policy, worker)
+        # Role selection applies configuration gates; grok-build must be meter-enabled to match the fakes.
+        self.policy['quota']['grok-build']['enabled'] = True
 
     def select(self, chars, **kwargs):
         return {'eligible': ['codex', 'grok-build'],
