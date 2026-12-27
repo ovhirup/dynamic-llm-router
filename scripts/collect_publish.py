@@ -12,7 +12,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from llm_router import burn_down, config, live_jobs_feed, quota_service as qs
 from llm_router.telemetry_metrics import (
@@ -95,6 +95,16 @@ def _repo_origin(folder):
                 remote = urlsplit(origin)
             except ValueError:
                 return 'private', None
+            if remote.scheme == 'file':
+                if (remote.netloc.lower() not in ('', 'localhost')
+                        or remote.query or remote.fragment):
+                    return 'private', None
+                target = Path(unquote(remote.path, errors='strict'))
+                if not target.is_absolute():
+                    return 'private', None
+                if target.name == '.git':
+                    target = target.parent
+                return 'local', target.resolve()
             host, slug = remote.hostname, remote.path.lstrip('/')
             github = (remote.scheme in ('https', 'ssh') and host == 'github.com'
                       and not remote.query and not remote.fragment)
@@ -103,6 +113,8 @@ def _repo_origin(folder):
             github = host.rsplit('@', 1)[-1].lower() == 'github.com'
         else:
             target = Path(origin).expanduser()
+            if target.name == '.git':
+                target = target.parent
             return 'local', (folder / target).resolve()
         slug = slug.lower().rstrip('/')
         if slug.endswith('.git'):
@@ -118,7 +130,10 @@ def _classify_repo(path, origins):
     if not path:
         return classify_repo_path(path)
     try:
-        folder = Path(str(path)).resolve()
+        folder = Path(str(path))
+        if not folder.is_absolute():
+            return classify_repo_path(path)
+        folder = folder.resolve()
         visited = set()
         for _ in range(_MAX_ORIGIN_LOOKUPS):
             if folder in visited:
@@ -141,6 +156,22 @@ def _classify_repo(path, origins):
         return classify_repo_path(path)
 
 
+def _job_source_repo(jobs_dir, job_id):
+    """Read at most 4 KiB of router source metadata for one plain job folder."""
+    if (not isinstance(job_id, str) or not job_id or job_id in ('.', '..')
+            or any(char in job_id for char in ('/', '\\', '\0'))):
+        return None
+    try:
+        with (jobs_dir / 'clones' / job_id / 'source').open('rb') as source:
+            data = source.read(4097)
+        if len(data) > 4096:
+            return None
+        path = data.decode('utf-8').strip()
+        return path if '\0' not in path and Path(path).is_absolute() else None
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def load_job_records(policy, now, *, with_liveness=False):
     jobs_dir = config.policy_path(policy, 'run_job', 'jobs_dir', 'logs/jobs')
     origins = {}
@@ -154,12 +185,18 @@ def load_job_records(policy, now, *, with_liveness=False):
             row = job_record_from_stored(data, repo=repo, visibility=visibility)
             if row:
                 saved.append({**row, 'job_id': data['job_id']})
+    saved_by_id = {row['job_id']: row for row in saved}
     feed = live_jobs_feed.build_live_jobs_feed(policy, now=now, authoritative_only=True)
     running = []
     for item in feed.get('running') or ():
         if not isinstance(item, dict):
             continue
-        repo, visibility = _classify_repo(item.get('repo'), origins)
+        stored = saved_by_id.get(item.get('job_id'))
+        if stored is not None:
+            repo, visibility = stored['repo'], stored['visibility']
+        else:
+            source = _job_source_repo(jobs_dir, item.get('job_id'))
+            repo, visibility = _classify_repo(source or item.get('repo'), origins)
         row = job_record_from_running(item, repo=repo, visibility=visibility)
         if row:
             running.append({**row, 'job_id': item.get('job_id')})

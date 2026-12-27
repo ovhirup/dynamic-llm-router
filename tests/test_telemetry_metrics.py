@@ -32,6 +32,14 @@ class TelemetryMetricsTests(unittest.TestCase):
                                  (name, 'private'))
         self.assertEqual(metrics.classify_repo_path(None), ('unknown', 'private'))
 
+    def test_relative_repo_names_use_the_same_name_only_fallback(self):
+        for repo, expected in (('u592a', ('u592a', 'private')),
+                               ('nested/u592a', ('u592a', 'private')),
+                               ('dlr-lane-1', ('dynamic-llm-router', 'public')),
+                               ('nested/dlr-lane-1', ('dynamic-llm-router', 'public'))):
+            with self.subTest(repo=repo):
+                self.assertEqual(metrics.classify_repo_path(repo), expected)
+
     def test_normal_multi_worker_contract_and_input_purity(self):
         snapshots = [meter(used=20, hours=-1), meter(), meter('claude', 80)]
         jobs = [dict(worker='codex', repo='alpha', visibility='public', status='running'),

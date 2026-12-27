@@ -43,10 +43,11 @@ class CollectPublishTests(unittest.TestCase):
                                 'git@github.com:ovhirup/dynamic-llm-router.git')
         jobs = self.root / 'jobs'
         jobs.mkdir()
-        (jobs / 'saved.json').write_text(json.dumps(dict(
-            job_id='saved', repo=str(folder), worker='codex', status='committed',
-            finished_at=NOW.isoformat())))
-        live = dict(job_id='live', repo=str(folder), worker='claude', state='running',
+        for job_id in ('saved', 'live'):
+            (jobs / f'{job_id}.json').write_text(json.dumps(dict(
+                job_id=job_id, repo=str(folder), worker='codex', status='committed',
+                finished_at=NOW.isoformat())))
+        live = dict(job_id='live', repo=folder.name, worker='claude', state='running',
                     liveness_verified=True)
         with mock.patch.object(collector.live_jobs_feed, 'build_live_jobs_feed',
                                return_value={'running': [None, live]}), mock.patch.object(
@@ -54,6 +55,9 @@ class CollectPublishTests(unittest.TestCase):
             for _ in range(2):
                 rows = collector.load_job_records(self.policy, NOW)
                 self.assertEqual(len(rows), 2)
+                active = next(row for row in rows if row['worker'] == 'claude')
+                self.assertEqual(active['state'], 'running')
+                self.assertIsNone(active['finished_at'])
                 self.assertTrue(all((row['repo'], row['visibility']) ==
                                     ('dynamic-llm-router', 'public') for row in rows))
                 allocation = telemetry_metrics.compute_repo_allocation(rows)
@@ -69,6 +73,86 @@ class CollectPublishTests(unittest.TestCase):
             self.assertFalse(call.kwargs.get('shell', False))
             self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
             self.assertFalse(any(key.startswith('GIT_') for key in call.kwargs['env']))
+
+    def test_real_live_feed_classifies_unsaved_job_from_source_repo(self):
+        source = self.make_repo('original', 'git@github.com:ovhirup/dynamic-llm-router.git')
+        job_id = 'u592a-20261227-055500'
+        self.make_repo('wt/' + job_id)  # The worktree has no origin.
+        home = self.root / 'jobs' / 'clones' / job_id
+        home.mkdir(parents=True)
+        (home / 'source').write_text(str(source))
+        self.policy['run_job']['worktree_root'] = str(self.root / 'wt')
+        self.policy['run_task']['output_dir'] = str(self.root / 'out')
+        terms = self.root / 'terms.txt'
+        terms.write_text('')
+        self.policy['run_task']['private_terms_file'] = str(terms)
+        with mock.patch.object(collector.live_jobs_feed, 'authoritative_live_job_ids',
+                               return_value={job_id}):
+            rows = collector.load_job_records(self.policy, NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['repo'], rows[0]['visibility']),
+                         ('dynamic-llm-router', 'public'))
+        self.assertEqual(rows[0]['state'], 'running')
+        self.assertTrue(rows[0]['liveness_verified'])
+
+    def test_source_metadata_is_bounded_absolute_and_readable(self):
+        source = self.make_repo('original', 'git@github.com:ovhirup/dynamic-llm-router.git')
+        home = self.root / 'jobs' / 'clones' / 'live'
+        home.mkdir(parents=True)
+        metadata = home / 'source'
+        path = str(source).encode('utf-8')
+        live = dict(job_id='live', repo='u592a', worker='codex', state='running',
+                    liveness_verified=True)
+        cases = ((None, 'private'), (b'original', 'private'), (b'', 'private'),
+                 (b'\xff', 'private'), (b'/bad\0path', 'private'),
+                 (path.ljust(4097), 'private'), (path.ljust(4096), 'public'))
+        for content, visibility in cases:
+            with self.subTest(case='missing' if content is None else len(content)):
+                metadata.unlink(missing_ok=True)
+                if content is not None:
+                    metadata.write_bytes(content)
+                with mock.patch.object(collector.live_jobs_feed, 'build_live_jobs_feed',
+                                       return_value={'running': [live]}):
+                    rows = collector.load_job_records(self.policy, NOW)
+                self.assertEqual(rows[0]['visibility'], visibility)
+                self.assertEqual(rows[0]['repo'], 'dynamic-llm-router'
+                                 if visibility == 'public' else 'u592a')
+        with mock.patch.object(Path, 'open', side_effect=PermissionError()), mock.patch.object(
+                collector.live_jobs_feed, 'build_live_jobs_feed', return_value={'running': [live]}):
+            rows = collector.load_job_records(self.policy, NOW)
+        self.assertEqual((rows[0]['repo'], rows[0]['visibility']), ('u592a', 'private'))
+
+    def test_invalid_job_ids_are_never_joined_to_source_paths(self):
+        for job_id in (None, 42, '', '.', '..', '../other', '/absolute',
+                       'nested/job', 'nested\\job', 'bad\0job'):
+            with self.subTest(job_id=job_id):
+                jobs = mock.MagicMock()
+                self.assertIsNone(collector._job_source_repo(jobs, job_id))
+                jobs.__truediv__.assert_not_called()
+
+    def test_relative_saved_and_running_names_never_use_current_directory(self):
+        self.make_repo('u592a', 'git@github.com:ovhirup/dynamic-llm-router.git')
+        self.make_repo('nested/dlr-lane-1', 'git@example.invalid:owner/private.git')
+        jobs = self.root / 'jobs'
+        jobs.mkdir()
+        running = []
+        for index, repo in enumerate(('u592a', 'nested/dlr-lane-1')):
+            (jobs / f'{index}.json').write_text(json.dumps(dict(
+                job_id=f'saved-{index}', repo=repo, status='committed', worker='codex')))
+            running.append(dict(job_id=f'live-{index}', repo=repo, state='running',
+                                worker='claude', liveness_verified=True))
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(collector.live_jobs_feed, 'build_live_jobs_feed',
+                                   return_value={'running': running}), mock.patch.object(
+                    collector, '_repo_origin') as lookup:
+                rows = collector.load_job_records(self.policy, NOW)
+            lookup.assert_not_called()
+        finally:
+            os.chdir(previous)
+        self.assertEqual([(row['repo'], row['visibility']) for row in rows],
+                         [('u592a', 'private'), ('dynamic-llm-router', 'public')] * 2)
 
     def test_origin_url_formats_and_exact_identity(self):
         for index, origin in enumerate((
@@ -124,6 +208,25 @@ class CollectPublishTests(unittest.TestCase):
                              ('dynamic-llm-router', 'public'))
         self.assertEqual(run.call_count, 4)
         self.assertEqual(len({call.kwargs['cwd'] for call in run.call_args_list}), 4)
+
+    def test_file_and_dotgit_origins_follow_local_repositories(self):
+        source = self.make_repo('source with spaces',
+                                'git@github.com:ovhirup/dynamic-llm-router.git')
+        uri = source.as_uri()
+        for index, origin in enumerate((str(source / '.git'),
+                                        '../source with spaces/.git', uri,
+                                        uri + '/.git',
+                                        uri.replace('file:///', 'file://localhost/'),
+                                        uri.replace('file:///', 'file://localhost/') + '/.git')):
+            with self.subTest(index=index):
+                clone = self.make_repo(f'clone-{index}', origin)
+                cache = {}
+                self.assertEqual(collector._classify_repo(clone, cache),
+                                 ('dynamic-llm-router', 'public'))
+                self.assertNotIn(origin, repr(cache))
+        remote_file = self.make_repo('remote-file',
+                                     uri.replace('file:///', 'file://example.invalid/'))
+        self.assertEqual(collector._classify_repo(remote_file, {}), ('remote-file', 'private'))
 
     def test_local_origin_falls_back_on_last_folder_and_bounds_cycles_and_depth(self):
         terminal = self.make_repo('dlr-lane-1')
