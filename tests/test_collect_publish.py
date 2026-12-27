@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,6 +26,158 @@ class CollectPublishTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.policy = load_policy()
         self.policy['run_job']['jobs_dir'] = str(self.root / 'jobs')
+
+    def make_repo(self, name, origin=None):
+        folder = self.root / name
+        folder.mkdir(parents=True)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (['init', '-q'], *([['config', '--local', 'remote.origin.url', origin]]
+                                     if origin is not None else [])):
+            subprocess.run(['git', '-C', str(folder), *args], check=True,
+                           capture_output=True, text=True, env=env)
+        return folder
+
+    def test_origin_classifies_saved_and_running_u592a_and_caches_per_run(self):
+        folder = self.make_repo('build-clones/u592a',
+                                'git@github.com:ovhirup/dynamic-llm-router.git')
+        jobs = self.root / 'jobs'
+        jobs.mkdir()
+        (jobs / 'saved.json').write_text(json.dumps(dict(
+            job_id='saved', repo=str(folder), worker='codex', status='committed',
+            finished_at=NOW.isoformat())))
+        live = dict(job_id='live', repo=str(folder), worker='claude', state='running',
+                    liveness_verified=True)
+        with mock.patch.object(collector.live_jobs_feed, 'build_live_jobs_feed',
+                               return_value={'running': [None, live]}), mock.patch.object(
+                collector.subprocess, 'run', wraps=subprocess.run) as run:
+            for _ in range(2):
+                rows = collector.load_job_records(self.policy, NOW)
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all((row['repo'], row['visibility']) ==
+                                    ('dynamic-llm-router', 'public') for row in rows))
+                allocation = telemetry_metrics.compute_repo_allocation(rows)
+                self.assertEqual(allocation, [dict(repo='dynamic-llm-router', visibility='public',
+                                                   jobs_count=2, share_pct=100.0,
+                                                   by_worker={'claude': 50.0, 'codex': 50.0})])
+        self.assertEqual(run.call_count, 2)  # Shared by saved/live, fresh on the next run.
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0], ['git', 'config', '--local', '--no-includes',
+                                            '--get', 'remote.origin.url'])
+            self.assertEqual(call.kwargs['cwd'], folder.resolve())
+            self.assertLessEqual(call.kwargs['timeout'], 2)
+            self.assertFalse(call.kwargs.get('shell', False))
+            self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertFalse(any(key.startswith('GIT_') for key in call.kwargs['env']))
+
+    def test_origin_url_formats_and_exact_identity(self):
+        for index, origin in enumerate((
+                'git@github.com:ovhirup/dynamic-llm-router',
+                'git@github.com:ovhirup/dynamic-llm-router.git',
+                'ssh://git@github.com/ovhirup/dynamic-llm-router',
+                'ssh://git@github.com/ovhirup/dynamic-llm-router.git',
+                'https://github.com/ovhirup/dynamic-llm-router',
+                'https://github.com/ovhirup/dynamic-llm-router.git',
+                'https://synthetic-user:synthetic-password@github.com/ovhirup/dynamic-llm-router.git',
+        )):
+            with self.subTest(index=index):
+                folder = self.make_repo(f'arbitrary-{index}', origin)
+                cache = {}
+                self.assertEqual(collector._classify_repo(folder, cache),
+                                 ('dynamic-llm-router', 'public'))
+                self.assertNotIn(origin, repr(cache))
+                self.assertNotIn('synthetic-password', repr(cache))
+
+    def test_other_origins_override_dlr_folder_names(self):
+        for index, origin in enumerate((
+                'git@github.com:ovhirup/something-else.git',
+                'https://github.com/another-owner/dynamic-llm-router',
+                'ssh://git@github.com/ovhirup/dynamic-llm-router-private.git',
+                'git@example.invalid:ovhirup/dynamic-llm-router.git',
+                'https://github.com.example.invalid/ovhirup/dynamic-llm-router',
+                'https://github.com/ovhirup/dynamic-llm-router/extra',
+                'https://[invalid/ovhirup/dynamic-llm-router',
+        )):
+            with self.subTest(index=index):
+                folder = self.make_repo(f'other-{index}/dlr-day-9', origin)
+                self.assertEqual(collector._classify_repo(folder, {}), ('dlr-day-9', 'private'))
+        namesake = self.make_repo('other-owner/dynamic-llm-router',
+                                  'https://github.com/another-owner/dynamic-llm-router')
+        repo, visibility = collector._classify_repo(namesake, {})
+        allocation = telemetry_metrics.compute_repo_allocation([
+            dict(repo='dynamic-llm-router', visibility='public'),
+            dict(repo=repo, visibility=visibility)])
+        self.assertEqual(next(row for row in allocation if row['repo'] == 'dynamic-llm-router')
+                         ['visibility'], 'public')
+        self.assertEqual(visibility, 'private')
+
+    def test_local_origins_follow_three_hops_and_share_lookups(self):
+        github = self.make_repo('original', 'git@github.com:ovhirup/dynamic-llm-router.git')
+        first = self.make_repo('first', str(github))
+        second = self.make_repo('second', '../first')
+        third = self.make_repo('third', str(second))
+        cache = {}
+        with mock.patch.object(collector.subprocess, 'run', wraps=subprocess.run) as run:
+            self.assertEqual(collector._classify_repo(third, cache),
+                             ('dynamic-llm-router', 'public'))
+            self.assertEqual(collector._classify_repo(second, cache),
+                             ('dynamic-llm-router', 'public'))
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(len({call.kwargs['cwd'] for call in run.call_args_list}), 4)
+
+    def test_local_origin_falls_back_on_last_folder_and_bounds_cycles_and_depth(self):
+        terminal = self.make_repo('dlr-lane-1')
+        clone = self.make_repo('task', str(terminal))
+        self.assertEqual(collector._classify_repo(clone, {}), ('dynamic-llm-router', 'public'))
+        private = self.make_repo('private-terminal')
+        misleading = self.make_repo('dlr-day-2', str(private))
+        self.assertEqual(collector._classify_repo(misleading, {}), ('private-terminal', 'private'))
+        missing = self.make_repo('gone-target', str(self.root / 'missing/dlr-lane'))
+        self.assertEqual(collector._classify_repo(missing, {}), ('dynamic-llm-router', 'public'))
+        a = self.make_repo('cycle-a', '../cycle-b')
+        self.make_repo('cycle-b', '../cycle-a')
+        with mock.patch.object(collector.subprocess, 'run', wraps=subprocess.run) as run:
+            self.assertEqual(collector._classify_repo(a, {}), ('cycle-a', 'private'))
+        self.assertEqual(run.call_count, 2)
+        for index in range(7):
+            self.make_repo(f'chain-{index}', f'../chain-{index + 1}')
+        with mock.patch.object(collector.subprocess, 'run', wraps=subprocess.run) as run:
+            self.assertEqual(collector._classify_repo(self.root / 'chain-0', {}),
+                             ('chain-4', 'private'))
+        self.assertEqual(run.call_count, 4)
+
+    def test_missing_nonrepo_and_originless_folders_use_name_fallback(self):
+        parent = self.make_repo('parent', 'git@github.com:ovhirup/dynamic-llm-router.git')
+        for name, expected in (('u592a', ('u592a', 'private')),
+                               ('dlr-lane', ('dynamic-llm-router', 'public')),
+                               ('dlr-lane-1', ('dynamic-llm-router', 'public')),
+                               ('dynamic-llm-router-private', ('dynamic-llm-router-private', 'private'))):
+            with self.subTest(name=name):
+                with mock.patch.object(collector.subprocess, 'run') as run:
+                    self.assertEqual(collector._classify_repo(self.root / 'missing' / name, {}),
+                                     expected)
+                    child = parent / name
+                    child.mkdir()
+                    self.assertEqual(collector._classify_repo(child, {}), expected)
+                run.assert_not_called()
+                originless = self.make_repo('originless/' + name)
+                self.assertEqual(collector._classify_repo(originless, {}), expected)
+
+    def test_git_errors_and_timeouts_fall_back_and_are_cached(self):
+        public = self.make_repo('dlr-lane-1')
+        private = self.make_repo('u592a')
+        for result in (OSError(), subprocess.TimeoutExpired('git', 2),
+                       UnicodeError(), subprocess.CompletedProcess([], 1, '', ''),
+                       subprocess.CompletedProcess([], 0, '', '')):
+            options = {'side_effect': result} if isinstance(result, Exception) else {'return_value': result}
+            with self.subTest(result=type(result).__name__), mock.patch.object(
+                    collector.subprocess, 'run', **options) as run:
+                cache = {}
+                for _ in range(2):
+                    self.assertEqual(collector._classify_repo(public, cache),
+                                     ('dynamic-llm-router', 'public'))
+                    self.assertEqual(collector._classify_repo(private, cache), ('u592a', 'private'))
+                self.assertEqual(run.call_count, 2)
 
     def test_collects_live_manual_run_with_no_saved_record_or_lane(self):
         job = dict(job_id='manual', worker='codex', state='running',
