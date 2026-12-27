@@ -3,9 +3,12 @@
 No files, clocks, processes, network, or provider APIs are accessed. Callers supply
 an aware ``now`` and iterable mappings (one record per observation/job/PR/window):
 
-* quota_snapshots: worker, window, percent_used, read_at, reset_at; optional label
-  and status (omitted or 'ok'). Timestamps accept aware datetimes or ISO strings.
-  Supply historical observations as well to obtain a burn rate.
+* quota_snapshots: worker, window, percent_used, read_at, reset_at; optional expires_at
+  (observation freshness, distinct from quota reset), label and status (omitted or 'ok').
+  Timestamps accept aware datetimes or ISO strings.
+  Only cached observation rows supply current state. Usage-history rows carry
+  ``_history=True`` and supply burn-rate samples only; their windows do not
+  affect observation freshness. Supply earlier samples to obtain a burn rate.
 * job_records: worker (or final entry in workers), repo, visibility, status/state,
   finished_at, tests_status, tests_skipped. Running/testing/committing/active jobs
   without a finish time are WIP. Missing worker/repo names become 'unknown'.
@@ -24,6 +27,7 @@ Only the returned contract fields are emitted; publishing/sanitization is separa
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import math
+from pathlib import Path
 
 
 STALE_AFTER_SECONDS = 1800
@@ -61,6 +65,12 @@ def _percent(value):
 
 
 def _count(value):
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _optional_count(value):
+    if value is None:
+        return None
     return value if type(value) is int and value >= 0 else 0
 
 
@@ -112,12 +122,13 @@ def _burn_rate(rows, latest, now):
 
 def compute_workers(quota_snapshots, job_records, *, now, workers=(),
                     stale_after_seconds=STALE_AFTER_SECONDS):
-    """Latest reading per worker/window; any unknown window makes a worker stale.
+    """Latest observation per worker/window; unknown observations make workers stale.
 
     Freshness is inclusive at the cutoff (default 30 minutes). Future, malformed,
     expired-reset or explicitly unknown readings fail closed. The most-used window
     supplies utilization, countdown and burn rate. An exhausted fresh window wins
     over activity; otherwise fresh workers are active or idle according to WIP.
+    History rows contribute only to burn rate, never current state or freshness.
     """
     now = _clock(now)
     if not _number(stale_after_seconds) or stale_after_seconds < 0:
@@ -133,18 +144,25 @@ def compute_workers(quota_snapshots, job_records, *, now, workers=(),
     result = []
     for worker in sorted(ids):
         latest = []
-        stale = not grouped[worker]
+        stale = False
         for window, rows in sorted(grouped[worker].items()):
+            observations = [r for r in rows if not r.get('_history')]
+            if not observations:
+                continue
             # An undated reading cannot safely be ordered against known evidence.
-            if any(_time(r.get('read_at')) is None for r in rows):
+            if any(_time(r.get('read_at')) is None for r in observations):
                 stale = True
                 continue
-            row = max(enumerate(rows), key=lambda pair: (_time(pair[1]['read_at']), pair[0]))[1]
+            row = max(enumerate(observations),
+                      key=lambda pair: (_time(pair[1]['read_at']), pair[0]))[1]
             read, reset = _time(row['read_at']), _time(row.get('reset_at'))
+            expires = _time(row.get('expires_at'))
             if (not _valid_reading(row, now) or (now - read).total_seconds() > stale_after_seconds
+                    or (expires is not None and expires <= now)
                     or (reset is not None and reset <= now)):
                 stale = True
             latest.append((window, row))
+        stale = stale or not latest
         selected = max(latest, key=lambda item: (
             _percent(item[1].get('percent_used')) or 0, item[0])) if latest else None
         row = selected[1] if selected else {}
@@ -170,6 +188,9 @@ def compute_resets(reset_history, *, now):
     absence from measured zero utilization. Caller supplies one row per window.
     """
     now = _clock(now)
+    if reset_history is None:
+        return dict(utilized_pct_avg=None, wasted_pct_avg=None,
+                    completed_windows=None, history=[])
     history = []
     for row in reset_history:
         end = _time(row.get('window_end'))
@@ -219,10 +240,11 @@ def compute_flow(job_records, pr_records, *, now):
     Zero-skip pass rate uses all jobs finished in that interval as denominator.
     Only tests_status='passed' with explicit integer tests_skipped=0 passes;
     absent/failed/skipped evidence cannot inflate the numerator. No runs -> null.
+    ``pr_records=None`` means the PR source was unavailable (counts stay null).
     """
     now = _clock(now)
     cutoff = now - timedelta(days=7)
-    job_records, pr_records = list(job_records), list(pr_records)
+    job_records = list(job_records)
 
     def recent(value):
         moment = _time(value)
@@ -232,12 +254,16 @@ def compute_flow(job_records, pr_records, *, now):
     passed = sum(job.get('tests_status') == 'passed'
                  and type(job.get('tests_skipped')) is int and job['tests_skipped'] == 0
                  for job in finished)
-    return dict(prs_merged_7d=sum(pr.get('state') == 'merged' and recent(pr.get('merged_at'))
-                                 for pr in pr_records),
-                prs_open_waiting_ci=sum(pr.get('state') == 'open' and pr.get('waiting') == 'ci'
-                                        for pr in pr_records),
-                prs_open_waiting_review=sum(pr.get('state') == 'open'
-                                            and pr.get('waiting') == 'review' for pr in pr_records),
+    if pr_records is None:
+        pr_fields = dict(prs_merged_7d=None, prs_open_waiting_ci=None, prs_open_waiting_review=None)
+    else:
+        prs = list(pr_records)
+        pr_fields = dict(
+            prs_merged_7d=sum(pr.get('state') == 'merged' and recent(pr.get('merged_at')) for pr in prs),
+            prs_open_waiting_ci=sum(pr.get('state') == 'open' and pr.get('waiting') == 'ci' for pr in prs),
+            prs_open_waiting_review=sum(pr.get('state') == 'open' and pr.get('waiting') == 'review'
+                                         for pr in prs))
+    return dict(**pr_fields,
                 zero_skip_pass_rate_pct=100.0 * passed / len(finished) if finished else None,
                 wip_active_jobs=sum(_active(job) for job in job_records))
 
@@ -248,15 +274,23 @@ def compute_backlog(issue_counts, *, completed_issues_7d):
     Runway <2 days is critical, [2,7) low, >=7 healthy. Zero ready is always
     critical. No delivery evidence means null runway; positive ready is healthy
     until a measured consumption rate establishes a finite threshold crossing.
-    Invalid or missing counts default to zero, not speculative throughput.
+    Explicit null counts stay unknown instead of becoming zero.
     """
-    ready = _count(issue_counts.get('ready_issues_count'))
-    delivered = _count(completed_issues_7d)
-    runway = ready * 7.0 / delivered if delivered else None
-    health = ('critical' if ready == 0 or (runway is not None and runway < 2)
-              else 'low' if runway is not None and runway < 7 else 'healthy')
-    return dict(ready_issues_count=ready,
-                ideas_backlog_count=_count(issue_counts.get('ideas_backlog_count')),
+    issue_counts = issue_counts or {}
+    ready = _optional_count(issue_counts.get('ready_issues_count'))
+    ideas = _optional_count(issue_counts.get('ideas_backlog_count'))
+    delivered = (_optional_count(completed_issues_7d) if completed_issues_7d is not None
+                 else None)
+    runway = ready * 7.0 / delivered if (ready is not None and delivered) else None
+    if ready is None:
+        health = 'healthy'
+    elif ready == 0 or (runway is not None and runway < 2):
+        health = 'critical'
+    elif runway is not None and runway < 7:
+        health = 'low'
+    else:
+        health = 'healthy'
+    return dict(ready_issues_count=ready, ideas_backlog_count=ideas,
                 estimated_runway_days=runway, health=health)
 
 
@@ -293,16 +327,261 @@ def build_metrics(quota_snapshots=(), job_records=(), reset_history=(), issue_co
     Iterables are materialized once, so generators work too. Inputs must use the
     record shapes described in the module docstring. This returns a JSON-safe dict;
     serialization, collection of source data, privacy filtering and I/O belong to
-    callers. No contribution from absent evidence is treated as a measurement.
+    callers. ``pr_records=None`` and ``issue_counts=None`` keep unknown fields null.
     """
     now = _clock(now)
-    jobs, prs = list(job_records), list(pr_records)
+    jobs = list(job_records)
     worker_metrics = compute_workers(quota_snapshots, jobs, now=now, workers=workers,
                                      stale_after_seconds=stale_after_seconds)
     resets = compute_resets(reset_history, now=now)
-    flow = compute_flow(jobs, prs, now=now)
+    flow = compute_flow(jobs, pr_records, now=now)
+    backlog_counts = (issue_counts if issue_counts is not None
+                      else dict(ready_issues_count=None, ideas_backlog_count=None))
     return dict(schema_version='1.0', generated_at=_iso(now), refresh_interval_seconds=300,
                 optimization_score=compute_optimization_score(worker_metrics, resets, flow),
                 workers=worker_metrics, resets=resets, repo_allocation=compute_repo_allocation(jobs),
-                flow=flow, backlog=compute_backlog(issue_counts or {},
+                flow=flow, backlog=compute_backlog(backlog_counts,
                                                   completed_issues_7d=flow['prs_merged_7d']))
+
+
+_PUBLIC_REPO_NAMES = frozenset(('dynamic-llm-router', 'ovhirup/dynamic-llm-router'))
+
+
+def classify_repo_path(path):
+    """Map a local repo path to a metrics repo name and visibility (no I/O)."""
+    name = Path(str(path or '')).name
+    if name in _PUBLIC_REPO_NAMES or name == 'dynamic-llm-router' or name.startswith('dlr-day-'):
+        return 'dynamic-llm-router', 'public'
+    if not name:
+        return 'unknown', 'private'
+    return name, 'private'
+
+
+def tests_skipped_from_job(data):
+    """Integer tests_skipped from a run-job record, or None when not derivable."""
+    if not isinstance(data, dict):
+        return None
+    skipped = data.get('tests_skipped')
+    if type(skipped) is int and skipped >= 0:
+        return skipped
+    tests = data.get('tests') or ()
+    last = tests[-1] if tests else {}
+    if isinstance(last, dict):
+        if type(last.get('skipped')) is int:
+            return max(0, last['skipped'])
+        tail = last.get('tail') or ''
+        code = last.get('returncode')
+        if tail and type(code) is int:
+            from . import gate
+            summary = gate.parse_pytest_summary(tail)
+            if summary['authentic']:
+                return summary['skipped']
+            unit = gate.evaluate_unittest_output(code, tail)
+            if unit.get('ok'):
+                return 0
+            if unit.get('ran'):
+                return None
+    return None
+
+
+def job_record_from_stored(data, *, repo=None, visibility=None):
+    """Normalize a saved ``logs/jobs/*.json`` dict into a ``job_records`` row."""
+    if not isinstance(data, dict):
+        return None
+    workers = data.get('workers') or ()
+    worker = workers[-1] if isinstance(workers, list) and workers else data.get('worker')
+    repo_name = repo
+    vis = visibility
+    if repo_name is None:
+        repo_name, vis = classify_repo_path(data.get('repo'))
+    row = dict(worker=worker, repo=repo_name, visibility=vis or 'private',
+               status=data.get('status'), state=data.get('status'),
+               finished_at=data.get('finished_at'), tests_status=data.get('tests_status'),
+               tests_skipped=tests_skipped_from_job(data))
+    return row
+
+
+def job_record_from_running(feed_row, *, repo=None, visibility=None):
+    """Normalize a live jobs feed running row into a ``job_records`` row."""
+    if not isinstance(feed_row, dict):
+        return None
+    repo_name = repo
+    vis = visibility
+    if repo_name is None:
+        repo_name, vis = classify_repo_path(feed_row.get('repo'))
+    state = feed_row.get('state') or feed_row.get('status')
+    return dict(worker=feed_row.get('worker'), repo=repo_name, visibility=vis or 'private',
+                status=state, state=state, finished_at=None,
+                liveness_verified=feed_row.get('liveness_verified') is True,
+                tests_status=feed_row.get('tests_status'),
+                tests_skipped=tests_skipped_from_job(feed_row))
+
+
+def merge_job_records_for_metrics(saved_rows, running_rows):
+    """Merge saved jobs with verified live runs, including runs not yet saved.
+
+    Unverified orphan worktrees are ignored. Stale saved rows absent from the
+    live set lose their active state; no completion timestamp is invented.
+    """
+    saved = [row for row in saved_rows if isinstance(row, dict) and row.get('job_id')]
+    saved_ids = {row['job_id'] for row in saved}
+    scheduler_running = []
+    for row in running_rows:
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get('job_id')
+        if not job_id or (job_id not in saved_ids and row.get('liveness_verified') is not True):
+            continue
+        scheduler_running.append(row)
+    running_ids = {row['job_id'] for row in scheduler_running}
+    normalized = []
+    for row in saved:
+        payload = {key: value for key, value in row.items() if key != 'job_id'}
+        job_id = row['job_id']
+        if job_id not in running_ids:
+            state = payload.get('state', payload.get('status'))
+            if not payload.get('finished_at') and state in ACTIVE_STATES:
+                payload = dict(payload, state='done', status='committed')
+        normalized.append({**payload, 'job_id': job_id})
+    return merge_job_records(normalized, scheduler_running)
+
+
+def merge_job_records(saved_rows, running_rows):
+    """Saved jobs plus scheduler running jobs; running entries override same job_id."""
+    by_id = {}
+    order = []
+    for row in saved_rows:
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get('job_id')
+        key = job_id or id(row)
+        if key not in by_id:
+            order.append(key)
+        by_id[key] = {k: v for k, v in row.items() if k != 'job_id'}
+    for row in running_rows:
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get('job_id')
+        if not job_id:
+            continue
+        payload = {k: v for k, v in row.items() if k != 'job_id'}
+        if job_id not in by_id:
+            order.append(job_id)
+        by_id[job_id] = payload
+    return [by_id[key] for key in order]
+
+
+def quota_snapshots_from_observation(worker, observation):
+    """Expand one cached ``*_quota_observation.json`` payload into snapshot rows."""
+    if not isinstance(observation, dict):
+        return []
+    evidence = observation.get('evidence') or {}
+    windows = evidence.get('windows') if isinstance(evidence, dict) else None
+    if not isinstance(windows, dict):
+        return []
+    read_at = observation.get('read_at')
+    status = observation.get('status') or 'ok'
+    rows = []
+    for window, row in windows.items():
+        if not isinstance(row, dict):
+            continue
+        rows.append(dict(worker=worker, window=window,
+                         percent_used=row.get('percent_used'),
+                         read_at=row.get('read_at') or row.get('observed_at') or read_at,
+                         reset_at=row.get('reset_at'),
+                         expires_at=row.get('expires_at'),
+                         status=status))
+    return rows
+
+
+def quota_snapshots_from_usage_history(history_rows):
+    """Map burn-down history to burn-rate samples, never current quota state."""
+    rows = []
+    for item in history_rows or ():
+        if not isinstance(item, dict) or not item.get('worker'):
+            continue
+        rows.append(dict(worker=item['worker'], window=item.get('window') or 'weekly',
+                         percent_used=item.get('percent_used'),
+                         read_at=item.get('collected_at'),
+                         reset_at=item.get('reset_at'),
+                         status='ok', _history=True))
+    return rows
+
+
+def reset_history_from_usage_history(history_rows, *, now):
+    """Completed quota windows from historical readings (utilization at prior reset_at)."""
+    now = _clock(now)
+    if history_rows is None:
+        return None
+    grouped = defaultdict(list)
+    for item in history_rows or ():
+        if not isinstance(item, dict) or not item.get('worker'):
+            continue
+        read = _time(item.get('collected_at'))
+        reset = _time(item.get('reset_at'))
+        used = _percent(item.get('percent_used'))
+        if read is None or reset is None or used is None or read > now or read >= reset:
+            continue
+        grouped[(item['worker'], item.get('window') or 'weekly', reset)].append((read, used))
+    history = []
+    for (worker, _window, reset), points in sorted(grouped.items()):
+        if reset <= now:
+            _read, used = max(points, key=lambda point: point[0])
+            history.append(dict(worker=worker, window_end=_iso(reset), utilized_pct=used))
+    return history
+
+
+def _status_check_awaiting_ci(row):
+    """True when a CheckRun or StatusContext rollup row is still waiting on CI."""
+    if not isinstance(row, dict):
+        return False
+    for key in ('state', 'status'):
+        value = row.get(key)
+        if isinstance(value, str) and value.upper() in ('PENDING', 'IN_PROGRESS', 'QUEUED'):
+            return True
+    return False
+
+
+def pr_record_from_github_item(item):
+    """Convert one ``gh pr list --json`` object into a pr_records row."""
+    if not isinstance(item, dict):
+        return None
+    state = item.get('state', '').lower()
+    merged = item.get('mergedAt')
+    if merged:
+        state = 'merged'
+    waiting = None
+    if state == 'open':
+        rollup = item.get('statusCheckRollup') or []
+        pending = any(_status_check_awaiting_ci(row) for row in rollup)
+        waiting = 'ci' if pending else 'review'
+    return dict(state=state, merged_at=merged, waiting=waiting)
+
+
+def pr_records_from_github_json(payload):
+    """Parse gh JSON output (list or {"data": [...]}) into pr_records rows."""
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = payload.get('data') or payload.get('items') or ()
+    else:
+        return None
+    rows = []
+    for item in items:
+        row = pr_record_from_github_item(item)
+        if row:
+            rows.append(row)
+    return rows
+
+
+def issue_counts_from_github_json(payload):
+    """Parse gh issue-count JSON into issue_counts; None when unavailable."""
+    if payload is None:
+        return None
+    if isinstance(payload, dict):
+        ready = payload.get('ready_issues_count', payload.get('ready'))
+        ideas = payload.get('ideas_backlog_count', payload.get('ideas'))
+        if ready is None and ideas is None:
+            return None
+        return dict(ready_issues_count=ready, ideas_backlog_count=ideas)
+    return None

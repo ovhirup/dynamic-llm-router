@@ -438,7 +438,7 @@
         "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used) + "%\"></span></div>" +
         "<p class=\"meta\">Utilization <strong>" + fmtPct(used) + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
         "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(remaining) + "</strong></p>" +
-        "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : 0) + "</strong></p>";
+        "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : "—") + "</strong></p>";
       grid.appendChild(card);
       workerResetMeta[w.id] = {
         id: w.id,
