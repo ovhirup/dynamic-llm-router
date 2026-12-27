@@ -268,13 +268,25 @@ class TelemetryMetricsTests(unittest.TestCase):
                 percent_used=35, read_at=read_at, expires_at=expires_at, reset_at=reset_at)))))
         history = [dict(worker='codex', window='weekly', percent_used=35,
                         collected_at=read_at, reset_at=reset_at)]
-        merged = metrics.merge_quota_snapshot_rows(
-            observation, metrics.quota_snapshots_from_usage_history(history))
-        self.assertEqual(len(merged), 1)
+        merged = observation + metrics.quota_snapshots_from_usage_history(history)
         self.assertEqual(merged[0].get('expires_at'), expires_at)
         worker = metrics.compute_workers(merged, [], now=NOW)[0]
         self.assertIsNone(worker['used_pct'])
         self.assertEqual(worker['status'], 'stale')
+
+    def test_usage_history_alone_never_supplies_current_state(self):
+        for used in (0, 35, 100):
+            with self.subTest(used=used):
+                history = [dict(worker='codex', window='weekly', percent_used=used,
+                                collected_at=stamp(-0.1), reset_at=stamp(24))]
+                original = deepcopy(history)
+                rows = metrics.quota_snapshots_from_usage_history(history)
+                self.assertTrue(rows[0]['_history'])
+                worker = metrics.compute_workers(rows, [], now=NOW)[0]
+                self.assertEqual(worker['status'], 'stale')
+                for key in ('used_pct', 'remaining_pct', 'burn_rate_pct_per_hour'):
+                    self.assertIsNone(worker[key])
+                self.assertEqual(history, original)
 
     def test_reset_history_counts_each_expired_window_once_without_next_reading(self):
         def point(hours, reset, used):
@@ -312,7 +324,9 @@ class TelemetryMetricsTests(unittest.TestCase):
             self.assertAlmostEqual(sum(row['by_worker'].values()), 100)
 
     def test_quota_history_enables_burn_rate(self):
-        snapshots = [meter(used=20, hours=-2), meter(used=40)]
+        snapshots = metrics.quota_snapshots_from_usage_history([dict(
+            worker='codex', window='daily', percent_used=20,
+            collected_at=stamp(-2), reset_at=stamp(4))]) + [meter(used=40)]
         self.assertEqual(metrics.compute_workers(snapshots, [], now=NOW)[0]['burn_rate_pct_per_hour'],
                          10.0)
 

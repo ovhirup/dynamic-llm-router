@@ -6,7 +6,9 @@ an aware ``now`` and iterable mappings (one record per observation/job/PR/window
 * quota_snapshots: worker, window, percent_used, read_at, reset_at; optional expires_at
   (observation freshness, distinct from quota reset), label and status (omitted or 'ok').
   Timestamps accept aware datetimes or ISO strings.
-  Supply historical observations as well to obtain a burn rate.
+  Only cached observation rows supply current state. Usage-history rows carry
+  ``_history=True`` and supply burn-rate samples only; their windows do not
+  affect observation freshness. Supply earlier samples to obtain a burn rate.
 * job_records: worker (or final entry in workers), repo, visibility, status/state,
   finished_at, tests_status, tests_skipped. Running/testing/committing/active jobs
   without a finish time are WIP. Missing worker/repo names become 'unknown'.
@@ -120,12 +122,13 @@ def _burn_rate(rows, latest, now):
 
 def compute_workers(quota_snapshots, job_records, *, now, workers=(),
                     stale_after_seconds=STALE_AFTER_SECONDS):
-    """Latest reading per worker/window; any unknown window makes a worker stale.
+    """Latest observation per worker/window; unknown observations make workers stale.
 
     Freshness is inclusive at the cutoff (default 30 minutes). Future, malformed,
     expired-reset or explicitly unknown readings fail closed. The most-used window
     supplies utilization, countdown and burn rate. An exhausted fresh window wins
     over activity; otherwise fresh workers are active or idle according to WIP.
+    History rows contribute only to burn rate, never current state or freshness.
     """
     now = _clock(now)
     if not _number(stale_after_seconds) or stale_after_seconds < 0:
@@ -141,13 +144,17 @@ def compute_workers(quota_snapshots, job_records, *, now, workers=(),
     result = []
     for worker in sorted(ids):
         latest = []
-        stale = not grouped[worker]
+        stale = False
         for window, rows in sorted(grouped[worker].items()):
+            observations = [r for r in rows if not r.get('_history')]
+            if not observations:
+                continue
             # An undated reading cannot safely be ordered against known evidence.
-            if any(_time(r.get('read_at')) is None for r in rows):
+            if any(_time(r.get('read_at')) is None for r in observations):
                 stale = True
                 continue
-            row = max(enumerate(rows), key=lambda pair: (_time(pair[1]['read_at']), pair[0]))[1]
+            row = max(enumerate(observations),
+                      key=lambda pair: (_time(pair[1]['read_at']), pair[0]))[1]
             read, reset = _time(row['read_at']), _time(row.get('reset_at'))
             expires = _time(row.get('expires_at'))
             if (not _valid_reading(row, now) or (now - read).total_seconds() > stale_after_seconds
@@ -155,6 +162,7 @@ def compute_workers(quota_snapshots, job_records, *, now, workers=(),
                     or (reset is not None and reset <= now)):
                 stale = True
             latest.append((window, row))
+        stale = stale or not latest
         selected = max(latest, key=lambda item: (
             _percent(item[1].get('percent_used')) or 0, item[0])) if latest else None
         row = selected[1] if selected else {}
@@ -487,7 +495,7 @@ def quota_snapshots_from_observation(worker, observation):
 
 
 def quota_snapshots_from_usage_history(history_rows):
-    """Map burn-down ``usage_snapshots.jsonl`` rows into quota snapshot inputs."""
+    """Map burn-down history to burn-rate samples, never current quota state."""
     rows = []
     for item in history_rows or ():
         if not isinstance(item, dict) or not item.get('worker'):
@@ -496,25 +504,8 @@ def quota_snapshots_from_usage_history(history_rows):
                          percent_used=item.get('percent_used'),
                          read_at=item.get('collected_at'),
                          reset_at=item.get('reset_at'),
-                         status='ok'))
+                         status='ok', _history=True))
     return rows
-
-
-def _quota_snapshot_identity(row):
-    return (_name(row.get('worker')), _name(row.get('window')), _time(row.get('read_at')))
-
-
-def merge_quota_snapshot_rows(observation_rows, history_rows):
-    """Append history without superseding cached observation samples on the same read_at."""
-    merged = list(observation_rows or ())
-    seen = {ident for row in merged if (ident := _quota_snapshot_identity(row))[2] is not None}
-    for row in history_rows or ():
-        ident = _quota_snapshot_identity(row)
-        if ident[2] is None or ident in seen:
-            continue
-        merged.append(row)
-        seen.add(ident)
-    return merged
 
 
 def reset_history_from_usage_history(history_rows, *, now):

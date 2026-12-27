@@ -34,8 +34,12 @@ The publisher never discovers or reads credential files.
 
 The repository ships ``scripts/collect_publish.py`` for the five-minute workflow. It
 reads quota observation caches and ``usage_snapshots.jsonl`` history under your DLR
-state directory (one shared history load for burn rate and reset windows), merges
-saved job logs with live running jobs from ``live_jobs_feed``. Active jobs use
+state directory (one shared history load for burn rate and reset windows), and
+merges saved job logs with live running jobs from ``live_jobs_feed``. Only fresh,
+healthy cached observations supply current utilization and worker status. Missing,
+unreadable, malformed, expired or non-ok observations leave workers stale with
+null utilization and burn rate even when usage history is recent. History never
+replaces a current observation or adds current quota windows. Active jobs use
 process-verified liveness for both lane jobs and direct manual runs; orphan
 worktrees are excluded. When process information is unavailable,
 work-in-progress and per-worker active-job counts are null, and workers that

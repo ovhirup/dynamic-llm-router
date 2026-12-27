@@ -21,7 +21,6 @@ from llm_router.telemetry_metrics import (
     job_record_from_stored,
     merge_job_records_for_metrics,
     pr_records_from_github_json,
-    merge_quota_snapshot_rows,
     quota_snapshots_from_observation,
     quota_snapshots_from_usage_history,
     reset_history_from_usage_history,
@@ -38,7 +37,7 @@ def _metered_workers(policy):
 def _read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
         return None
 
 
@@ -67,7 +66,7 @@ def load_quota_snapshots(state_root, workers, *, usage_history):
     for worker in workers:
         path = state_root / 'state' / f'{worker}_quota_observation.json'
         rows.extend(quota_snapshots_from_observation(worker, _read_json(path)))
-    return merge_quota_snapshot_rows(rows, quota_snapshots_from_usage_history(usage_history))
+    return rows + quota_snapshots_from_usage_history(usage_history)
 
 
 def load_job_records(policy, now, *, with_liveness=False):

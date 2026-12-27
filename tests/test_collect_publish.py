@@ -112,6 +112,96 @@ class CollectPublishTests(unittest.TestCase):
         self.assertIsNone(worker['used_pct'])
         self.assertEqual(worker['status'], 'stale')
 
+    def assert_stale_with_recent_history(self):
+        earlier = dict(worker='codex', window='weekly', percent_used=20,
+                       collected_at=(NOW - timedelta(hours=2)).isoformat(),
+                       reset_at=(NOW + timedelta(hours=3)).isoformat())
+        for used in (35, 100):
+            history = [earlier, dict(earlier, percent_used=used,
+                                    collected_at=(NOW - timedelta(minutes=2)).isoformat())]
+            snapshots = collector.load_quota_snapshots(self.root, ['codex'], usage_history=history)
+            for jobs in ([], [dict(worker='codex', status='running')]):
+                with self.subTest(used=used, jobs=jobs):
+                    worker = telemetry_metrics.build_metrics(
+                        snapshots, job_records=jobs, workers=['codex'], now=NOW)['workers'][0]
+                    self.assertEqual(worker['status'], 'stale')
+                    for key in ('used_pct', 'remaining_pct', 'burn_rate_pct_per_hour'):
+                        self.assertIsNone(worker[key])
+
+    def test_unknown_observation_without_evidence_stays_stale_with_recent_history(self):
+        state = self.root / 'state'
+        state.mkdir()
+        (state / 'codex_quota_observation.json').write_text(json.dumps(dict(
+            status='unknown', evidence=None, read_at=NOW.isoformat())))
+        self.assert_stale_with_recent_history()
+
+    def test_missing_unreadable_or_malformed_observation_stays_stale_with_recent_history(self):
+        state = self.root / 'state'
+        state.mkdir()
+        path = state / 'codex_quota_observation.json'
+        # A directory at the cache path gives a real, portable read error.
+        for kind in ('missing', 'unreadable', 'invalid-json', 'invalid-utf8', 'non-object'):
+            with self.subTest(kind=kind):
+                if kind == 'unreadable':
+                    path.mkdir()
+                elif kind == 'invalid-json':
+                    path.write_text('{')
+                elif kind == 'invalid-utf8':
+                    path.write_bytes(b'\xff')
+                elif kind == 'non-object':
+                    path.write_text('[]')
+                self.assert_stale_with_recent_history()
+                if path.is_dir():
+                    path.rmdir()
+                elif path.exists():
+                    path.unlink()
+
+    def test_newer_history_cannot_revive_expired_or_non_ok_observation(self):
+        state = self.root / 'state'
+        state.mkdir()
+        for kind in ('expired-cache', 'old-reading', 'expired-reset', 'unknown', 'error'):
+            with self.subTest(kind=kind):
+                window = dict(percent_used=40, reset_at=(NOW + timedelta(hours=3)).isoformat())
+                read_at = NOW - timedelta(minutes=15)
+                if kind == 'expired-cache':
+                    window['expires_at'] = (NOW - timedelta(minutes=4)).isoformat()
+                elif kind == 'old-reading':
+                    read_at = NOW - timedelta(hours=1)
+                elif kind == 'expired-reset':
+                    window['reset_at'] = (NOW - timedelta(minutes=5)).isoformat()
+                observation = dict(status=kind if kind in ('unknown', 'error') else 'ok',
+                                   read_at=read_at.isoformat(),
+                                   evidence=dict(windows=dict(weekly=window)))
+                (state / 'codex_quota_observation.json').write_text(json.dumps(observation))
+                self.assert_stale_with_recent_history()
+
+    def test_fresh_observation_uses_earlier_history_despite_newer_and_extra_windows(self):
+        state = self.root / 'state'
+        state.mkdir()
+        reset_at = (NOW + timedelta(hours=3)).isoformat()
+        read_at = NOW - timedelta(minutes=10)
+        observation = dict(status='ok', read_at=read_at.isoformat(), evidence=dict(windows=dict(
+            weekly=dict(percent_used=40, reset_at=reset_at,
+                        expires_at=(NOW + timedelta(minutes=5)).isoformat()))))
+        (state / 'codex_quota_observation.json').write_text(json.dumps(observation))
+        earlier = dict(worker='codex', window='weekly', percent_used=20,
+                       collected_at=(read_at - timedelta(hours=2)).isoformat(), reset_at=reset_at)
+        newer = dict(earlier, percent_used=100,
+                     collected_at=(NOW - timedelta(minutes=2)).isoformat())
+        history_only_window = dict(earlier, window='daily', percent_used=100)
+        for history in ([earlier], [earlier, newer], [earlier, history_only_window],
+                        [earlier, newer, history_only_window]):
+            with self.subTest(history=history):
+                snapshots = collector.load_quota_snapshots(self.root, ['codex'], usage_history=history)
+                for jobs, status in (([], 'idle'), ([dict(worker='codex', status='running')], 'active')):
+                    with self.subTest(status=status):
+                        worker = telemetry_metrics.build_metrics(
+                            snapshots, job_records=jobs, workers=['codex'], now=NOW)['workers'][0]
+                        self.assertEqual(worker['status'], status)
+                        self.assertEqual(worker['used_pct'], 40)
+                        self.assertEqual(worker['remaining_pct'], 60)
+                        self.assertEqual(worker['burn_rate_pct_per_hour'], 10)
+
     def test_unavailable_sources_publish_unknown_resets_burn_and_pr_counts(self):
         from llm_router.telemetry_publish import sanitize_metrics_for_public
         with mock.patch.object(collector.burn_down, 'load_snapshots', return_value=None), mock.patch.object(
