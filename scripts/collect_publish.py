@@ -12,10 +12,12 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from llm_router import burn_down, config, live_jobs_feed, quota_service as qs
 from llm_router.telemetry_metrics import (
     build_metrics,
+    classify_repo_path,
     issue_counts_from_github_json,
     job_record_from_running,
     job_record_from_stored,
@@ -69,21 +71,133 @@ def load_quota_snapshots(state_root, workers, *, usage_history):
     return rows + quota_snapshots_from_usage_history(usage_history)
 
 
+_MAX_ORIGIN_LOOKUPS = 4
+
+
+def _repo_origin(folder):
+    """Return only an identity or local target; never cache/log origin URLs."""
+    try:
+        # Do not let git discover a parent repository or read included settings.
+        if not folder.is_dir() or not (folder / '.git').exists():
+            return 'unknown', None
+        proc = subprocess.run(
+            ['git', 'config', '--local', '--no-includes', '--get', 'remote.origin.url'],
+            cwd=folder, capture_output=True, text=True, timeout=2,
+            stdin=subprocess.DEVNULL,
+            env={key: value for key, value in os.environ.items()
+                 if not key.startswith('GIT_')},
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return 'unknown', None
+        origin = proc.stdout.strip()
+        if '://' in origin:
+            try:
+                remote = urlsplit(origin)
+            except ValueError:
+                return 'private', None
+            if remote.scheme == 'file':
+                if (remote.netloc.lower() not in ('', 'localhost')
+                        or remote.query or remote.fragment):
+                    return 'private', None
+                target = Path(unquote(remote.path, errors='strict'))
+                if not target.is_absolute():
+                    return 'private', None
+                if target.name == '.git':
+                    target = target.parent
+                return 'local', target.resolve()
+            host, slug = remote.hostname, remote.path.lstrip('/')
+            github = (remote.scheme in ('https', 'ssh') and host == 'github.com'
+                      and not remote.query and not remote.fragment)
+        elif ':' in origin and not origin.startswith(('/', './', '../', '~')):
+            host, slug = origin.split(':', 1)
+            github = host.rsplit('@', 1)[-1].lower() == 'github.com'
+        else:
+            target = Path(origin).expanduser()
+            if target.name == '.git':
+                target = target.parent
+            return 'local', (folder / target).resolve()
+        slug = slug.lower().rstrip('/')
+        if slug.endswith('.git'):
+            slug = slug[:-4]
+        return ('public' if github and slug == 'ovhirup/dynamic-llm-router'
+                else 'private'), None
+    except (OSError, ValueError, RuntimeError, UnicodeError, subprocess.TimeoutExpired):
+        return 'unknown', None
+
+
+def _classify_repo(path, origins):
+    """Resolve bounded local clone chains, sharing origin evidence for one run."""
+    if not path:
+        return classify_repo_path(path)
+    try:
+        folder = Path(str(path))
+        if not folder.is_absolute():
+            return classify_repo_path(path)
+        folder = folder.resolve()
+        visited = set()
+        for _ in range(_MAX_ORIGIN_LOOKUPS):
+            if folder in visited:
+                break
+            visited.add(folder)
+            if folder not in origins:
+                origins[folder] = _repo_origin(folder)
+            kind, target = origins[folder]
+            if kind == 'public':
+                return 'dynamic-llm-router', 'public'
+            if kind == 'private':
+                # Keep a private namesake out of the public allocation bucket.
+                name = folder.name
+                return ('unknown' if name == 'dynamic-llm-router' else name), 'private'
+            if kind != 'local':
+                break
+            folder = target
+        return classify_repo_path(folder)
+    except (OSError, ValueError, RuntimeError):
+        return classify_repo_path(path)
+
+
+def _job_source_repo(jobs_dir, job_id):
+    """Read at most 4 KiB of router source metadata for one plain job folder."""
+    if (not isinstance(job_id, str) or not job_id or job_id in ('.', '..')
+            or any(char in job_id for char in ('/', '\\', '\0'))):
+        return None
+    try:
+        with (jobs_dir / 'clones' / job_id / 'source').open('rb') as source:
+            data = source.read(4097)
+        if len(data) > 4096:
+            return None
+        path = data.decode('utf-8').strip()
+        return path if '\0' not in path and Path(path).is_absolute() else None
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
 def load_job_records(policy, now, *, with_liveness=False):
     jobs_dir = config.policy_path(policy, 'run_job', 'jobs_dir', 'logs/jobs')
+    origins = {}
     saved = []
     if jobs_dir.is_dir():
         for path in sorted(jobs_dir.glob('*.json')):
             data = _read_json(path)
             if not isinstance(data, dict) or not data.get('job_id'):
                 continue
-            row = job_record_from_stored(data)
+            repo, visibility = _classify_repo(data.get('repo'), origins)
+            row = job_record_from_stored(data, repo=repo, visibility=visibility)
             if row:
                 saved.append({**row, 'job_id': data['job_id']})
+    saved_by_id = {row['job_id']: row for row in saved}
     feed = live_jobs_feed.build_live_jobs_feed(policy, now=now, authoritative_only=True)
     running = []
     for item in feed.get('running') or ():
-        row = job_record_from_running(item)
+        if not isinstance(item, dict):
+            continue
+        stored = saved_by_id.get(item.get('job_id'))
+        if stored is not None:
+            repo, visibility = stored['repo'], stored['visibility']
+        else:
+            source = _job_source_repo(jobs_dir, item.get('job_id'))
+            repo, visibility = _classify_repo(source or item.get('repo'), origins)
+        row = job_record_from_running(item, repo=repo, visibility=visibility)
         if row:
             running.append({**row, 'job_id': item.get('job_id')})
     records = merge_job_records_for_metrics(saved, running)

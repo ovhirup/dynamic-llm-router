@@ -67,6 +67,24 @@ Pass an empty ``--github-repo`` to skip network queries. The script does not mod
 any installed LaunchAgent; replace the collector command in your own scheduling
 setup only after review.
 
+For the repository split, the collector identifies existing clones by their local
+`remote.origin.url`. Only `ovhirup/dynamic-llm-router` on GitHub is public (scp,
+SSH, and HTTPS forms, with or without `.git`). Other remote repositories stay
+private even when their folder names resemble DLR. Local-path origins (including
+`file://` with an empty or `localhost` host and paths ending in `/.git`) are followed
+through at most four origin lookups, with cycle detection and one lookup per folder
+per collection run. These reads use no network or writes, have a two-second timeout,
+and never log or retain origin URLs in metrics or the lookup cache.
+When origin evidence is unavailable, the last folder's name decides: exactly
+`dynamic-llm-router`, `dlr-day-*`, `dlr-lane`, or `dlr-lane-<suffix>` is DLR/public;
+other names are private. Missing folders and folders without their own `.git` use
+the same fallback without consulting a parent repository.
+Live jobs keep their saved record's repo and visibility when available. Otherwise,
+the collector reads the absolute source repo from `jobs/clones/<job_id>/source`
+(one plain job folder name, at most 4 KiB). Missing or invalid source metadata uses
+the feed name's fallback; bare and relative names never resolve against the current
+directory.
+
 Run one local snapshot with your installed interpreter:
 
 ```sh

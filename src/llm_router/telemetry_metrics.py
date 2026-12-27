@@ -350,7 +350,9 @@ _PUBLIC_REPO_NAMES = frozenset(('dynamic-llm-router', 'ovhirup/dynamic-llm-route
 def classify_repo_path(path):
     """Map a local repo path to a metrics repo name and visibility (no I/O)."""
     name = Path(str(path or '')).name
-    if name in _PUBLIC_REPO_NAMES or name == 'dynamic-llm-router' or name.startswith('dlr-day-'):
+    if (name in _PUBLIC_REPO_NAMES or name.startswith('dlr-day-')
+            or name == 'dlr-lane'
+            or (name.startswith('dlr-lane-') and name != 'dlr-lane-')):
         return 'dynamic-llm-router', 'public'
     if not name:
         return 'unknown', 'private'

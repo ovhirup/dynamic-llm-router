@@ -20,6 +20,26 @@ def meter(worker='codex', used=40, hours=0, reset=4, window='daily', **extra):
 
 
 class TelemetryMetricsTests(unittest.TestCase):
+    def test_repo_name_fallback_includes_dlr_lanes(self):
+        for name in ('dynamic-llm-router', 'dlr-day-9', 'dlr-lane', 'dlr-lane-1'):
+            with self.subTest(name=name):
+                self.assertEqual(metrics.classify_repo_path('/missing/' + name),
+                                 ('dynamic-llm-router', 'public'))
+        for name in ('u592a', 'dlr-lanes', 'dlr-lane-', 'dlr-laneprivate',
+                     'dynamic-llm-router-private'):
+            with self.subTest(name=name):
+                self.assertEqual(metrics.classify_repo_path('/missing/' + name),
+                                 (name, 'private'))
+        self.assertEqual(metrics.classify_repo_path(None), ('unknown', 'private'))
+
+    def test_relative_repo_names_use_the_same_name_only_fallback(self):
+        for repo, expected in (('u592a', ('u592a', 'private')),
+                               ('nested/u592a', ('u592a', 'private')),
+                               ('dlr-lane-1', ('dynamic-llm-router', 'public')),
+                               ('nested/dlr-lane-1', ('dynamic-llm-router', 'public'))):
+            with self.subTest(repo=repo):
+                self.assertEqual(metrics.classify_repo_path(repo), expected)
+
     def test_normal_multi_worker_contract_and_input_purity(self):
         snapshots = [meter(used=20, hours=-1), meter(), meter('claude', 80)]
         jobs = [dict(worker='codex', repo='alpha', visibility='public', status='running'),
