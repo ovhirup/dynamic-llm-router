@@ -525,11 +525,15 @@ def _require(policy, job_id, action, sha, now):
 # ---- (3) push + draft PR -------------------------------------------------------------
 
 def pr_body(job, head, leak, policy):
+    from . import job_dispatch
     review = _review_dir(policy, job['job_id'])
     stat = (review / 'diffstat.txt').read_text().strip() if (review / 'diffstat.txt').exists() else ''
     tests = next((t for t in reversed(job.get('tests') or []) if t.get('status')), {})
+    issue = job_dispatch.issue_number_from_job(job)
+    issue_line = [f'Related: #{issue}'] if issue is not None else []
     return '\n'.join([
-        'Draft PR opened by the Dynamic LLM Router after an explicit push approval for this exact commit.', '',
+        'Draft PR opened by the Dynamic LLM Router after an explicit push approval for this exact commit.',
+        *issue_line, '',
         f'- Head: `{head}`',
         f'- Tests: {job.get("tests_status")}' + (f' (`{tests.get("command")}`)' if tests.get('command') else ''),
         f'- Leak check: {leak["status"]} (secrets + private terms'

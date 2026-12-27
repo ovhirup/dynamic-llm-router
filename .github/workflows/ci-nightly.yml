@@ -62,9 +62,19 @@ jobs:
           python -m venv "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install "$RUNNER_TEMP"/dist/*.whl
       - name: Wheel CLI smoke
+        working-directory: ${{ runner.temp }}
         run: |
           . "$RUNNER_TEMP/wheel-venv/bin/activate"
           llm-router --version
+          dlr --version
+          python -c "import llm_router, sys; p = llm_router.__file__; print(p); sys.exit(0 if 'site-packages' in p else 'llm_router was not imported from the installed wheel')"
+      - name: README zero-account quickstart against the wheel
+        run: |
+          mkdir -p "$RUNNER_TEMP/qs/examples"
+          cp -R examples/demo "$RUNNER_TEMP/qs/examples/demo"
+          cd "$RUNNER_TEMP/qs"
+          . "$RUNNER_TEMP/wheel-venv/bin/activate"
+          sh examples/demo/setup.sh --quickstart /tmp/dlr-quickstart
 
   quickstart-matrix:
     strategy:

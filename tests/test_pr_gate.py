@@ -321,6 +321,20 @@ class GateTests(unittest.TestCase):
         call = [c for c in self.calls() if c[:2] == ['pr', 'list']][-1]
         self.assertIn('--limit', call)
 
+    def test_push_refuses_when_open_pr_list_fails(self):
+        self.job['issue_number'] = 587
+        self.write_job()
+        self.respond('pr list', {'rc': 1, 'stderr': 'no git remotes found\n'})
+        self.review()
+        self.approve()
+        with self.assertRaisesRegex(pg.Refused, 'cannot list open pull requests'):
+            self.push()
+
+    def test_pr_body_links_issue_for_scheduler_admission(self):
+        self.job['issue_number'] = 587
+        body = pg.pr_body(self.job, self.head, {'status': 'clean'}, self.policy)
+        self.assertIn('Related: #587', body)
+
     def test_push_refuses_second_pr_for_same_issue(self):
         self.job['issue_number'] = 587
         self.write_job()

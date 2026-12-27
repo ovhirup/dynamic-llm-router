@@ -74,7 +74,47 @@ def _review_artifact_commit(worktree, commit, paths):
     return True
 
 
-def _job_review_packet(summary, worktree, paths):
+def _previous_job_evidence(summary, policy):
+    """Evidence from earlier runs of this PR, scoped to its repository, issue and ancestry."""
+    jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
+    sources = []
+    for record in sorted(jobs_dir.glob('*.json')):
+        try:
+            previous = json.loads(record.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(previous, dict):
+            continue
+        if (previous.get('job_id') == summary['job_id']
+                or previous.get('repo') != summary['repo']
+                or previous.get('branch') != summary.get('branch')
+                or previous.get('issue_number') != summary.get('issue_number')
+                or not (previous.get('commit') or previous.get('base_sha'))):
+            continue
+        if _git(summary['repo'], 'merge-base', '--is-ancestor', previous.get('commit') or previous['base_sha'],
+                summary['base_sha']).returncode != 0:
+            continue
+        sources.append(str(record))  # includes the previous head-bound reviewer verdict/notes
+        snapshot = jobs_dir / record.stem / 'review-evidence'
+        if snapshot.is_dir():
+            sources.extend(str(p) for p in sorted(snapshot.rglob('*')) if p.is_file())
+        else:  # older jobs predate snapshots; use their original evidence rather than inventing it
+            if previous.get('vault_note'):
+                sources.append(previous['vault_note'])
+            for test in previous.get('tests') or ():
+                if test.get('log'):
+                    sources.append(test['log'])
+            for attempt in previous.get('attempts') or ():
+                sources.extend(run['output_path'] for run in attempt.get('runs') or ()
+                               if run.get('output_path'))
+            for name in ('WORKFLOW-report.md', '.llm-router-handoff.md'):
+                source = Path(previous.get('worktree') or '') / name
+                if source.is_file():
+                    sources.append(str(source))
+    return sources
+
+
+def _job_review_packet(summary, worktree, paths, policy=None):
     """Evidence packet in the same shape `unit_review.review_prompt` already reviews."""
     from . import unit_review
     diff = _git(worktree, 'diff', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv',
@@ -83,14 +123,37 @@ def _job_review_packet(summary, worktree, paths):
     scope = list(summary.get('allowed_paths') or changed)
     tests = (summary.get('tests') or [{}])[-1] or {}
     producer = ((summary.get('attempts') or [{}])[-1]).get('worker')
+    report_parts = []
+    evidence = summary.get('evidence') or {}
+    for command, code, tail in zip(evidence.get('commands', []), evidence.get('exit_codes', []),
+                                   evidence.get('output_tail', [])):
+        report_parts.append(f'Command: {command}\nExit: {code}\n{tail}')
+    note = summary.get('vault_note')
+    if note:
+        report_parts.append(unit_review._read_optional(note))
+    implementer_report = '\n\n'.join(part for part in report_parts if part.strip())
+    reports = [run['output_path'] for attempt in summary.get('attempts') or ()
+               for run in attempt.get('runs') or () if run.get('output_path')]
+    reports.extend(note['path'] for note in summary.get('handoffs') or () if note.get('path'))
+    if (summary.get('stackwich') or {}).get('report'):
+        implementer_report += '\n\n' + json.dumps(summary['stackwich']['report'], indent=2)
+    prior = list(summary.get('prior_evidence_paths') or ())
+    if policy is not None:
+        prior.extend(_previous_job_evidence(summary, policy))
     return {'subject': 'job', 'batch_id': summary['job_id'], 'unit': summary['job_id'],
+            'repo': summary.get('repo'), 'issue_number': summary.get('issue_number'),
             'worker': producer or (summary.get('workers') or ['unknown'])[-1],
             'head': summary['commit'], 'base_sha': summary['base_sha'], 'branch': summary.get('branch'),
             'worktree': str(worktree), 'scope': scope, 'changed': changed,
             'diff': security.redact(diff[:unit_review.MAX_DIFF_CHARS]),
             'diff_truncated': len(diff) > unit_review.MAX_DIFF_CHARS,
             'tests': {'command': tests.get('command'), 'status': tests.get('status') or summary.get('tests_status'),
-                      'returncode': tests.get('returncode'), 'tail': tests.get('tail') or ''}}
+                      'returncode': tests.get('returncode'), 'tail': tests.get('tail') or '',
+                      'log': tests.get('log')},
+            'task_file': summary.get('task'),
+            'prior_evidence_paths': list(dict.fromkeys(prior)),
+            'implementer_report_paths': list(dict.fromkeys(reports)),
+            **({'implementer_report': implementer_report} if implementer_report else {})}
 
 
 def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=None):
@@ -159,7 +222,7 @@ def _stronger_review(summary, worktree, paths, reviewer, policy):
     from . import unit_review
     prompt_path = None
     try:
-        packet = _job_review_packet(summary, worktree, paths)
+        packet = _job_review_packet(summary, worktree, paths, policy)
         prompt = unit_review.review_prompt(packet)
         prompt_path = unit_review._write_prompt(Path(worktree), prompt)
         report = unit_review.dispatch_review(packet, prompt, policy, reviewer=reviewer)
@@ -1249,6 +1312,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
     issue_number = parse_issue_number(task_text)
     revision_mode = (task_class or '').strip().lower() == 'revision'
     reuse_branch = False
+    user_branch = branch
     slug = slugify(task_path.stem)
     exists = lambda name: _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{name}').returncode == 0
     if branch is not None:
@@ -1260,6 +1324,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
     prefix = policy['run_job'].get('branch_prefix', 'router/')
     from . import live_jobs_feed
     requested_branch = branch
+    if revision_mode and issue_number is None:
+        raise Refused('revision class requires an issue number in the task file (for example Related: #593)')
     if revision_mode and issue_number is not None:
         target = revision_target(policy, repo, issue_number, open_prs=open_prs)
         if target is not None:
@@ -1267,6 +1333,15 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             base_sha = target['tip_sha']
             reuse_branch = True
             base_ref = target['branch']
+        else:
+            raise Refused(f'revision blocked: no open DLR PR found for issue #{issue_number}')
+    if revision_mode and user_branch is not None and reuse_branch and user_branch != requested_branch:
+        raise Refused(
+            f'revision cannot reuse branch {user_branch!r}: open DLR PR for issue #{issue_number} '
+            f'is on {requested_branch!r}')
+    if revision_mode and user_branch is not None and exists(user_branch) and not reuse_branch:
+        raise Refused(
+            f'revision cannot reuse branch {user_branch!r}: no open DLR PR on that branch for the linked issue')
 
     def pick_names():
         """`(worktree, branch)` for the first free job id. A job id is never reused while any output claim
@@ -1366,7 +1441,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             except OSError:
                 pass
             summary['finished_at'] = td.now_local(policy).isoformat(timespec='seconds')
-            return _store_job(policy, summary)
+            return _store_job(policy, summary, _held_repo_lock=True)
         except BaseException:
             try:
                 (out_dir / f'{stamp}-job.json').unlink()
@@ -2217,7 +2292,7 @@ def _verdict_recorded(job):
     return review.get('status') == 'recorded' and review.get('verdict') in ('approve', 'reject')
 
 
-def _store_job(policy, job):
+def _store_job(policy, job, *, _held_repo_lock=False):
     """Persist a job. A recorded verdict already on disk wins over this snapshot.
 
     ``--prune`` and worktree cleanup can still hold the pending summary from before the
@@ -2226,7 +2301,8 @@ def _store_job(policy, job):
     jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
     jobs_dir.mkdir(parents=True, exist_ok=True)
     path = jobs_dir / f'{job["job_id"]}.json'
-    with RepoLock(_path(policy, 'lock_dir', 'logs/locks'), Path(job.get('repo') or '.')):
+
+    def write():
         current = None
         if path.is_file():
             try:
@@ -2234,13 +2310,20 @@ def _store_job(policy, job):
             except json.JSONDecodeError:
                 current = None
         if _verdict_recorded(current):
-            job = dict(job)
-            job['review'] = current['review']
-            job['ok'] = current['ok']
-            job['status'] = current['status']
-        _validate_job_result(job)
-        path.write_text(json.dumps(job, indent=2))
-    return job
+            job_snapshot = dict(job)
+            job_snapshot['review'] = current['review']
+            job_snapshot['ok'] = current['ok']
+            job_snapshot['status'] = current['status']
+        else:
+            job_snapshot = job
+        _validate_job_result(job_snapshot)
+        path.write_text(json.dumps(job_snapshot, indent=2))
+        return job_snapshot
+
+    if _held_repo_lock:
+        return write()
+    with RepoLock(_path(policy, 'lock_dir', 'logs/locks'), Path(job.get('repo') or '.')):
+        return write()
 
 
 def _retain_pending_packet(policy, summary):
@@ -2288,7 +2371,8 @@ def _finish(policy, summary, repo, worktree, branch, base_sha, keep):
         if error:
             summary['warnings'].append(error)
         branch_sha = _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
-        if summary['commit'] is None and branch_sha == base_sha:
+        if (summary['commit'] is None and branch_sha == base_sha
+                and not summary.get('revision_branch')):
             deleted = _git(repo, 'branch', '-D', branch)
             summary['branch_state'] = 'deleted' if deleted.returncode == 0 else 'delete_failed'
         else:
@@ -2394,7 +2478,8 @@ def cleanup(older_than, dry_run=False, policy=None, now=None):
                 _git(repo, 'worktree', 'remove', *(['--force'] if force else []), str(worktree), check=True)
             base_sha = job.get('base_sha')
             head = _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip() if branch else ''
-            if branch.startswith(policy['run_job'].get('branch_prefix', 'router/')) and base_sha and head == base_sha:
+            if (branch.startswith(policy['run_job'].get('branch_prefix', 'router/')) and base_sha and head == base_sha
+                    and not job.get('revision_branch')):
                 _git(repo, 'branch', '-D', branch)
                 entry['branch_action'] = 'deleted (no commits)'
         report['removed'].append(entry)

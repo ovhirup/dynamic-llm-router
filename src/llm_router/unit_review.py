@@ -78,15 +78,17 @@ def build_packet(batch_id, unit_id, policy=None):
     if not diff.strip():
         raise Refused(f'unit {unit_id!r} review blocked: empty diff')
     log_tail = tests.get('tail', '')
-    if not log_tail and tests.get('log') and Path(tests['log']).is_file():
+    if 'tail' not in tests and tests.get('log') and Path(tests['log']).is_file():
         log_tail = Path(tests['log']).read_text()[-4000:]
     truncated = len(diff) > MAX_DIFF_CHARS
     return {'batch_id': batch_id, 'unit': unit_id, 'worker': record['worker'], 'head': record['head'],
+            'repo': str(repo),
             'base_sha': record['base_sha'], 'branch': record.get('branch'), 'worktree': record.get('worktree'),
             'scope': list(record['scope']), 'changed': (record.get('diff_scope') or {}).get('changed', []),
             'diff': security.redact(diff[:MAX_DIFF_CHARS]), 'diff_truncated': truncated,
             'tests': {'command': tests['command'], 'status': tests['status'],
-                      'returncode': tests.get('returncode'), 'tail': security.redact(log_tail)}}
+                      'returncode': tests.get('returncode'), 'tail': security.redact(log_tail),
+                      'log': tests.get('log')}}
 
 
 def _read_optional(path, limit=MAX_REPORT_CHARS):
@@ -102,26 +104,57 @@ def prepare_reviewer_evidence(packet, policy):
     worktree = Path(packet['worktree'])
     if not worktree.is_dir():
         raise Refused(f'review blocked: worktree {worktree} is missing')
+    tests = packet.get('tests') or {}
+    if (tests.get('status') != 'passed' or not tests.get('command')
+            or tests.get('returncode') not in (None, 0)):
+        raise Refused('review blocked: missing passing test evidence for the reviewed head')
     staged = worktree / REVIEW_EVIDENCE_DIR
     staged.mkdir(mode=0o700, exist_ok=True)
-    tests = packet.get('tests') or {}
-    if tests.get('status') != 'passed':
-        raise Refused('review blocked: missing passing test evidence for the reviewed head')
+    # Local Git exclusion keeps evidence out of commits without hiding similarly named product files.
+    exclude = Path(_git(worktree, 'rev-parse', '--git-path', 'info/exclude', check=True).stdout.strip())
+    if not exclude.is_absolute():
+        exclude = worktree / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    rule = f'/{REVIEW_EVIDENCE_DIR}/'
+    existing = exclude.read_text() if exclude.exists() else ''
+    if rule not in existing.splitlines():
+        exclude.write_text(existing + '\n' + rule + '\n')
+    staged_paths = []
+
+    def stage(source, relative):
+        source = Path(source)
+        if not source.is_file() or source.is_symlink():
+            raise Refused(f'review blocked: missing prior evidence or report file {str(source)!r}')
+        dest = staged / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(security.redact(source.read_text()))
+        staged_paths.append(dest)
+        return dest
+
     report_parts = []
     if packet.get('implementer_report'):
         report_parts.append(packet['implementer_report'])
-    for rel in packet.get('prior_evidence_paths') or ():
+    for index, path in enumerate(packet.get('implementer_report_paths') or ()):
+        dest = stage(path, Path(f'worker-{index}-{Path(path).name}'))
+        report_parts.append(_read_optional(dest, limit=None))
+    # Conventional revision inputs are discovered for both run-job and merge-queue reviews.
+    prior = list(packet.get('prior_evidence_paths') or ())
+    roots = [worktree]
+    if packet.get('repo'):
+        roots.append(Path(packet['repo']))
+    for root in roots:
+        prior.extend(str(p.absolute()) for p in sorted((root / 'revision-evidence').rglob('*')) if p.is_file())
+        prior.extend(str(p.absolute()) for p in sorted(root.glob('WORKFLOW-*-report.md')) if p.is_file())
+    prior = list(dict.fromkeys(prior))
+    packet['prior_evidence_paths'] = prior
+    for index, rel in enumerate(prior):
         src = worktree / rel if not Path(rel).is_absolute() else Path(rel)
-        if not src.is_file():
-            raise Refused(f'review blocked: missing prior evidence file {rel!r}')
-        dest = staged / Path(rel).name
-        shutil.copy2(src, dest, follow_symlinks=False)
+        stage(src, Path('prior') / str(index) / src.name)
     for name in ('WORKFLOW-report.md', '.llm-router-handoff.md'):
         src = worktree / name
         if src.is_file():
-            dest = staged / name
-            shutil.copy2(src, dest, follow_symlinks=False)
-            report_parts.append(_read_optional(dest))
+            dest = stage(src, Path(name))
+            report_parts.append(_read_optional(dest, limit=None))
     if packet.get('subject') == 'job':
         from . import job_dispatch as jd
         jobs_dir = jd._path(policy, 'jobs_dir', 'logs/jobs')
@@ -138,14 +171,35 @@ def prepare_reviewer_evidence(packet, policy):
             note = job.get('vault_note')
             if note:
                 report_parts.append(_read_optional(note))
+    test_output = tests.get('tail') or ''
+    if tests.get('log'):
+        dest = stage(tests['log'], Path('tests.txt'))
+        test_output = _read_optional(dest, limit=None)
+    else:
+        dest = staged / 'tests.txt'
+        dest.write_text(security.redact(
+            f"Command: {tests['command']}\nStatus: passed\nExit: {tests.get('returncode')}\n{test_output}"))
+        staged_paths.append(dest)
     report = '\n\n'.join(part for part in report_parts if part.strip())
-    if not report.strip():
-        report = (f"Implementer output for `{packet.get('unit')}` at head {packet.get('head')}:\n"
-                  f"{tests.get('tail')}\n")
+    if not report.strip() and not (tests.get('tail') or '').strip():
+        report = (f"Tests passed (`{tests['command']}`) with no captured output for "
+                  f"`{packet.get('unit')}` at head {packet.get('head')}.")
     if not report.strip():
         raise Refused('review blocked: missing implementer report text')
+    report = security.redact(report)
     packet['implementer_report'] = report
-    packet['staged_evidence'] = sorted(p.name for p in staged.iterdir() if p.is_file())
+    dest = staged / 'implementer-report.md'
+    dest.write_text(report)
+    staged_paths.append(dest)
+    packet['staged_evidence'] = sorted(str(p.relative_to(worktree)) for p in staged_paths)
+    if packet.get('subject') == 'job':
+        from . import job_dispatch as jd
+        snapshot = jd._path(policy, 'jobs_dir', 'logs/jobs') / packet['unit'] / 'review-evidence'
+        snapshot.mkdir(parents=True, exist_ok=True)
+        # Archive current evidence only: later revisions select ancestor snapshots themselves.
+        for src in staged_paths:
+            if src.parent == staged:
+                shutil.copy2(src, snapshot / src.name)
     return packet
 
 
@@ -312,9 +366,7 @@ def request_verdict(name, packet, prompt, policy, reviewer=None):
 
 
 def _porcelain_without_staged_evidence(worktree):
-    lines = [line for line in _git(worktree, 'status', '--porcelain').stdout.splitlines()
-             if REVIEW_EVIDENCE_DIR not in line]
-    return '\n'.join(lines)
+    return _git(worktree, 'status', '--porcelain').stdout
 
 
 def _dirty(worktree):
@@ -343,6 +395,7 @@ def dispatch_review(packet, prompt, policy, reviewers=REVIEWERS, reviewer=None):
         if name not in REVIEWERS:
             raise Refused(f'reviewer must be one of {REVIEWERS}')
     worktree = Path(packet['worktree'])
+    _write_prompt(worktree, prompt)
     # Dirt that was already present (a test artifact) is not a patch from this review run.
     before_status = _worktree_status(worktree)
     tried = []
