@@ -103,6 +103,20 @@ def _issue_key(number):
     return str(int(number))
 
 
+_TASK_ISSUE_LINE = re.compile(
+    r'^\s*(?:Related|Closes|Fixes|Resolves)\s*:?\s*#?(\d+)\s*$', re.I | re.M)
+_TASK_ISSUE_HEADER = re.compile(r'^\s*#\s*Issue\s*#(\d+)', re.I | re.M)
+
+
+def issues_from_task_text(text):
+    """GitHub issue numbers referenced in a router task brief."""
+    found = []
+    for pattern in (_TASK_ISSUE_HEADER, _TASK_ISSUE_LINE):
+        for match in pattern.finditer(text or ''):
+            found.append(int(match.group(1)))
+    return sorted(set(found))
+
+
 def issue_numbers(job, gate=None):
     """GitHub issue numbers tied to a run-job and optional pr_gate state."""
     issues = []
@@ -220,6 +234,20 @@ def record(policy, job_id, head, reviewer, verdict, notes='', issues=(), pr_numb
     return saved
 
 
+def record_job_review(policy, job, verdict, reviewer, notes='', gate=None, now=None):
+    """Record a run-job review verdict on the ledger at the reviewed head."""
+    job = job or {}
+    job_id = job.get('job_id')
+    review = job.get('review') or {}
+    head = review.get('head') or job.get('commit')
+    if not job_id or not head:
+        raise Refused('job review recording needs job_id and head')
+    issues = issue_numbers(job, gate)
+    pr_number = ((gate or {}).get('pr') or {}).get('number')
+    return record(policy, job_id, head, reviewer, verdict, notes=notes or review.get('notes') or '',
+                  issues=issues, pr_number=pr_number, now=now)
+
+
 def unresolved_rejections(policy, job_id, head, records=None):
     """Rejections at this exact head that are not resolved (including after another reviewer approved)."""
     if records is None:
@@ -266,5 +294,5 @@ def require_head_clear(policy, job, head, gate=None):
 
 
 __all__ = ['Refused', 'VERDICTS', 'revision_round_limit', 'revision_rounds', 'persistent_hold',
-           'set_persistent_hold', 'clear_persistent_hold', 'issue_numbers', 'record',
-           'unresolved_rejections', 'head_status', 'require_head_clear']
+           'set_persistent_hold', 'clear_persistent_hold', 'issues_from_task_text', 'issue_numbers',
+           'record', 'record_job_review', 'unresolved_rejections', 'head_status', 'require_head_clear']

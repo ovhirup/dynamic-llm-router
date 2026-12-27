@@ -34,6 +34,10 @@ class ReviewGateTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_issues_from_task_text(self):
+        text = '# Issue #580: title\n\nBody.\n\nRelated: #580\nCloses #581\n'
+        self.assertEqual(rg.issues_from_task_text(text), [580, 581])
+
     def test_unresolved_rejection_blocks_even_after_another_approves(self):
         rg.record(self.policy, JOB, HEAD, 'claude', 'reject', issues=[580], now=NOW)
         rg.record(self.policy, JOB, HEAD, 'cursor', 'approve', issues=[580], now=NOW)

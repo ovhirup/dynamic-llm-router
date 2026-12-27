@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from helpers import load_policy, TERM
 from llm_router import alerts
-from llm_router import cli, pr_gate as pg, review_gate as rg
+from llm_router import cli, job_dispatch as jd, pr_gate as pg, review_gate as rg
 
 IST = ZoneInfo('Asia/Kolkata')
 NOW = datetime(2026, 10, 17, 18, 0, tzinfo=IST)
@@ -475,8 +475,15 @@ class GateTests(unittest.TestCase):
 
     def test_merge_and_ci_refuse_unresolved_rejection_at_same_head(self):
         self.pushed()
-        rg.record(self.policy, JOB, self.head, 'claude', 'reject', issues=[580], now=NOW)
-        rg.record(self.policy, JOB, self.head, 'cursor', 'approve', issues=[580], now=NOW)
+        self.job.update(review_required=True,
+                        review={'status': 'recorded', 'verdict': 'approve', 'reviewer': 'grok-bot',
+                                'head': self.head, 'notes': ''})
+        self.write_job()
+        jd.record_review(JOB, 'reject', reviewer='claude', notes='defect', policy=self.policy)
+        jd.record_review(JOB, 'approve', reviewer='cursor', notes='ok', policy=self.policy)
+        ledger = Path(self.policy['review_gate']['ledger_file']).read_text()
+        self.assertIn('"verdict": "reject"', ledger)
+        self.assertIn('"verdict": "approve"', ledger)
         with self.assertRaisesRegex(pg.Refused, 'unresolved rejection'):
             self.approve('merge')
         with self.assertRaisesRegex(pg.Refused, 'unresolved rejection'):

@@ -611,6 +611,11 @@ def push(job_id, policy=None, now=None):
         result['pr'] = {'number': pr['number'], 'url': pr.get('url'), 'draft': pr.get('isDraft', True)}
         gate['pr'] = {**result['pr'], 'pushed_sha': head, 'base': base,
                       'at': now_local(now).isoformat(timespec='seconds')}
+    issues = review_gate.issue_numbers(job, gate)
+    if issues:
+        gate['issues'] = issues
+        if len(issues) == 1:
+            gate['issue'] = issues[0]
     gate['pushed_sha'] = head
     save_gate(policy, job_id, gate)
     alerts.raise_alert(policy, f'push:{job_id}:{head}:pushed', 'push',

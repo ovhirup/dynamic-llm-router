@@ -28,7 +28,7 @@ class JobTests(unittest.TestCase):
         self.repo = repo(base / 'main-repo')
         (self.repo / 'local-notes.txt').write_text('user work in progress\n')  # dirty main checkout stays put
         self.task = base / 'add-feature.md'
-        self.task.write_text('# Add out.txt\nCreate out.txt.\n')
+        self.task.write_text('# Add out.txt\nCreate out.txt.\nRelated: #580\n')
         policy = copy.deepcopy(load_policy())
         rt, rj = policy['run_task'], policy['run_job']
         rt['ledger'] = str(base / 'ledger.csv')
@@ -1042,6 +1042,18 @@ class JobTests(unittest.TestCase):
         self.assertNotEqual(saved['review'].get('verdict'), 'approve')
         with self.assertRaisesRegex(pg.Refused, 'stronger-model review required'):
             pg.approve(result['job_id'], 'push', policy=self.policy)
+
+    def test_run_job_persists_issue_and_record_review_writes_ledger(self):
+        self.policy['review_gate'] = {'ledger_file': str(self.base / 'review-ledger.jsonl'),
+                                      'holds_file': str(self.base / 'review-holds.json')}
+        self.worker("open('out.txt','w').write('hi\\n')")
+        done = self.job(test_cmd='test -f out.txt')
+        self.assertEqual((done.get('issue'), done.get('issues')), (580, [580]))
+        jd.record_review(done['job_id'], 'reject', reviewer='grok-bot', notes='defect', policy=self.policy)
+        ledger = (self.base / 'review-ledger.jsonl').read_text()
+        self.assertIn(done['commit'], ledger)
+        self.assertIn('"verdict": "reject"', ledger)
+        self.assertIn('"issues": [580]', ledger)
 
 
 # Export fixture methods without exposing the TestCase to unittest discovery.

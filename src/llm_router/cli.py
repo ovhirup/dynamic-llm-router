@@ -288,6 +288,12 @@ def build_parser():
     scan.add_argument('--terms', help='private terms file (default: the configured private_terms_file)')
     scan.add_argument('--history', action='store_true', help='also scan every commit, author and message')
 
+    hold = commands.add_parser('review-hold', help='Set or clear a persistent hold on a GitHub issue '
+                               '(blocks merge and CI until cleared)')
+    hold.add_argument('issue', type=int, help='GitHub issue number')
+    hold.add_argument('--clear', action='store_true', help='clear an existing hold instead of setting one')
+    hold.add_argument('--reason', default='', help='why the hold was set (stored redacted)')
+
     gate_help = {'review': 'Write the evidence bundle for a committed job',
                  'approve': 'Record an approval bound to the current head SHA',
                  'deny': 'Record a denial for the current head SHA',
@@ -699,6 +705,15 @@ def main(argv=None, *, policy=None):
             result['status'] = 'blocked'
         _print(result)
         return 0 if result['status'] == 'clean' else 1
+    if args.command == 'review-hold':
+        from . import review_gate
+        if args.clear:
+            cleared = review_gate.clear_persistent_hold(policy, args.issue)
+            _print({'ok': cleared, 'issue': args.issue, 'cleared': cleared})
+            return 0 if cleared else 1
+        entry = review_gate.set_persistent_hold(policy, args.issue, reason=args.reason)
+        _print({'ok': True, 'issue': args.issue, 'hold': entry})
+        return 0
     if args.command in gate_help:
         from . import pr_gate
         try:

@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 
-from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, gate, handoff, lessons, orchestrator as orch_module, retry_feedback, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
+from . import agent_map, alerts, brain, config, cooldown, context_navigator, fail_first, feedback, forget_restart, gate, handoff, lessons, orchestrator as orch_module, retry_feedback, review_gate, risk_tiers, security, stackwich, task_dag, tool_gateway, traces, triage
 from . import task_dispatch as td
 from . import shared_skills
 from .adapters import NativeOrchestrator, Orchestrator, structured_outputs
@@ -115,18 +115,28 @@ def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=N
         if job.get('review_required') is not True:
             raise Refused(f'job {job_id} does not require a stronger-model review')
         review = dict(job.get('review') or {})
+        head = job.get('commit')
+        if not head:
+            raise Refused(f'job {job_id} has no commit to bind the verdict to')
+        redacted_notes = security.redact((notes or '').strip()[-4000:])
+        from . import pr_gate
+        gate = pr_gate.load_gate(policy, job_id)
+        if review.get('status') == 'recorded':
+            if reviewer == review.get('reviewer'):
+                raise Refused(f'job {job_id} already has a verdict from {reviewer}')
+            review_gate.record_job_review(policy, job, verdict, reviewer, notes=redacted_notes, gate=gate)
+            return job
         if review.get('status') != 'pending':
             raise Refused(f'job {job_id} review is {review.get("status")}, not pending')
-        if not job.get('commit'):
-            raise Refused(f'job {job_id} has no commit to bind the verdict to')
         review.update(status='recorded', verdict=verdict, reviewer=reviewer,
-                      notes=security.redact((notes or '').strip()[-4000:]), head=job['commit'])
+                      notes=redacted_notes, head=head)
         job['review'] = review
         if verdict == 'reject':
             job['ok'] = False
             job['status'] = 'review_rejected'
         _validate_job_result(job)
         path.write_text(json.dumps(job, indent=2))
+        review_gate.record_job_review(policy, job, verdict, reviewer, notes=redacted_notes, gate=gate)
     return job
 
 
@@ -1077,6 +1087,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         raise Refused('bare repositories are not supported')
     task_path = Path(task_file).expanduser().resolve()
     task_text = task_path.read_text()
+    task_issues = review_gate.issues_from_task_text(task_text)
     if allowed_paths is not None:
         try:
             scope = sorted({task_dag._scope_path(p) for p in allowed_paths})
@@ -1158,6 +1169,10 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
                'attempts': [], 'workers': [], 'worktree_state': None, 'branch_state': None,
                'main_checkout_untouched': None, 'handoffs': [], 'warnings': [],
                'review_required': False, 'review': None, 'task_class': task_class}
+    if task_issues:
+        summary['issues'] = task_issues
+        if len(task_issues) == 1:
+            summary['issue'] = task_issues[0]
     if role is not None:
         summary['role'] = role
     if orchestrator_decision is not None:
@@ -2024,6 +2039,13 @@ def _job_body(policy, summary, task_path, task_text, worktree, size, worker, tes
                  and _review_artifact_commit(worktree, sha, committed_paths)))
     if summary['review_required']:
         summary['review'] = adapter.judge(_stronger_review, summary, worktree, worker_paths, reviewer, policy)
+        if summary['review'].get('status') == 'recorded':
+            try:
+                review_gate.record_job_review(policy, summary, summary['review']['verdict'],
+                                            summary['review']['reviewer'],
+                                            notes=summary['review'].get('notes') or '')
+            except review_gate.Refused as error:
+                summary['warnings'].append(f'review ledger not recorded: {error}')
         if summary['review'].get('verdict') == 'reject':
             summary['ok'] = False
             summary['status'] = 'review_rejected'

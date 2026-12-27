@@ -7,6 +7,7 @@ module) decides integration. Never pushes, never merges, never opens a PR, never
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 
 from . import config, feedback, task_dag
 from . import unit_worktrees as uw
@@ -157,6 +158,10 @@ def record_review(batch_id, unit_id, verdict, notes='', policy=None, reviewer=No
         queue['updated_at'] = _now()
         uw._save(path, queue)
     feedback.record_review_feedback(policy, record)
+    from . import review_gate
+    who = reviewer if reviewer and re.fullmatch(r'[A-Za-z0-9._-]+', reviewer) else 'manual'
+    review_gate.record(policy, f'{batch_id}/{unit_id}', record['head'], who, verdict, notes=notes,
+                       issues=record.get('issues') or ())
     return record
 
 
