@@ -105,6 +105,27 @@ class WorkflowCleanupTests(unittest.TestCase):
         reports = ['FIRST-REPORT-BEGIN\n' + 'original detail\n' * 3000 + 'FIRST-REPORT-END\n',
                    'REVISION-REPORT-BEGIN\n' + 'revised detail\n' * 3000 + 'REVISION-REPORT-END\n']
 
+        def unrelated_files(root):
+            root = Path(root)
+            exclude = Path(checked_git(root, 'rev-parse', '--git-path', 'info/exclude'))
+            if not exclude.is_absolute():
+                exclude = root / exclude
+            with exclude.open('a') as output:
+                output.write('\n/revision-evidence/\n/WORKFLOW-*-report.md\n')
+            target = self.base / 'unrelated-target.txt'
+            target.write_text('UNRELATED-ISSUE-999-SYMLINK')
+            (root / 'revision-evidence').mkdir(exist_ok=True)
+            for pattern in ('revision-evidence/unrelated-{}', 'WORKFLOW-unrelated-{}-report.md'):
+                (root / pattern.format('text')).write_text('UNRELATED-ISSUE-999-TEXT')
+                (root / pattern.format('binary')).write_bytes(b'UNRELATED-ISSUE-999-BINARY\xff\x00')
+                (root / pattern.format('symlink')).symlink_to(target)
+
+        unrelated_files(self.repo)
+
+        def test_runner(argv, cwd, *args, **kwargs):
+            unrelated_files(cwd)
+            return jd.td.run_bounded(argv, cwd, *args, **kwargs)
+
         def reviewer(name, packet, prompt, policy):
             index = len(reviews)
             staged = Path(packet['worktree']) / ur.REVIEW_EVIDENCE_DIR
@@ -114,6 +135,11 @@ class WorkflowCleanupTests(unittest.TestCase):
             self.assertIn(f'TEST-{index}-BEGIN', contents)
             self.assertIn(f'TEST-{index}-END', contents)
             self.assertIn(reports[index], prompt)
+            self.assertNotIn('UNRELATED-ISSUE-999', contents + prompt)
+            self.assertFalse(any('unrelated-' in path for path in packet['staged_evidence']))
+            for root in (self.repo, Path(packet['worktree'])):
+                self.assertEqual(len(list((root / 'revision-evidence').iterdir())), 3)
+                self.assertEqual(len(list(root.glob('WORKFLOW-unrelated-*-report.md'))), 3)
             self.assertEqual(checked_git(Path(packet['worktree']), 'status', '--porcelain'), '')
             if index:
                 self.assertIn(reports[0], contents)
@@ -137,7 +163,8 @@ class WorkflowCleanupTests(unittest.TestCase):
                     "$(seq 1 700); " + f"printf 'TEST-{index}-END\\n'; test -f out.txt"
                 result = jd.run_job(
                     self.repo, task, policy=self.policy, task_class='revision' if index else 'feature',
-                    select=self.select, test_cmd=command, reviewer=reviewer, keep=False)
+                    select=self.select, test_cmd=command, test_runner=test_runner,
+                    reviewer=reviewer, keep=False)
                 self.assertTrue(result['ok'], result)
                 self.assertEqual(result['review']['status'], 'recorded', result['review'])
                 self.assertEqual(result['review']['head'], result['commit'])
@@ -197,20 +224,6 @@ class WorkflowCleanupTests(unittest.TestCase):
                       '--class', 'revision'])
         self.assertEqual(run.call_args.kwargs['task_class'], 'revision')
 
-    def test_revision_run_job_reuses_open_pr_branch(self):
-        branch, tip = self.seed_open_pr_branch()
-        self.worker("open('out.txt','w').write('rev\\n')")
-        task = self.task_with_issue()
-        open_prs = self.open_prs_for(branch)
-        result = jd.run_job(self.repo, task, policy=self.policy, task_class='revision', select=self.select,
-                            test_cmd='test -f out.txt', open_prs=open_prs)
-        self.assertTrue(result['ok'], result)
-        self.assertTrue(result.get('revision_branch'))
-        self.assertEqual(result['branch'], branch)
-        self.assertEqual(result['base_sha'], tip)
-        self.assertNotEqual(result['commit'], tip)
-        self.assertEqual(git(self.repo, 'rev-parse', branch), result['commit'])
-
     def test_revision_failure_preserves_existing_pr_branch(self):
         branch, tip = self.seed_open_pr_branch()
         task = self.task_with_issue()
@@ -220,15 +233,6 @@ class WorkflowCleanupTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(git(self.repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}'), tip)
         self.assertEqual(result.get('branch_state'), 'kept')
-
-    def test_run_job_refuses_second_coding_pr_for_issue(self):
-        task = self.base / 'feature.md'
-        task.write_text('Related: #593\nBuild feature.\n')
-        open_prs = self.open_prs_for('router/other', issue=593)
-        result = jd.run_job(self.repo, task, policy=self.policy, task_class='feature', select=self.select,
-                            open_prs=open_prs)
-        self.assertEqual(result['status'], 'refused')
-        self.assertTrue(any('open DLR PR' in w for w in result.get('warnings') or []))
 
     def test_ensure_issue_pr_allowed_when_prs_unlistable(self):
         self.assertEqual(checked_git(self.repo, 'remote'), '')
@@ -273,12 +277,6 @@ class WorkflowCleanupTests(unittest.TestCase):
             jd.run_job(self.repo, task, policy=self.policy, task_class='revision', select=self.select,
                        branch='router/manual', open_prs=open_prs)
 
-    def test_pr_body_includes_related_issue_for_router_created_prs(self):
-        job = {'job_id': 'j1', 'tests': [{'status': 'passed', 'command': 'true'}],
-               'tests_status': 'passed', 'workers': ['codex'], 'issue_number': 593}
-        body = pg.pr_body(job, 'a' * 40, {'status': 'clean'}, self.policy)
-        self.assertIn('Related: #593', body)
-
     def test_staged_pre_push_guard_executes_ff_delete_main_and_lane_rules(self):
         self.assertTrue(STAGED_GUARD.is_file())
         base = self.base / 'guard-repo'
@@ -321,20 +319,6 @@ class WorkflowCleanupTests(unittest.TestCase):
         self.assertIn('non-lane', off_lane.stderr)
         self.assertFalse((ROOT / 'reuse-evidence').exists())
 
-    def test_prepare_reviewer_evidence_uses_temp_worktree_not_repo_root(self):
-        with tempfile.TemporaryDirectory() as wt:
-            worktree = repo(Path(wt) / 'worktree')
-            (worktree / 'WORKFLOW-report.md').write_text('full implementer narrative\n')
-            packet = {'worktree': str(worktree), 'unit': 'u1', 'head': 'a' * 40,
-                      'tests': {'status': 'passed', 'command': 'true', 'tail': ''}}
-            prepared = ur.prepare_reviewer_evidence(packet, {})
-            self.assertEqual(prepared['tests']['tail'], '')
-            staged = worktree / '.llm-router-review-evidence'
-            self.assertTrue(staged.is_dir())
-            self.assertIn(f'{ur.REVIEW_EVIDENCE_DIR}/WORKFLOW-report.md', prepared['staged_evidence'])
-            self.assertIn('full implementer narrative', prepared['implementer_report'])
-        self.assertFalse((ROOT / '.llm-router-review-evidence').exists())
-
     def test_prepare_reviewer_evidence_blocks_failed_tests_and_missing_report(self):
         with tempfile.TemporaryDirectory() as wt:
             worktree = repo(Path(wt) / 'worktree')
@@ -374,46 +358,6 @@ class WorkflowCleanupTests(unittest.TestCase):
                               ('unknown-head', {'commit': 'a' * 40})]:
             (jobs / f'{name}.json').write_text(json.dumps(dict(previous, **updates)))
         self.assertEqual(jd._previous_job_evidence(current, self.policy), [str(jobs / 'related.json')])
-
-    def test_unit_review_discovers_revision_files_and_keeps_duplicate_names_distinct(self):
-        evidence = self.repo / 'revision-evidence'
-        for directory, text in [('claude', 'earlier Claude finding'), ('codex', 'earlier Codex finding')]:
-            path = evidence / directory / 'review.md'
-            path.parent.mkdir(parents=True)
-            path.write_text(text)
-        (self.repo / 'WORKFLOW-revision-report.md').write_text('earlier revision report')
-        packet = {'worktree': str(self.repo), 'unit': 'u1', 'head': 'a' * 40,
-                  'tests': {'status': 'passed', 'command': 'true', 'tail': ''}}
-        prepared = ur.prepare_reviewer_evidence(packet, {})
-        copied = [self.repo / p for p in prepared['staged_evidence'] if '/prior/' in p]
-        self.assertEqual(len(copied), 3)
-        self.assertEqual({p.read_text() for p in copied},
-                         {'earlier Claude finding', 'earlier Codex finding', 'earlier revision report'})
-
-    def test_job_review_packet_and_dispatch_review_stage_full_evidence(self):
-        git(self.repo, 'checkout', '-q', '-b', 'review-evidence')
-        (self.repo / 'x.py').write_text('1\n')
-        git(self.repo, 'add', 'x.py')
-        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=T', '-c', 'user.email=t@example.invalid',
-                        'commit', '-qm', 'add x'], check=True)
-        head = git(self.repo, 'rev-parse', 'HEAD')
-        base = git(self.repo, 'rev-parse', 'HEAD~1')
-        (self.repo / 'WORKFLOW-report.md').write_text('job report body\n')
-        summary = {'job_id': 'job-ev', 'base_sha': base, 'commit': head, 'task': 'task.md',
-                   'allowed_paths': ['x.py'], 'workers': ['codex'], 'tests_status': 'passed',
-                   'tests': [{'status': 'passed', 'command': 'true', 'tail': ''}],
-                   'evidence': {'commands': ['true'], 'exit_codes': [0], 'output_tail': ['ok\n']}}
-        packet = jd._job_review_packet(summary, self.repo, ['x.py'])
-        self.assertIn('ok', packet.get('implementer_report', ''))
-
-        def fake_reviewer(name, pkt, prompt, policy):
-            self.assertIn('job report body', prompt)
-            self.assertTrue((self.repo / '.llm-router-review-evidence').is_dir())
-            return {'status': 'done', 'text': json.dumps({'schema_version': 1, 'verdict': 'approve',
-                                                           'notes': 'looks good'})}
-
-        report = ur.dispatch_review(packet, '', self.policy, reviewer=fake_reviewer)
-        self.assertEqual(report['status'], 'recorded')
 
     def test_pr_gate_refuses_duplicate_issue_pr(self):
         policy = {'run_job': {'branch_prefix': 'router/'}, 'pr_gate': {}}

@@ -137,17 +137,8 @@ def prepare_reviewer_evidence(packet, policy):
     for index, path in enumerate(packet.get('implementer_report_paths') or ()):
         dest = stage(path, Path(f'worker-{index}-{Path(path).name}'))
         report_parts.append(_read_optional(dest, limit=None))
-    # Conventional revision inputs are discovered for both run-job and merge-queue reviews.
-    prior = list(packet.get('prior_evidence_paths') or ())
-    roots = [worktree]
-    if packet.get('repo'):
-        roots.append(Path(packet['repo']))
-    for root in roots:
-        prior.extend(str(p.absolute()) for p in sorted((root / 'revision-evidence').rglob('*')) if p.is_file())
-        prior.extend(str(p.absolute()) for p in sorted(root.glob('WORKFLOW-*-report.md')) if p.is_file())
-    prior = list(dict.fromkeys(prior))
-    packet['prior_evidence_paths'] = prior
-    for index, rel in enumerate(prior):
+    # Prior evidence is supplied by the caller, scoped to the job rather than repository contents.
+    for index, rel in enumerate(dict.fromkeys(packet.get('prior_evidence_paths') or ())):
         src = worktree / rel if not Path(rel).is_absolute() else Path(rel)
         stage(src, Path('prior') / str(index) / src.name)
     for name in ('WORKFLOW-report.md', '.llm-router-handoff.md'):
@@ -173,8 +164,7 @@ def prepare_reviewer_evidence(packet, policy):
                 report_parts.append(_read_optional(note))
     test_output = tests.get('tail') or ''
     if tests.get('log'):
-        dest = stage(tests['log'], Path('tests.txt'))
-        test_output = _read_optional(dest, limit=None)
+        stage(tests['log'], Path('tests.txt'))
     else:
         dest = staged / 'tests.txt'
         dest.write_text(security.redact(
@@ -365,12 +355,8 @@ def request_verdict(name, packet, prompt, policy, reviewer=None):
     return repair, verdict, tried
 
 
-def _porcelain_without_staged_evidence(worktree):
-    return _git(worktree, 'status', '--porcelain').stdout
-
-
 def _dirty(worktree):
-    return bool(_porcelain_without_staged_evidence(worktree).strip())
+    return bool(_git(worktree, 'status', '--porcelain').stdout.strip())
 
 
 def _worktree_status(worktree):
@@ -378,7 +364,7 @@ def _worktree_status(worktree):
     worktree = Path(worktree)
     if not worktree.is_dir():
         return None
-    return _porcelain_without_staged_evidence(worktree)
+    return _git(worktree, 'status', '--porcelain').stdout
 
 
 def dispatch_review(packet, prompt, policy, reviewers=REVIEWERS, reviewer=None):
