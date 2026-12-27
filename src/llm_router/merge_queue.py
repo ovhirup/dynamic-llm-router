@@ -156,12 +156,15 @@ def record_review(batch_id, unit_id, verdict, notes='', policy=None, reviewer=No
                             'head': record['head'], 'recorded_at': _now()}
         _status(record)
         queue['updated_at'] = _now()
+        from . import review_gate
+        who = reviewer if reviewer and re.fullmatch(r'[A-Za-z0-9._-]+', reviewer) else 'manual'
+        # Persist the ledger under the queue lock before publishing the review.
+        # A ledger failure leaves the queue unchanged; a queue-save failure
+        # keeps the ledger evidence and the previous queue state for retry.
+        review_gate.record(policy, f'{batch_id}/{unit_id}', record['head'], who, verdict, notes=notes,
+                           issues=record.get('issues') or ())
         uw._save(path, queue)
     feedback.record_review_feedback(policy, record)
-    from . import review_gate
-    who = reviewer if reviewer and re.fullmatch(r'[A-Za-z0-9._-]+', reviewer) else 'manual'
-    review_gate.record(policy, f'{batch_id}/{unit_id}', record['head'], who, verdict, notes=notes,
-                       issues=record.get('issues') or ())
     return record
 
 

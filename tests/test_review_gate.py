@@ -38,6 +38,24 @@ class ReviewGateTests(unittest.TestCase):
         text = '# Issue #580: title\n\nBody.\n\nRelated: #580\nCloses #581\n'
         self.assertEqual(rg.issues_from_task_text(text), [580, 581])
 
+    def test_safe_flat_and_batch_unit_ledger_keys(self):
+        for job_id in (JOB, 'job_1.v2', 'b1/api', 'batch-1/unit_2'):
+            with self.subTest(job_id=job_id):
+                recorded = rg.record(self.policy, job_id, HEAD, 'claude', 'reject', now=NOW)
+                self.assertEqual(recorded['job'], job_id)
+                self.assertEqual(rg.unresolved_rejections(self.policy, job_id, HEAD), [recorded])
+
+    def test_unsafe_job_ids_are_refused_without_writing_ledger(self):
+        for job_id in ('', None, '.', '..', '../unit', 'batch/..', './unit', 'batch/.',
+                       'batch/../unit', '/unit', 'batch/', 'batch//unit', 'batch/unit/extra',
+                       'batch unit', 'batch/ unit', 'batch/uni\tt', 'batch/unit\n',
+                       'batch\\unit', 'batch:%2funit', 'batch/$unit', 'batch/uni\x00t',
+                       'batch/unité'):
+            with self.subTest(job_id=job_id):
+                with self.assertRaisesRegex(rg.Refused, 'invalid job id'):
+                    rg.record(self.policy, job_id, HEAD, 'claude', 'approve', now=NOW)
+        self.assertFalse(Path(self.policy['review_gate']['ledger_file']).exists())
+
     def test_unresolved_rejection_blocks_even_after_another_approves(self):
         rg.record(self.policy, JOB, HEAD, 'claude', 'reject', issues=[580], now=NOW)
         rg.record(self.policy, JOB, HEAD, 'cursor', 'approve', issues=[580], now=NOW)

@@ -217,7 +217,10 @@ def record(policy, job_id, head, reviewer, verdict, notes='', issues=(), pr_numb
         raise Refused(f'verdict must be one of {VERDICTS}')
     if not re.fullmatch(r'[A-Za-z0-9._-]+', reviewer or ''):
         raise Refused('reviewer identity is required')
-    if not re.fullmatch(r'[A-Za-z0-9._-]+', job_id or ''):
+    # Ledger keys are not paths: allow a flat job id or one batch/unit pair,
+    # but never empty components, traversal, or additional separators.
+    if (not re.fullmatch(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?', job_id or '')
+            or any(part in ('.', '..') for part in job_id.split('/'))):
         raise Refused('invalid job id')
     if not head:
         raise Refused('head sha is required')

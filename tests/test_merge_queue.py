@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import load_policy
-from llm_router import cli, job_dispatch as jd, merge_queue as mq, pr_gate, task_dag
+from llm_router import cli, job_dispatch as jd, merge_queue as mq, pr_gate, review_gate, task_dag
 from llm_router import unit_worktrees as uw
 from test_task_dispatch import repo
 from test_unit_worktrees import commit, git
@@ -29,6 +29,8 @@ class MergeQueueTests(unittest.TestCase):
         policy['run_job'].update(worktree_root=str(base / 'wt'), lock_dir=str(base / 'locks'),
                                  jobs_dir=str(base / 'jobs'), units_dir=str(base / 'units'),
                                  merge_queue_dir=str(base / 'mq'), repo_config=str(base / 'repos.json'))
+        policy['review_gate'] = {'ledger_file': str(base / 'review-gate.jsonl'),
+                                 'holds_file': str(base / 'review-holds.json')}
         self.policy = policy
         self.set_test_cmd('true')
         self.units = task_dag.parse_units(UNITS)
@@ -106,6 +108,52 @@ class MergeQueueTests(unittest.TestCase):
             self.assertTrue(mq.review_required(worker))
         for worker in ('claude', 'grok-build'):
             self.assertFalse(mq.review_required(worker))
+
+    def test_record_review_persists_exact_head_on_ledger(self):
+        wts = self.create({'api': 'codex', 'ui': 'claude'})
+        self.mkfile(wts['api'], 'src/api/a.py')
+        queued = self.entry(self.queue(), 'api')
+        for verdict in ('reject', 'approve'):
+            with self.subTest(verdict=verdict):
+                recorded = mq.record_review('b1', 'api', verdict, notes='review evidence',
+                                            reviewer='claude', head=queued['head'], policy=self.policy)
+                rows = [json.loads(line) for line in
+                        Path(self.policy['review_gate']['ledger_file']).read_text().splitlines()]
+                self.assertEqual(rows[-1]['job'], 'b1/api')
+                self.assertEqual(rows[-1]['head'], recorded['review']['head'])
+                self.assertEqual(rows[-1]['reviewer'], 'claude')
+                self.assertEqual(rows[-1]['verdict'], verdict)
+                self.assertEqual(rows[-1]['notes'], 'review evidence')
+        self.assertEqual(review_gate.unresolved_rejections(self.policy, 'b1/api', queued['head']), [])
+
+    def test_ledger_failure_leaves_queue_and_feedback_unchanged(self):
+        wts = self.create({'api': 'codex', 'ui': 'claude'})
+        self.mkfile(wts['api'], 'src/api/a.py')
+        self.queue()
+        path = self.base / 'mq' / 'b1.json'
+        before = path.read_bytes()
+        for error in (review_gate.Refused('invalid job id'), OSError('ledger unavailable')):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(review_gate, 'record', side_effect=error), \
+                    mock.patch.object(mq.feedback, 'record_review_feedback') as feedback:
+                with self.assertRaises(type(error)):
+                    mq.record_review('b1', 'api', 'approve', policy=self.policy)
+                self.assertEqual(path.read_bytes(), before)
+                feedback.assert_not_called()
+        self.assertFalse(Path(self.policy['review_gate']['ledger_file']).exists())
+
+    def test_queue_save_failure_keeps_ledger_evidence(self):
+        wts = self.create({'api': 'codex', 'ui': 'claude'})
+        self.mkfile(wts['api'], 'src/api/a.py')
+        queued = self.entry(self.queue(), 'api')
+        before = mq.load_queue('b1', self.policy)
+        with mock.patch.object(uw, '_save', side_effect=OSError('queue unavailable')):
+            with self.assertRaisesRegex(OSError, 'queue unavailable'):
+                mq.record_review('b1', 'api', 'reject', reviewer='claude', policy=self.policy)
+        self.assertEqual(mq.load_queue('b1', self.policy), before)
+        rejects = review_gate.unresolved_rejections(self.policy, 'b1/api', queued['head'])
+        self.assertEqual(len(rejects), 1)
+        self.assertEqual(rejects[0]['reviewer'], 'claude')
 
     def test_out_of_scope_blocks(self):
         wts = self.create({'api': 'claude', 'ui': 'claude'})
