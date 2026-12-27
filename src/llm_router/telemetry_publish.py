@@ -87,6 +87,28 @@ def _worker_shares(value):
             if _public_worker_id(worker) is not None}
 
 
+def _integer(value, *, nullable=False):
+    if nullable and value is None:
+        return None
+    return _number(value, integer=True)
+
+
+def _weighted_private_worker_shares(entries):
+    """Job-count-weighted worker percentages across private repo rows (not summed pct)."""
+    weighted = {}
+    for entry in entries:
+        jobs = _number(entry.get("jobs_count"), integer=True)
+        for worker, share in _worker_shares(entry.get("by_worker")).items():
+            weighted[worker] = weighted.get(worker, 0.0) + jobs * share / 100.0
+    total = sum(weighted.values())
+    if not total:
+        return {}
+    result = {worker: round(100.0 * weighted[worker] / total, 6) for worker in sorted(weighted)}
+    last = next(reversed(result))
+    result[last] = round(100.0 - sum(v for k, v in result.items() if k != last), 6)
+    return result
+
+
 def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     """Copy v1.0 fields with fixed public identities and anonymous repo totals.
 
@@ -134,7 +156,7 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     allocations = []
     bucket = {"repo": _choice(private_repo_label, ("Private Repos",)), "visibility": "private",
               "share_pct": 0.0, "jobs_count": 0, "by_worker": {}}
-    private_count = 0
+    private_entries = []
     for entry in _list(metrics.get("repo_allocation")):
         entry = _object(entry)
         visibility = _choice(entry.get("visibility"), ("public", "private"))
@@ -143,16 +165,15 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         by_worker = _worker_shares(entry.get("by_worker"))
         repo = entry.get("repo")
         if visibility == "private" or not isinstance(repo, str) or repo not in _PUBLIC_REPOS:
-            private_count += 1
+            private_entries.append(entry)
             bucket["share_pct"] += share
             bucket["jobs_count"] += count
-            for worker, value in by_worker.items():
-                bucket["by_worker"][worker] = bucket["by_worker"].get(worker, 0.0) + value
         else:
             allocations.append({"repo": repo,
                                 "visibility": visibility, "share_pct": share,
                                 "jobs_count": count, "by_worker": by_worker})
-    if private_count:
+    if private_entries:
+        bucket["by_worker"] = _weighted_private_worker_shares(private_entries)
         allocations.append(bucket)
     flow = _object(metrics.get("flow"))
     backlog = _object(metrics.get("backlog"))
@@ -175,12 +196,13 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         },
         "repo_allocation": allocations,
         "flow": {
-            **{field: _number(flow.get(field), integer=True) for field in
-               ("prs_merged_7d", "prs_open_waiting_ci", "prs_open_waiting_review", "wip_active_jobs")},
+            **{field: _integer(flow.get(field), nullable=True) for field in
+               ("prs_merged_7d", "prs_open_waiting_ci", "prs_open_waiting_review")},
+            "wip_active_jobs": _number(flow.get("wip_active_jobs"), integer=True),
             "zero_skip_pass_rate_pct": _number(flow.get("zero_skip_pass_rate_pct"), maximum=100, nullable=True),
         },
         "backlog": {
-            **{field: _number(backlog.get(field), integer=True)
+            **{field: _integer(backlog.get(field), nullable=True)
                for field in ("ready_issues_count", "ideas_backlog_count")},
             "estimated_runway_days": _number(backlog.get("estimated_runway_days"), nullable=True),
             "health": _choice(backlog.get("health"), ("healthy", "low", "critical")),

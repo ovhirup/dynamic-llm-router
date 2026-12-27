@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Collect local router state into raw metrics.json and publish a public snapshot.
+
+Reads quota caches, usage history, scheduler running jobs, and job logs from the
+configured DLR state directory. Optional ``gh`` queries supply PR and issue counts;
+when ``gh`` is unavailable those fields stay null in the raw metrics contract.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from llm_router import burn_down, config, live_jobs_feed, quota_service as qs
+from llm_router.telemetry_metrics import (
+    build_metrics,
+    issue_counts_from_github_json,
+    job_record_from_running,
+    job_record_from_stored,
+    merge_job_records,
+    pr_records_from_github_json,
+    quota_snapshots_from_observation,
+    quota_snapshots_from_usage_history,
+    reset_history_from_usage_history,
+)
+from llm_router.telemetry_publish import publish_snapshot
+
+
+def _metered_workers(policy):
+    order = list(policy.get('worker_order') or ())
+    names = list(qs.workers(policy) or ())
+    return tuple(dict.fromkeys([*names, *order]))
+
+
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return None
+
+
+def _gh_json(repo, args, *, timeout=45):
+    if not repo:
+        return None
+    try:
+        proc = subprocess.run(
+            ['gh', *args, '-R', repo],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def load_quota_snapshots(state_root, workers):
+    rows = []
+    for worker in workers:
+        path = state_root / 'state' / f'{worker}_quota_observation.json'
+        rows.extend(quota_snapshots_from_observation(worker, _read_json(path)))
+    history = burn_down.load_snapshots()
+    rows.extend(quota_snapshots_from_usage_history(history))
+    return rows
+
+
+def load_job_records(policy, now):
+    jobs_dir = config.policy_path(policy, 'run_job', 'jobs_dir', 'logs/jobs')
+    saved = []
+    if jobs_dir.is_dir():
+        for path in sorted(jobs_dir.glob('*.json')):
+            data = _read_json(path)
+            if not isinstance(data, dict) or not data.get('job_id'):
+                continue
+            row = job_record_from_stored(data)
+            if row:
+                saved.append({**row, 'job_id': data['job_id']})
+    feed = live_jobs_feed.build_live_jobs_feed(policy, now=now)
+    running = []
+    for item in feed.get('running') or ():
+        row = job_record_from_running(item)
+        if row:
+            running.append({**row, 'job_id': item.get('job_id')})
+    return merge_job_records(saved, running)
+
+
+def load_pr_records(github_repo):
+    payload = _gh_json(
+        github_repo,
+        ['pr', 'list', '--state', 'all', '--limit', '200',
+         '--json', 'state,mergedAt,statusCheckRollup'],
+    )
+    if payload is None:
+        return None
+    return pr_records_from_github_json(payload)
+
+
+def load_issue_counts(github_repo):
+    payload = _gh_json(
+        github_repo,
+        ['issue', 'list', '--state', 'open', '--limit', '500', '--json', 'labels'],
+    )
+    if payload is None:
+        return None
+    ready = ideas = 0
+    if not isinstance(payload, list):
+        return None
+    for issue in payload:
+        if not isinstance(issue, dict):
+            continue
+        labels = {str(label.get('name') or '').lower()
+                  for label in issue.get('labels') or () if isinstance(label, dict)}
+        if labels & {'idea', 'ideas', 'backlog'}:
+            ideas += 1
+        else:
+            ready += 1
+    return issue_counts_from_github_json(
+        dict(ready_issues_count=ready, ideas_backlog_count=ideas))
+
+
+def ensure_private_terms(path):
+    path = Path(path)
+    if path.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    user = os.environ.get('USER') or ''
+    lines = ['# local denylist; not deployed']
+    if user:
+        lines.append(user)
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    os.chmod(path, 0o600)
+
+
+def collect_metrics(policy, *, now, github_repo):
+    workers = _metered_workers(policy)
+    state_root = config.state_dir()
+    history = burn_down.load_snapshots(policy)
+    return build_metrics(
+        load_quota_snapshots(state_root, workers),
+        load_job_records(policy, now),
+        reset_history_from_usage_history(history, now=now),
+        load_issue_counts(github_repo),
+        now=now,
+        workers=workers,
+        pr_records=load_pr_records(github_repo),
+    )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--raw-output', type=Path, required=True,
+                        help='private canonical metrics.json path')
+    parser.add_argument('--output-dir', type=Path, required=True,
+                        help='public directory for sanitized metrics.json')
+    parser.add_argument('--private-terms', type=Path, required=True,
+                        help='private denylist for publication')
+    parser.add_argument('--github-repo', default='ovhirup/dynamic-llm-router',
+                        help='repository slug for optional gh queries (empty disables)')
+    args = parser.parse_args(argv)
+    ensure_private_terms(args.private_terms)
+    policy = config.load_policy()
+    now = datetime.now(timezone.utc)
+    github_repo = (args.github_repo or '').strip() or None
+    metrics = collect_metrics(policy, now=now, github_repo=github_repo)
+    args.raw_output.parent.mkdir(parents=True, exist_ok=True)
+    args.raw_output.write_text(json.dumps(metrics, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    os.chmod(args.raw_output, 0o600)
+    destination = publish_snapshot(
+        metrics,
+        args.output_dir,
+        private_terms_path=str(args.private_terms),
+    )
+    print(destination)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

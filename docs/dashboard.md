@@ -30,6 +30,28 @@ public. A missing or unreadable file refuses the operation. An explicitly review
 empty file is accepted, but provides no additional private-term protection.
 The publisher never discovers or reads credential files.
 
+### Collect raw metrics locally
+
+The repository ships ``scripts/collect_publish.py`` for the five-minute workflow. It
+reads quota observation caches and ``usage_snapshots.jsonl`` history under your DLR
+state directory, merges saved job logs with the scheduler's live running jobs (from
+``live_jobs_feed``), and optionally queries ``gh`` for pull requests and issue
+counts. When ``gh`` is unavailable those flow and backlog counts remain null in the
+raw metrics file rather than zero. It writes the private raw JSON, then calls the
+same publisher as ``telemetry_publish publish``.
+
+```sh
+/path/to/checkout/.venv/bin/python /path/to/checkout/scripts/collect_publish.py \
+  --raw-output /opt/dlr-state/raw-metrics.json \
+  --output-dir /opt/dlr-site \
+  --private-terms /opt/dlr-state/private_terms.txt \
+  --github-repo ovhirup/dynamic-llm-router
+```
+
+Pass an empty ``--github-repo`` to skip network queries. The script does not modify
+any installed LaunchAgent; replace the collector command in your own scheduling
+setup only after review.
+
 Run one local snapshot with your installed interpreter:
 
 ```sh
@@ -76,8 +98,9 @@ and allocation shares; repository totals still include their work.
 Only `dynamic-llm-router` and `ovhirup/dynamic-llm-router` are approved public
 repository identifiers. An approved name is published only when its visibility
 is explicitly `"public"`. Every other repository, even one marked public,
-joins a single `"Private Repos"` entry with summed `share_pct`, `jobs_count`,
-and numeric shares for known workers. Its visibility stays `"private"`;
+joins a single `"Private Repos"` entry with summed `share_pct` and `jobs_count`.
+Worker shares inside that bucket are recomputed from job counts per worker, not by
+summing each private repo's percentages. Its visibility stays `"private"`;
 original names and extra metadata are omitted. Unknown visibility still refuses
 publication. Adding a public repository or worker requires reviewing the fixed
 allowlists in `telemetry_publish.py`.

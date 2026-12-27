@@ -192,6 +192,43 @@ class TelemetryMetricsTests(unittest.TestCase):
             with self.subTest(now=now), self.assertRaises(ValueError):
                 metrics.build_metrics(now=now)
 
+    def test_missing_pr_and_issue_sources_stay_unknown(self):
+        result = metrics.build_metrics(now=NOW, issue_counts=None, pr_records=None)
+        self.assertIsNone(result['flow']['prs_merged_7d'])
+        self.assertIsNone(result['backlog']['ready_issues_count'])
+        self.assertIsNone(result['backlog']['ideas_backlog_count'])
+
+    def test_merge_job_records_prefers_scheduler_running_rows(self):
+        saved = [dict(job_id='a', worker='codex', repo='alpha', status='committed',
+                      finished_at=stamp(-1), tests_status='passed', tests_skipped=0)]
+        running = [dict(job_id='a', worker='cursor', repo='alpha', state='running',
+                        status='running', finished_at=None)]
+        rows = metrics.merge_job_records(saved, running)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['worker'], 'cursor')
+        self.assertEqual(rows[0]['status'], 'running')
+
+    def test_tests_skipped_from_job_record(self):
+        job = dict(tests_status='passed', tests=[dict(
+            returncode=0, tail='Ran 3 tests in 0.01s\n\nOK')])
+        self.assertEqual(metrics.tests_skipped_from_job(job), 0)
+        job['tests_skipped'] = 2
+        self.assertEqual(metrics.tests_skipped_from_job(job), 2)
+
+    def test_private_repo_weighted_shares_after_allocation(self):
+        jobs = [dict(worker='claude', repo='a', visibility='private'),
+                dict(worker='codex', repo='b', visibility='private'),
+                dict(worker='cursor', repo='c', visibility='private')]
+        rows = metrics.compute_repo_allocation(jobs)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertAlmostEqual(sum(row['by_worker'].values()), 100)
+
+    def test_quota_history_enables_burn_rate(self):
+        snapshots = [meter(used=20, hours=-2), meter(used=40)]
+        self.assertEqual(metrics.compute_workers(snapshots, [], now=NOW)[0]['burn_rate_pct_per_hour'],
+                         10.0)
+
     def test_generators_match_list_inputs_in_helpers_and_aggregate(self):
         snapshots = [meter()]
         jobs = [dict(worker='codex', repo='alpha', status='running'),

@@ -69,7 +69,7 @@ class SanitizerTests(unittest.TestCase):
         result = sanitize_metrics_for_public(metrics)
         self.assertEqual(result["repo_allocation"], [metrics["repo_allocation"][0], {
             "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
-            "jobs_count": 5, "by_worker": {"codex": 25.0, "claude": 35.0},
+            "jobs_count": 5, "by_worker": {"claude": 51.612903, "codex": 48.387097},
         }])
         self.assertEqual(result["backlog"], sample_metrics()["backlog"])
         self.assertEqual(set(result), set(sample_metrics()))
@@ -104,6 +104,31 @@ class SanitizerTests(unittest.TestCase):
             metrics["backlog"]["ideas_backlog_count"] = value
             with self.subTest(value=value), self.assertRaises(PublicSnapshotError):
                 sanitize_metrics_for_public(metrics)
+
+    def test_private_worker_shares_are_job_weighted_not_summed(self):
+        metrics = sample_metrics()
+        metrics["repo_allocation"] = [
+            {"repo": "hidden-a", "visibility": "private", "share_pct": 33.33, "jobs_count": 100,
+             "by_worker": {"claude": 100.0}},
+            {"repo": "hidden-b", "visibility": "private", "share_pct": 33.33, "jobs_count": 100,
+             "by_worker": {"codex": 100.0}},
+            {"repo": "hidden-c", "visibility": "private", "share_pct": 33.34, "jobs_count": 100,
+             "by_worker": {"cursor": 100.0}},
+        ]
+        combined = sanitize_metrics_for_public(metrics)["repo_allocation"][0]
+        self.assertEqual(combined["jobs_count"], 300)
+        self.assertAlmostEqual(sum(combined["by_worker"].values()), 100.0, places=5)
+        self.assertEqual(combined["by_worker"], {
+            "claude": 33.333333, "codex": 33.333333, "cursor": 33.333334,
+        })
+
+    def test_unknown_backlog_and_flow_counts_publish_as_null(self):
+        metrics = sample_metrics()
+        metrics["flow"].update(prs_merged_7d=None, prs_open_waiting_ci=None, prs_open_waiting_review=None)
+        metrics["backlog"].update(ready_issues_count=None, ideas_backlog_count=None)
+        result = sanitize_metrics_for_public(metrics)
+        self.assertIsNone(result["flow"]["prs_merged_7d"])
+        self.assertIsNone(result["backlog"]["ready_issues_count"])
 
 
 class PublisherTests(unittest.TestCase):
@@ -249,7 +274,7 @@ class PublisherTests(unittest.TestCase):
                 result = json.loads(self.publish(metrics).read_text())
                 self.assertEqual(result["repo_allocation"], [{
                     "repo": "Private Repos", "visibility": "private", "share_pct": 100.0,
-                    "jobs_count": 9, "by_worker": {"codex": 65.0, "claude": 35.0},
+                    "jobs_count": 9, "by_worker": {"claude": 25.396825, "codex": 74.603175},
                 }])
         metrics = sample_metrics()
         metrics["repo_allocation"][0]["visibility"] = "private"
@@ -264,7 +289,7 @@ class PublisherTests(unittest.TestCase):
                 result = json.loads(self.publish(metrics).read_text())
                 self.assertEqual(result["repo_allocation"][-1], {
                     "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
-                    "jobs_count": 5, "by_worker": {"codex": 25.0, "claude": 35.0},
+                    "jobs_count": 5, "by_worker": {"claude": 51.612903, "codex": 48.387097},
                 })
                 serialized = json.dumps(result)
                 self.assertNotIn(f'"repo": "{name}"', serialized)
