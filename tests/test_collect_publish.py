@@ -95,6 +95,23 @@ class CollectPublishTests(unittest.TestCase):
         self.assertEqual(result['resets']['completed_windows'], 1)
         self.assertEqual(result['resets']['utilized_pct_avg'], 80)
 
+    def test_matching_history_does_not_drop_expired_observation_metadata(self):
+        state = self.root / 'state'
+        state.mkdir()
+        read_at = (NOW - timedelta(minutes=15)).isoformat()
+        expires_at = (NOW - timedelta(minutes=4)).isoformat()
+        reset_at = (NOW + timedelta(hours=3)).isoformat()
+        observation = dict(status='ok', read_at=read_at, evidence=dict(windows=dict(
+            weekly=dict(percent_used=35, read_at=read_at, expires_at=expires_at,
+                        reset_at=reset_at))))
+        (state / 'codex_quota_observation.json').write_text(json.dumps(observation))
+        history = [dict(worker='codex', window='weekly', percent_used=35,
+                        collected_at=read_at, reset_at=reset_at)]
+        snapshots = collector.load_quota_snapshots(self.root, ['codex'], usage_history=history)
+        worker = telemetry_metrics.compute_workers(snapshots, [], now=NOW)[0]
+        self.assertIsNone(worker['used_pct'])
+        self.assertEqual(worker['status'], 'stale')
+
     def test_unavailable_sources_publish_unknown_resets_burn_and_pr_counts(self):
         from llm_router.telemetry_publish import sanitize_metrics_for_public
         with mock.patch.object(collector.burn_down, 'load_snapshots', return_value=None), mock.patch.object(

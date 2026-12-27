@@ -259,6 +259,23 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertEqual(worker['status'], 'stale')
         self.assertEqual(worker['active_jobs'], 1)
 
+    def test_usage_history_does_not_override_observation_freshness(self):
+        read_at = (NOW - timedelta(minutes=15)).isoformat()
+        expires_at = (NOW - timedelta(minutes=4)).isoformat()
+        reset_at = stamp(24)
+        observation = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=read_at, evidence=dict(windows=dict(weekly=dict(
+                percent_used=35, read_at=read_at, expires_at=expires_at, reset_at=reset_at)))))
+        history = [dict(worker='codex', window='weekly', percent_used=35,
+                        collected_at=read_at, reset_at=reset_at)]
+        merged = metrics.merge_quota_snapshot_rows(
+            observation, metrics.quota_snapshots_from_usage_history(history))
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].get('expires_at'), expires_at)
+        worker = metrics.compute_workers(merged, [], now=NOW)[0]
+        self.assertIsNone(worker['used_pct'])
+        self.assertEqual(worker['status'], 'stale')
+
     def test_reset_history_counts_each_expired_window_once_without_next_reading(self):
         def point(hours, reset, used):
             return dict(worker='codex', window='daily', collected_at=stamp(hours),

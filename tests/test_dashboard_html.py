@@ -169,10 +169,15 @@ async function fire(delay) {
   await matching[0].callback();
   await settle();
 }
+function activeJobsFromCard(card) {
+  const m = (card.html || '').match(/Active jobs: <strong>([^<]*)<\/strong>/);
+  return m ? m[1] : null;
+}
 function capture() {
   return {
     resets: Object.fromEntries(resetElements().map(el =>
       [el.attributes['data-reset-worker'], el.textContent])),
+    activeJobs: elements.get('workers-grid').children.map(activeJobsFromCard),
     bannerHidden: elements.get('demo-banner').hidden,
     banner: elements.get('demo-banner').textContent,
     error: elements.get('load-error').textContent,
@@ -273,6 +278,17 @@ class DashboardHtmlTests(unittest.TestCase):
         self.assertIn("function remainingResetSeconds", self.html)
         self.assertIn("renderWorkers(data.workers, data.generated_at)", self.html)
         self.assertNotRegex(self.html, r"secondsOffsetByWorker\[w\.id\]\s*=\s*w\.seconds_to_reset")
+
+    def test_null_active_jobs_renders_unknown_and_zero_stays_numeric(self) -> None:
+        payload = {
+            "generated_at": "2026-12-27T12:00:00Z",
+            "workers": [
+                {"id": "unknown-jobs", "status": "stale", "active_jobs": None},
+                {"id": "zero-jobs", "status": "idle", "active_jobs": 0},
+            ],
+        }
+        frames = _render_dashboard(self.html, payload, [])
+        self.assertEqual(frames[0]["activeJobs"], ["—", "0"])
 
     def test_rendered_refresh_and_ticks_never_restore_original_duration(self) -> None:
         payload = {

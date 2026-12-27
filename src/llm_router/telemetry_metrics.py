@@ -500,6 +500,23 @@ def quota_snapshots_from_usage_history(history_rows):
     return rows
 
 
+def _quota_snapshot_identity(row):
+    return (_name(row.get('worker')), _name(row.get('window')), _time(row.get('read_at')))
+
+
+def merge_quota_snapshot_rows(observation_rows, history_rows):
+    """Append history without superseding cached observation samples on the same read_at."""
+    merged = list(observation_rows or ())
+    seen = {ident for row in merged if (ident := _quota_snapshot_identity(row))[2] is not None}
+    for row in history_rows or ():
+        ident = _quota_snapshot_identity(row)
+        if ident[2] is None or ident in seen:
+            continue
+        merged.append(row)
+        seen.add(ident)
+    return merged
+
+
 def reset_history_from_usage_history(history_rows, *, now):
     """Completed quota windows from historical readings (utilization at prior reset_at)."""
     now = _clock(now)
