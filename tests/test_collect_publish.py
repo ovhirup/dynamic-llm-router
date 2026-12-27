@@ -473,6 +473,30 @@ class CollectPublishTests(unittest.TestCase):
         self.assertTrue(all(row['active_jobs'] is None for row in result['workers']))
         self.assertTrue(all(row['burn_rate_pct_per_hour'] is None for row in result['workers']))
 
+    def test_record_usage_readings_skips_duplicates_and_scores_without_waste_until_history(self):
+        state_root = config.state_dir()
+        state = state_root / 'state'
+        state.mkdir(parents=True, exist_ok=True)
+        read_at = NOW.isoformat()
+        reset_at = (NOW + timedelta(hours=3)).isoformat()
+        observation = dict(status='ok', read_at=read_at, evidence=dict(windows=dict(
+            weekly=dict(percent_used=40, reset_at=reset_at))))
+        (state / 'codex_quota_observation.json').write_text(json.dumps(observation))
+        history_path = state / 'usage_snapshots.jsonl'
+        history_path.unlink(missing_ok=True)
+        self.assertEqual(collector.record_usage_readings(self.policy, state_root, ['codex']), 1)
+        self.assertTrue(history_path.is_file())
+        self.assertEqual(history_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(collector.record_usage_readings(self.policy, state_root, ['codex']), 0)
+        saved = json.loads(history_path.read_text().strip())
+        self.assertEqual(saved['source'], 'dashboard-collection')
+        self.assertEqual(saved['collected_at'], read_at)
+        metrics = collector.collect_metrics(self.policy, now=NOW, github_repo=None)
+        factors = metrics['optimization_score']['factors']
+        self.assertIsNone(factors['waste_avoidance'])
+        self.assertEqual(metrics['optimization_score']['score'],
+                         round((factors['utilization_balance'] + factors['gate_throughput']) / 2, 2))
+
     def test_main_publishes_separate_allowlisted_output_without_real_sources(self):
         terms = self.root / 'terms.txt'
         terms.write_text('private-example\n')

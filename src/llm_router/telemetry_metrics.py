@@ -320,6 +320,41 @@ def compute_optimization_score(workers, resets, flow):
     return dict(score=score, grade=grade, factors=factors)
 
 
+def correct_optimization_score(metrics):
+    """Recompute optimization score from factors and completed reset history.
+
+    While reset history is empty and completed_windows is not above 0,
+    waste_avoidance is omitted (null) and the score averages utilization balance
+    and gate throughput. Once completed reset history exists, all three factors
+    contribute and a recorded zero still counts as zero.
+    """
+    if not isinstance(metrics, dict):
+        raise TypeError('metrics must be a dict')
+    final = dict(metrics)
+    opt = dict(final['optimization_score'])
+    factors = dict(opt['factors'])
+    resets = final.get('resets') if isinstance(final.get('resets'), dict) else {}
+    history = resets.get('history') or []
+    completed = resets.get('completed_windows')
+    has_history = bool(history) or (type(completed) is int and completed > 0)
+    balance = float(factors['utilization_balance'])
+    gate = float(factors['gate_throughput'])
+    if has_history:
+        waste = factors['waste_avoidance']
+        waste = 0.0 if waste is None else float(waste)
+        factors['waste_avoidance'] = waste
+        score = round((balance + waste + gate) / 3, 2)
+    else:
+        factors['waste_avoidance'] = None
+        score = round((balance + gate) / 2, 2)
+    grade = 'A' if score >= 90 else 'B' if score >= 75 else 'C' if score >= 60 else 'D'
+    opt['factors'] = factors
+    opt['score'] = score
+    opt['grade'] = grade
+    final['optimization_score'] = opt
+    return final
+
+
 def build_metrics(quota_snapshots=(), job_records=(), reset_history=(), issue_counts=None,
                   *, now=None, workers=(), pr_records=(), stale_after_seconds=STALE_AFTER_SECONDS):
     """Return exactly metrics.json v1.0, using only supplied data and explicit time.

@@ -197,7 +197,8 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         "optimization_score": {
             "score": _number(score.get("score"), maximum=100),
             "grade": _choice(score.get("grade"), ("A", "B", "C", "D")),
-            "factors": {field: _number(factors.get(field), maximum=100)
+            "factors": {field: _number(factors.get(field), maximum=100,
+                                      nullable=(field == "waste_avoidance"))
                         for field in ("utilization_balance", "waste_avoidance", "gate_throughput")},
         },
         "workers": workers,
