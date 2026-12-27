@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import subprocess
 
 from helpers import TERM, load_policy
 from llm_router import cli, live_jobs_feed
@@ -95,6 +97,49 @@ class LiveJobsFeedTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         for key in ('running', 'recent', 'history'):
             self.assertIn(key, payload)
+
+    def test_authoritative_feed_counts_manual_and_lane_but_excludes_orphan(self):
+        manual = 'manual-20261101-175500'
+        lane = 'lane-20261101-175600'
+        orphan = 'abandoned-20261101-175700'
+        for job_id in (manual, lane, orphan):
+            (self.base / 'wt' / job_id).mkdir()
+        # A lane record is optional; direct run-job only saves its record on exit.
+        (self.base / 'jobs' / f'{lane}.json').write_text(json.dumps(dict(
+            job_id=lane, repo='/tmp/lane', status='running', workers=['claude'])))
+        for live in ({manual}, {lane}, {manual, lane}, set()):
+            with self.subTest(live=live), mock.patch.object(
+                    live_jobs_feed, 'authoritative_live_job_ids', return_value=live):
+                feed = live_jobs_feed.build_live_jobs_feed(
+                    self.policy, now=NOW, authoritative_only=True)
+            self.assertEqual({row['job_id'] for row in feed['running']}, live)
+            self.assertTrue(all(row['liveness_verified'] for row in feed['running']))
+
+    def test_authoritative_liveness_requires_worker_or_run_job_process_and_cwd(self):
+        job = 'manual-20261101-175500'
+        lane = 'lane-20261101-175600'
+        process_text = ('10 1 /usr/bin/python -m llm_router run-job --repo /tmp/repo\n'
+                        '11 10 /bin/sh -c worker\n'
+                        '20 1 /usr/bin/codex exec task\n'
+                        '30 1 /bin/zsh\n')
+        cwd_text = f'p11\nn{self.base}/wt/{job}/src\np20\nn{self.base}/wt/{lane}\n'
+        def run(argv, **kwargs):
+            if argv[0] == 'ps':
+                return subprocess.CompletedProcess(argv, 0, process_text, '')
+            self.assertEqual(argv, ['lsof', '-a', '-p', '10,11,20', '-d', 'cwd', '-Fn'])
+            return subprocess.CompletedProcess(argv, 0, cwd_text, '')
+        with mock.patch.object(live_jobs_feed.subprocess, 'run', side_effect=run):
+            self.assertEqual(live_jobs_feed.authoritative_live_job_ids(self.policy), {job, lane})
+        for failure in (PermissionError(), subprocess.TimeoutExpired('ps', 10)):
+            with mock.patch.object(live_jobs_feed.subprocess, 'run', side_effect=failure):
+                self.assertIsNone(live_jobs_feed.authoritative_live_job_ids(self.policy))
+
+    def test_unavailable_process_inspection_never_falls_back_to_worktree_guess(self):
+        (self.base / 'wt' / 'orphan-20261101-175700').mkdir()
+        with mock.patch.object(live_jobs_feed, 'authoritative_live_job_ids', return_value=None):
+            feed = live_jobs_feed.build_live_jobs_feed(self.policy, now=NOW, authoritative_only=True)
+        self.assertEqual(feed['running'], [])
+        self.assertFalse(feed['liveness_available'])
 
 
 if __name__ == '__main__':

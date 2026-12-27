@@ -70,7 +70,7 @@ def load_quota_snapshots(state_root, workers, *, usage_history):
     return rows
 
 
-def load_job_records(policy, now):
+def load_job_records(policy, now, *, with_liveness=False):
     jobs_dir = config.policy_path(policy, 'run_job', 'jobs_dir', 'logs/jobs')
     saved = []
     if jobs_dir.is_dir():
@@ -81,16 +81,18 @@ def load_job_records(policy, now):
             row = job_record_from_stored(data)
             if row:
                 saved.append({**row, 'job_id': data['job_id']})
-    feed = live_jobs_feed.build_live_jobs_feed(policy, now=now)
+    feed = live_jobs_feed.build_live_jobs_feed(policy, now=now, authoritative_only=True)
     running = []
     for item in feed.get('running') or ():
         row = job_record_from_running(item)
         if row:
             running.append({**row, 'job_id': item.get('job_id')})
-    return merge_job_records_for_metrics(saved, running)
+    records = merge_job_records_for_metrics(saved, running)
+    return (records, feed.get('liveness_available') is True) if with_liveness else records
 
 
 _PR_LIST_LIMIT = 200
+_PR_MAX_LIMIT = 12800
 _ISSUE_LIST_LIMIT = 500
 
 
@@ -101,18 +103,31 @@ def _github_list_complete(items, limit):
     return items
 
 
-def load_pr_records(github_repo):
-    payload = _gh_json(
-        github_repo,
-        ['pr', 'list', '--state', 'all', '--limit', str(_PR_LIST_LIMIT),
-         '--json', 'state,mergedAt,statusCheckRollup'],
-    )
-    if payload is None:
-        return None
-    payload = _github_list_complete(payload, _PR_LIST_LIMIT)
-    if payload is None:
-        return None
-    return pr_records_from_github_json(payload)
+def load_pr_records(github_repo, *, now=None):
+    # Fetch only the sets needed by the dashboard, rather than all closed PRs
+    # ever created. A full page is retried, never mistaken for missing data or
+    # silently counted as a complete result.
+    from datetime import timedelta
+    now = now or datetime.now(timezone.utc)
+    since = (now - timedelta(days=7)).date().isoformat()
+    records = []
+    for state, search in (('open', []), ('merged', ['--search', f'merged:>={since}'])):
+        limit = _PR_LIST_LIMIT
+        while True:
+            payload = _gh_json(
+                github_repo,
+                ['pr', 'list', '--state', state, '--limit', str(limit), *search,
+                 '--json', 'state,mergedAt,statusCheckRollup'],
+            )
+            if not isinstance(payload, list):
+                return None
+            if len(payload) < limit:
+                records.extend(pr_records_from_github_json(payload))
+                break
+            if limit >= _PR_MAX_LIMIT:
+                return None
+            limit *= 2
+    return records
 
 
 def load_issue_counts(github_repo):
@@ -159,16 +174,24 @@ def _reject_raw_metrics_in_public_dir(raw_output, output_dir):
 def collect_metrics(policy, *, now, github_repo):
     workers = _metered_workers(policy)
     state_root = config.state_dir()
-    history = burn_down.load_snapshots(policy)
-    return build_metrics(
+    history = burn_down.load_snapshots(policy, unknown_on_error=True)
+    jobs, liveness_available = load_job_records(policy, now, with_liveness=True)
+    metrics = build_metrics(
         load_quota_snapshots(state_root, workers, usage_history=history),
-        load_job_records(policy, now),
+        jobs,
         reset_history_from_usage_history(history, now=now),
         load_issue_counts(github_repo),
         now=now,
         workers=workers,
-        pr_records=load_pr_records(github_repo),
+        pr_records=load_pr_records(github_repo, now=now),
     )
+    if not liveness_available:
+        metrics['flow']['wip_active_jobs'] = None
+        for worker in metrics['workers']:
+            worker['active_jobs'] = None
+            if worker['status'] in ('active', 'idle'):
+                worker['status'] = 'stale'
+    return metrics
 
 
 def main(argv=None):

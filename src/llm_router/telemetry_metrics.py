@@ -177,6 +177,9 @@ def compute_resets(reset_history, *, now):
     absence from measured zero utilization. Caller supplies one row per window.
     """
     now = _clock(now)
+    if reset_history is None:
+        return dict(utilized_pct_avg=None, wasted_pct_avg=None,
+                    completed_windows=None, history=[])
     history = []
     for row in reset_history:
         end = _time(row.get('window_end'))
@@ -398,15 +401,16 @@ def job_record_from_running(feed_row, *, repo=None, visibility=None):
     state = feed_row.get('state') or feed_row.get('status')
     return dict(worker=feed_row.get('worker'), repo=repo_name, visibility=vis or 'private',
                 status=state, state=state, finished_at=None,
+                liveness_verified=feed_row.get('liveness_verified') is True,
                 tests_status=feed_row.get('tests_status'),
                 tests_skipped=tests_skipped_from_job(feed_row))
 
 
 def merge_job_records_for_metrics(saved_rows, running_rows):
-    """Merge saved jobs with scheduler runs; WIP only when the scheduler reports the job live.
+    """Merge saved jobs with verified live runs, including runs not yet saved.
 
-    Orphan worktrees without a saved job record are ignored. Stale saved rows that still
-    look active but are absent from the scheduler running set are treated as finished.
+    Unverified orphan worktrees are ignored. Stale saved rows absent from the
+    live set lose their active state; no completion timestamp is invented.
     """
     saved = [row for row in saved_rows if isinstance(row, dict) and row.get('job_id')]
     saved_ids = {row['job_id'] for row in saved}
@@ -415,7 +419,7 @@ def merge_job_records_for_metrics(saved_rows, running_rows):
         if not isinstance(row, dict):
             continue
         job_id = row.get('job_id')
-        if not job_id or job_id not in saved_ids:
+        if not job_id or (job_id not in saved_ids and row.get('liveness_verified') is not True):
             continue
         scheduler_running.append(row)
     running_ids = {row['job_id'] for row in scheduler_running}
@@ -473,7 +477,7 @@ def quota_snapshots_from_observation(worker, observation):
         rows.append(dict(worker=worker, window=window,
                          percent_used=row.get('percent_used'),
                          read_at=row.get('read_at') or row.get('observed_at') or read_at,
-                         reset_at=row.get('reset_at') or row.get('expires_at'),
+                         reset_at=row.get('reset_at'),
                          status=status))
     return rows
 
@@ -495,6 +499,8 @@ def quota_snapshots_from_usage_history(history_rows):
 def reset_history_from_usage_history(history_rows, *, now):
     """Completed quota windows from historical readings (utilization at prior reset_at)."""
     now = _clock(now)
+    if history_rows is None:
+        return None
     grouped = defaultdict(list)
     for item in history_rows or ():
         if not isinstance(item, dict) or not item.get('worker'):
@@ -502,18 +508,14 @@ def reset_history_from_usage_history(history_rows, *, now):
         read = _time(item.get('collected_at'))
         reset = _time(item.get('reset_at'))
         used = _percent(item.get('percent_used'))
-        if read is None or reset is None or used is None or read > now:
+        if read is None or reset is None or used is None or read > now or read >= reset:
             continue
-        grouped[(item['worker'], item.get('window') or 'weekly')].append((read, reset, used))
+        grouped[(item['worker'], item.get('window') or 'weekly', reset)].append((read, used))
     history = []
-    for (worker, _window), points in grouped.items():
-        points.sort(key=lambda item: item[0])
-        previous = None
-        for read, reset, used in points:
-            if previous is not None and reset != previous[1] and previous[1] <= now:
-                history.append(dict(worker=worker, window_end=_iso(previous[1]),
-                                    utilized_pct=previous[2]))
-            previous = (read, reset, used)
+    for (worker, _window, reset), points in sorted(grouped.items()):
+        if reset <= now:
+            _read, used = max(points, key=lambda point: point[0])
+            history.append(dict(worker=worker, window_end=_iso(reset), utilized_pct=used))
     return history
 
 

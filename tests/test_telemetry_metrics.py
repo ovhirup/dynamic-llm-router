@@ -228,6 +228,35 @@ class TelemetryMetricsTests(unittest.TestCase):
         rows = metrics.merge_job_records_for_metrics(saved, running)
         self.assertEqual(metrics.compute_flow(rows, [], now=NOW)['wip_active_jobs'], 1)
 
+    def test_verified_manual_and_lane_runs_need_no_finished_record(self):
+        running = [dict(job_id=name, worker=worker, state='running', liveness_verified=True)
+                   for name, worker in [('manual', 'codex'), ('lane', 'claude')]]
+        rows = metrics.merge_job_records_for_metrics([], running)
+        self.assertEqual(metrics.compute_flow(rows, [], now=NOW)['wip_active_jobs'], 2)
+        self.assertEqual({row['id']: row['active_jobs']
+                          for row in metrics.compute_workers([], rows, now=NOW)},
+                         {'claude': 1, 'codex': 1})
+
+    def test_observation_freshness_expiry_is_not_a_quota_reset(self):
+        rows = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=stamp(), evidence=dict(windows=dict(daily=dict(
+                percent_used=20, expires_at=stamp(1))))))
+        self.assertIsNone(rows[0]['reset_at'])
+        worker = metrics.compute_workers(rows, [], now=NOW)[0]
+        self.assertIsNone(worker['seconds_to_reset'])
+        self.assertIsNone(worker['burn_rate_pct_per_hour'])
+
+    def test_reset_history_counts_each_expired_window_once_without_next_reading(self):
+        def point(hours, reset, used):
+            return dict(worker='codex', window='daily', collected_at=stamp(hours),
+                        reset_at=stamp(reset), percent_used=used)
+        history = [point(-4, -2, 40), point(-3, -2, 80), point(-3, -2, 80),
+                   point(-1, 4, 10), point(1, 4, 20), point(-1, -2, 99)]
+        result = metrics.reset_history_from_usage_history(history, now=NOW)
+        self.assertEqual(result, [dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'),
+                                       utilized_pct=80.0)])
+        self.assertEqual(metrics.reset_history_from_usage_history(history[:3], now=NOW), result)
+
     def test_status_context_queued_counts_as_waiting_for_ci(self):
         item = dict(state='OPEN', mergedAt=None, statusCheckRollup=[
             dict(__typename='StatusContext', status='QUEUED'),

@@ -69,7 +69,7 @@ class SanitizerTests(unittest.TestCase):
         result = sanitize_metrics_for_public(metrics)
         self.assertEqual(result["repo_allocation"], [metrics["repo_allocation"][0], {
             "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
-            "jobs_count": 5, "by_worker": {"claude": 16.0, "codex": 84.0},
+            "jobs_count": 5, "by_worker": {"claude": 16.0, "codex": 15.0},
         }])
         self.assertEqual(result["backlog"], sample_metrics()["backlog"])
         self.assertEqual(set(result), set(sample_metrics()))
@@ -116,6 +116,17 @@ class SanitizerTests(unittest.TestCase):
         combined = sanitize_metrics_for_public(metrics)["repo_allocation"][0]
         self.assertEqual(combined["jobs_count"], 200)
         self.assertEqual(combined["by_worker"], {"codex": 50.0})
+
+    def test_two_known_workers_do_not_absorb_unknown_jobs_across_repos(self):
+        from llm_router.telemetry_metrics import build_metrics
+        jobs = [dict(repo='hidden-a', worker=worker, visibility='private')
+                for worker in ('claude', 'codex', 'unknown')]
+        jobs += [dict(repo='hidden-b', worker=worker, visibility='private')
+                 for worker in ('claude', 'codex', 'unknown', 'unknown', 'unknown')]
+        raw = build_metrics(job_records=jobs, now='2026-12-27T06:00:00Z')
+        combined = sanitize_metrics_for_public(raw)['repo_allocation'][0]
+        self.assertEqual(combined['jobs_count'], 8)
+        self.assertEqual(combined['by_worker'], {'claude': 25.0, 'codex': 25.0})
 
     def test_private_worker_shares_are_job_weighted_not_summed(self):
         metrics = sample_metrics()
@@ -286,7 +297,7 @@ class PublisherTests(unittest.TestCase):
                 result = json.loads(self.publish(metrics).read_text())
                 self.assertEqual(result["repo_allocation"], [{
                     "repo": "Private Repos", "visibility": "private", "share_pct": 100.0,
-                    "jobs_count": 9, "by_worker": {"claude": 8.888889, "codex": 91.111111},
+                    "jobs_count": 9, "by_worker": {"claude": 8.888889, "codex": 26.111111},
                 }])
         metrics = sample_metrics()
         metrics["repo_allocation"][0]["visibility"] = "private"
@@ -301,7 +312,7 @@ class PublisherTests(unittest.TestCase):
                 result = json.loads(self.publish(metrics).read_text())
                 self.assertEqual(result["repo_allocation"][-1], {
                     "repo": "Private Repos", "visibility": "private", "share_pct": 60.0,
-                    "jobs_count": 5, "by_worker": {"claude": 16.0, "codex": 84.0},
+                    "jobs_count": 5, "by_worker": {"claude": 16.0, "codex": 15.0},
                 })
                 serialized = json.dumps(result)
                 self.assertNotIn(f'"repo": "{name}"', serialized)
