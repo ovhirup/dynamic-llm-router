@@ -124,3 +124,54 @@ def assign(policy, unit_kind, evidences, now):
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
+
+
+def ledger_tick(policy, now, *, key=None, start=None, owners=None, known_jobs=None, evidences=None):
+    """Optional ledger intake pass for the caller's existing tick (#550); off unless explicitly enabled.
+
+    `key` is the approval signing material, supplied by the caller and never read from policy.
+    Owners must be available and eligible under `assign`; no eligible candidate means no dispatch."""
+    cfg = (policy.get('scheduler') or {}).get('ledger') or {}
+    if cfg.get('enabled') is not True:
+        return {'enabled': False}
+    if not key:
+        return {'enabled': True, 'blocked': 'no_signing_material'}
+    if start is None or not owners:
+        return {'enabled': True, 'blocked': 'no_start_or_owners'}
+    from . import ledger_intake
+
+    def choose_owner(record, available):
+        if not available:
+            return None
+        eligible_policy = dict(policy, worker_order=[w for w in policy.get('worker_order', [])
+                                                   if w in available])
+        return assign(eligible_policy, record.get('kind', 'code'), evidences or {}, now)['worker']
+
+    result = ledger_intake.tick(
+        *_ledger_stores(cfg), key=key, approvers=tuple(cfg.get('approvers') or ()), start=start,
+        choose_owner=choose_owner, owners=list(owners), now=now, known_jobs=known_jobs,
+        pickup_timeout=timedelta(minutes=cfg.get('pickup_timeout_minutes', 30)))
+    result['enabled'] = True
+    return result
+
+
+def _ledger_stores(cfg):
+    from . import ledger_intake
+    return (ledger_intake.Ledger(config.resolve(cfg['path'])),
+            ledger_intake.ClaimStore(config.resolve(cfg.get('claims', 'ledger/claims.json'))))
+
+
+def ledger_result(policy, issue, revision, kind, details, now, escalate=None, to=None):
+    """Write a completion/failure/blocker back to the ledger; failures and blockers also raise a router
+    alert for the existing runner owner (deduplicated by the stable event id)."""
+    cfg = (policy.get('scheduler') or {}).get('ledger') or {}
+    if cfg.get('enabled') is not True:
+        return None
+    from . import alerts, ledger_intake
+
+    def to_runner_owner(event_key, alert_kind, message):
+        alerts.raise_alert(policy, f'ledger:{event_key}', f'ledger_{alert_kind}', message, level='warning',
+                           now=now)
+
+    return ledger_intake.record_result(*_ledger_stores(cfg), issue, revision, kind, details, now,
+                                       escalate or to_runner_owner, to=to)
