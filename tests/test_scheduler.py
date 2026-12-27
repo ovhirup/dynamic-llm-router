@@ -102,6 +102,14 @@ class SchedulerTests(unittest.TestCase):
         p = policy(['codex', 'grok-bot'], ineligible={'grok-bot': 'paused'})
         self.assertIsNone(scheduler.assign(p, 'code', ev, NOW)['worker'])
 
+    def test_live_lane_scheduler_defaults_off(self):
+        self.assertFalse(scheduler.live_lane_scheduler_enabled(load_policy()))
+        self.assertFalse(scheduler.live_lane_scheduler_enabled(
+            load_policy(scheduler={'live_lane_enabled': False})))
+
+    def test_revision_round_limit_default_is_two(self):
+        self.assertEqual(scheduler.revision_round_limit(load_policy()), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

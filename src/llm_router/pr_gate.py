@@ -16,7 +16,7 @@ import stat
 import subprocess
 import time
 
-from . import alerts, approval_audit, config, security
+from . import alerts, approval_audit, config, review_gate, security
 from . import task_dispatch as td
 ACTIONS = ('push', 'merge')
 MERGE_METHODS = ('merge', 'squash', 'rebase')
@@ -448,6 +448,11 @@ def approve(job_id, action, sha=None, hours=None, note=None, policy=None, now=No
         raise Refused('the review leak check was not clean; nothing to approve')
     if action == 'merge' and (gate.get('pr') or {}).get('pushed_sha') != head:
         raise Refused('push the branch and open the draft PR before approving a merge')
+    if action == 'merge':
+        try:
+            review_gate.require_head_clear(policy, job, head, gate)
+        except review_gate.Refused as error:
+            raise Refused(str(error)) from error
     stamp = now_local(now)
     ttl = float(hours if hours is not None else _cfg(policy).get('approval_ttl_hours', 24))
     undo_window = float(undo_seconds if undo_seconds is not None else _cfg(policy).get('undo_window_seconds', 300))
@@ -698,6 +703,11 @@ def ci(job_id, watch=False, timeout_minutes=None, policy=None, now=None, sleep=t
     job = job or load_job(policy, job_id)
     settings = settings if settings is not None else settings_for(policy, job)
     gate = load_gate(policy, job_id)
+    head = head_sha(job)
+    try:
+        review_gate.require_head_clear(policy, job, head, gate)
+    except review_gate.Refused as error:
+        raise Refused(str(error)) from error
     number = pr_number or (gate.get('pr') or {}).get('number')
     if not number:
         raise Refused('no PR recorded for this job; push it first')
@@ -764,6 +774,10 @@ def merge(job_id, policy=None, now=None):
     if not number:
         raise Refused('no PR recorded for this job; push it first')
     head = head_sha(job)
+    try:
+        review_gate.require_head_clear(policy, job, head, gate)
+    except review_gate.Refused as error:
+        raise Refused(str(error)) from error
     approval = _require(policy, job_id, 'merge', head, now)
     require_tested_head(job, head)
     state = poll_ci(policy, job, settings, number)

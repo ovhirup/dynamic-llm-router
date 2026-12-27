@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from helpers import load_policy, TERM
 from llm_router import alerts
-from llm_router import cli, pr_gate as pg
+from llm_router import cli, pr_gate as pg, review_gate as rg
 
 IST = ZoneInfo('Asia/Kolkata')
 NOW = datetime(2026, 10, 17, 18, 0, tzinfo=IST)
@@ -80,6 +80,7 @@ class GateTests(unittest.TestCase):
         self.job = {'job_id': JOB, 'repo': str(self.repo), 'branch': BRANCH, 'base': 'HEAD',
                     'base_sha': self.base_sha, 'commit': self.head, 'status': 'committed', 'ok': True,
                     'worktree': str(base / 'pruned-worktree'), 'workers': ['codex'], 'tests_status': 'passed',
+                    'issue': 580,
                     'tests': [{'status': 'passed', 'command': 'true', 'log': str(tests_log)}]}
         self.write_job()
         self.settings = {'remote': 'origin', 'base': 'main', 'visibility': 'public', 'test_cmd': 'true',
@@ -102,6 +103,9 @@ class GateTests(unittest.TestCase):
                              'reviews_dir': str(base / 'reviews'), 'gh_bin': str(gh), 'approval_ttl_hours': 24,
                              'ci': {'initial_poll_seconds': 30, 'max_poll_seconds': 120, 'timeout_minutes': 10,
                                     'missing_grace_minutes': 5}}
+        policy['review_gate'] = {'ledger_file': str(base / 'review-gate.jsonl'),
+                                 'holds_file': str(base / 'review-holds.json')}
+        policy['scheduler'] = {'revision_round_limit': 2}
         self.policy = policy
         self.responses = {'pr list': {'stdout': '[]'},
                           'pr create': {'stdout': 'https://github.com/example/proj/pull/7\n'},
@@ -468,6 +472,24 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(pg.Refused, 'no merge approval'):
             pg.merge(JOB, policy=self.policy, now=NOW)
         self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'merge']])
+
+    def test_merge_and_ci_refuse_unresolved_rejection_at_same_head(self):
+        self.pushed()
+        rg.record(self.policy, JOB, self.head, 'claude', 'reject', issues=[580], now=NOW)
+        rg.record(self.policy, JOB, self.head, 'cursor', 'approve', issues=[580], now=NOW)
+        with self.assertRaisesRegex(pg.Refused, 'unresolved rejection'):
+            self.approve('merge')
+        with self.assertRaisesRegex(pg.Refused, 'unresolved rejection'):
+            pg.ci(JOB, policy=self.policy, now=NOW, sleep=self.fail)
+        with self.assertRaisesRegex(pg.Refused, 'unresolved rejection'):
+            pg.merge(JOB, policy=self.policy, now=NOW)
+        self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'merge']])
+
+    def test_ci_refuses_while_issue_is_on_persistent_hold(self):
+        self.pushed()
+        rg.set_persistent_hold(self.policy, 580, reason='human review', now=NOW)
+        with self.assertRaisesRegex(pg.Refused, 'persistent hold'):
+            pg.ci(JOB, policy=self.policy, now=NOW, sleep=self.fail)
 
     def test_merge_approval_requires_pushed_pr(self):
         self.review()

@@ -124,3 +124,24 @@ def assign(policy, unit_kind, evidences, now):
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
+
+
+# ---- revision rounds & lane scheduler (#580; live lane stays off here) ----------------
+
+def live_lane_scheduler_enabled(policy):
+    """True only when an operator explicitly enables the live lane scheduler (#550 follow-up)."""
+    return bool((policy.get('scheduler') or {}).get('live_lane_enabled'))
+
+
+def revision_round_limit(policy):
+    from . import review_gate
+    return review_gate.revision_round_limit(policy)
+
+
+def issue_revision_blocked(policy, issue):
+    """Whether an issue has exhausted independent-review revision rounds."""
+    from . import review_gate
+    limit = review_gate.revision_round_limit(policy)
+    if not limit:
+        return False
+    return review_gate.revision_rounds(policy, issue) >= limit
