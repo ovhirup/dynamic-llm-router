@@ -31,6 +31,8 @@ from .adapters.tracing import TracingOrchestrator, record_approval_wait
 
 Refused = td.Refused
 
+_ISSUE_HEADER = re.compile(r'(?im)^#\s*Issue\s*#(\d+)\b')
+
 # Output from these (weaker or local) workers needs a stronger-model review before the owner sees it.
 REVIEWED_WORKERS = ('codex', 'cursor', 'local', 'developer', 'nativ')
 DEFAULT_REVIEWER = 'grok-bot'
@@ -364,20 +366,26 @@ def _install_publish_hook(clone, repo, branch):
     _git(clone, 'config', '--local', 'router.branch', branch, check=True)
 
 
-def _create_job_clone(repo, home, worktree, branch, base_sha):
+def _create_job_clone(repo, home, worktree, branch, base_sha, *, reuse_branch=False):
     """Check out `branch` at `worktree` from a private clone of `repo` (#402).
 
     The job gets its own objects, refs, hooks and info files, so Git writes in the job never reach the
     source .git or another job. This is not a sandbox: a process may still open the source by path.
     The branch name is reserved in the source at the base; publish moves it to the job result and later commits.
+  When ``reuse_branch`` is true the branch already exists on the source (revision onto an open PR branch).
     """
     clone = home / '.git'  # this name also works when safe.bareRepository=explicit
     home.mkdir(parents=True, mode=0o700)
     reserved = False
     try:
         (home / 'source').write_text(str(repo))  # lets cleanup work for a job that crashed before its record
-        _git(repo, 'branch', '--no-track', branch, base_sha, check=True)
-        reserved = True
+        if reuse_branch:
+            if _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').returncode != 0:
+                raise Refused(f'revision branch {branch!r} is missing from the source repository')
+            base_sha = _git(repo, 'rev-parse', f'refs/heads/{branch}', check=True).stdout.strip()
+        else:
+            _git(repo, 'branch', '--no-track', branch, base_sha, check=True)
+            reserved = True
         # --no-local sends a pack: no hard links or alternates into the source object store.
         _git(repo, 'clone', '-q', '--mirror', '--no-local', '--template=', '-o', 'origin', '--',
              str(repo), str(clone), check=True)
@@ -396,8 +404,12 @@ def _create_job_clone(repo, home, worktree, branch, base_sha):
         _install_publish_hook(clone, repo, branch)
         # Included source config can point hooksPath elsewhere; keep hooks on the private clone.
         _git(clone, 'config', '--local', 'core.hooksPath', str(clone / 'hooks'), check=True)
-        _git(clone, 'update-ref', '-d', f'refs/heads/{branch}', check=True)
-        _git(clone, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
+        _git(clone, 'update-ref', '-d', f'refs/heads/{branch}', check=False)
+        if reuse_branch:
+            _git(clone, 'branch', '--no-track', branch, base_sha, check=True)
+            _git(clone, 'worktree', 'add', '-q', str(worktree), branch, check=True)
+        else:
+            _git(clone, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
         _git(worktree, 'config', 'core.hooksPath', str(clone / 'hooks'), check=True)
     except BaseException:
         shutil.rmtree(worktree, ignore_errors=True)
@@ -787,6 +799,143 @@ def _install_pr_body_merge_brief():
 _install_pr_body_merge_brief()
 
 
+def parse_issue_number(task_text):
+    """Issue number from a batch task header or closing/related lines in the task body."""
+    if not task_text:
+        return None
+    header = _ISSUE_HEADER.search(task_text)
+    if header:
+        return int(header.group(1))
+    from . import scheduler
+    refs = scheduler._ISSUE_REF.findall(task_text)
+    return int(refs[0]) if refs else None
+
+
+def issue_number_from_job(job):
+    """Linked issue on a committed job record, if any."""
+    if not isinstance(job, dict):
+        return None
+    raw = job.get('issue_number')
+    if type(raw) is int and raw > 0:
+        return raw
+    return None
+
+
+def scheduled_unit_kind(task_class=None, role=None):
+    """Map run-job / unit inputs to scheduler open-PR cap kinds (#587)."""
+    tc = (task_class or '').strip().lower()
+    if tc == 'review':
+        return 'review'
+    if tc == 'revision':
+        return 'revision'
+    if (role or '').strip().lower() == 'judge':
+        return 'review'
+    if (role or '').strip().lower() == 'merge':
+        return 'merge'
+    return 'coding'
+
+
+def fetch_open_dlr_prs(policy, repo, open_prs=None):
+    """Open DLR PR records for admission helpers (injected in tests, else gh pr list)."""
+    from . import scheduler
+    if open_prs is not None:
+        records = open_prs
+    else:
+        from . import pr_gate
+        settings = repo_settings(policy, Path(repo).expanduser().resolve())
+        records = pr_gate.list_open_prs(policy, settings, Path(repo).expanduser().resolve())
+    return [pr for pr in records if scheduler.is_dlr_pr(pr, policy)]
+
+
+def open_pr_snapshot(policy, repo, open_prs=None):
+    """(open DLR PRs, None) when the opt-in cap is on and PRs can be listed; otherwise (None, warning)."""
+    from . import pr_gate, scheduler
+    if not scheduler.open_pr_cap_enabled(policy):
+        return None, None
+    try:
+        return fetch_open_dlr_prs(policy, repo, open_prs=open_prs), None
+    except (pr_gate.Refused, Refused, config.ConfigError, OSError, subprocess.SubprocessError) as error:
+        return None, 'open-PR cap not applied: ' + security.redact(str(error))[:200]
+
+
+def open_pr_admission(policy, repo, kind, open_prs=None):
+    """Admission for one unit kind under the opt-in open-PR cap; never raises (#587)."""
+    from . import scheduler
+    if not scheduler.open_pr_cap_enabled(policy) or not scheduler.holds_for_open_pr_cap(kind):
+        return None
+    prs, warning = open_pr_snapshot(policy, repo, open_prs=open_prs)
+    if prs is None:
+        return {'admitted': True, 'reason': 'open_prs_unavailable', 'unit_kind': kind,
+                'cap': scheduler.open_pr_cap(policy), 'warning': warning}
+    return scheduler.admit_scheduled_unit(kind, prs, policy)
+
+
+def ensure_admitted(policy, repo, task_class=None, role=None, open_prs=None):
+    """Hold new coding units when open DLR PRs are at or above the cap (#587).
+
+    Raises only this module's Refused (never pr_gate.Refused), so run_job and bot_dispatch report it.
+    """
+    kind = scheduled_unit_kind(task_class, role)
+    result = open_pr_admission(policy, repo, kind, open_prs=open_prs)
+    if result is None:
+        return None
+    if not result['admitted']:
+        raise Refused(
+            f'open DLR PR cap reached ({result["open_count"]}/{result["cap"]}); '
+            'hold new coding work until some PRs close')
+    return result
+
+
+def open_pr_list_snapshot(policy, repo, open_prs=None):
+    """(open DLR PR records, warning) for one-PR-per-issue checks; never raises (#587)."""
+    from . import pr_gate
+    try:
+        return fetch_open_dlr_prs(policy, repo, open_prs=open_prs), None
+    except (pr_gate.Refused, Refused, config.ConfigError, OSError, subprocess.SubprocessError) as error:
+        return None, 'open-PR list not applied: ' + security.redact(str(error))[:200]
+
+
+def ensure_issue_pr_allowed(policy, repo, issue_number, task_class=None, role=None, open_prs=None):
+    """Refuse a second coding PR for an issue; revision/review units may reuse the open branch (#587)."""
+    from . import scheduler
+    kind = scheduled_unit_kind(task_class, role)
+    if not scheduler.holds_for_open_pr_cap(kind):
+        return None
+    if issue_number is None:
+        return None
+    if open_prs is not None:
+        prs, warning = open_prs, None
+    else:
+        prs, warning = open_pr_list_snapshot(policy, repo)
+    if prs is None:
+        return {'allowed': True, 'reason': 'open_prs_unavailable', 'warning': warning}
+    refusal = scheduler.refuse_new_pr(issue_number, prs, policy)
+    if refusal['allowed']:
+        return None
+    raise Refused(
+        f'issue #{issue_number} already has open DLR PR #{refusal["pr_number"]}; '
+        f'push fast-forward revisions onto {refusal.get("branch") or "that branch"} instead of starting '
+        'another PR branch')
+
+
+def revision_target(policy, repo, issue_number, open_prs=None):
+    """Open DLR PR branch tip to reuse for a revision run (#587), or None."""
+    from . import scheduler
+    if issue_number is None:
+        return None
+    prs = open_prs if open_prs is not None else fetch_open_dlr_prs(policy, repo)
+    pr = scheduler.open_dlr_pr_for_issue(issue_number, prs, policy)
+    if pr is None:
+        return None
+    branch = pr.get('head') or pr.get('headRefName')
+    if not branch:
+        return None
+    tip = _git(Path(repo), 'rev-parse', '-q', '--verify', f'refs/heads/{branch}').stdout.strip()
+    if not tip:
+        return None
+    return {'branch': branch, 'tip_sha': tip, 'pr_number': pr.get('number')}
+
+
 def _validate_job_result(job):
     """An incomplete result cannot claim success, including after a review snapshot merge."""
     _normalize_memory_proposals(job)
@@ -1045,7 +1194,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             keep=None, policy=None, run_task=td.run_task, select=None, now=None, test_runner=td.run_bounded,
             popen=subprocess.Popen, notifier=None, meter=None, task_class=None,
             orchestrator=None, reviewer=None, allowed_paths=None, role=None, orchestrator_decision=None,
-            record_decision=None, adapter: Orchestrator | None = None, meter_refresh=None):
+            record_decision=None, adapter: Orchestrator | None = None, meter_refresh=None, open_prs=None):
     """keep: True (--keep), False (--prune) or None (keep on success, prune on failure).
     meter(worker) -> percent, quota observation (with reset time), or None (default: the cached meter, never a live read).
     meter_refresh(policy, running, sleep=...) refreshes meters on a background thread while the job body runs
@@ -1097,17 +1246,27 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
     base_sha = resolve_base(repo, base_ref)
     if not base_sha:
         raise Refused(f'base {base_ref!r} is not a commit')
+    issue_number = parse_issue_number(task_text)
+    revision_mode = (task_class or '').strip().lower() == 'revision'
+    reuse_branch = False
     slug = slugify(task_path.stem)
     exists = lambda name: _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{name}').returncode == 0
     if branch is not None:
         if _git(repo, 'check-ref-format', '--branch', branch).returncode != 0:
             raise Refused(f'invalid branch name {branch!r}')
-        if exists(branch):
+        if exists(branch) and not revision_mode:
             raise Refused(f'branch {branch} already exists')
     root = _path(policy, 'worktree_root', 'worktrees')
     prefix = policy['run_job'].get('branch_prefix', 'router/')
     from . import live_jobs_feed
     requested_branch = branch
+    if revision_mode and issue_number is not None:
+        target = revision_target(policy, repo, issue_number, open_prs=open_prs)
+        if target is not None:
+            requested_branch = target['branch']
+            base_sha = target['tip_sha']
+            reuse_branch = True
+            base_ref = target['branch']
 
     def pick_names():
         """`(worktree, branch)` for the first free job id. A job id is never reused while any output claim
@@ -1120,9 +1279,11 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
             suffix = '' if n == 1 else f'-{n}'
             path = root / f'{slugify(repo.name)}-{stamp}{suffix}'
             candidate = requested_branch or f'{prefix}{slug}-{stamp}{suffix}'
+            branch_taken = (requested_branch is None and exists(candidate)
+                            and not (reuse_branch and candidate == requested_branch))
             if not (path.exists() or path.name in claimed_ids
                     or (_path(policy, 'jobs_dir', 'logs/jobs') / f'{path.name}.json').exists()
-                    or (requested_branch is None and exists(candidate))):
+                    or branch_taken):
                 return path, candidate
             n += 1
 
@@ -1137,6 +1298,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = {'job_id': job_id, 'output_stamp': None, 'repo': str(repo), 'task': task_path.name, 'base': base_ref,
                'base_sha': base_sha, 'branch': branch, 'worktree': str(worktree), 'size': size,
+               **({'issue_number': issue_number} if issue_number is not None else {}),
+               **({'revision_branch': True} if reuse_branch else {}),
                'orchestrator': detected_orch['orchestrator'], 'orchestrator_reason': detected_orch['reason'],
                'started_at': started.isoformat(timespec='seconds'), 'finished_at': None,
                'ok': False, 'status': None, 'commit': None, 'diff_stat': '', 'tests': [],
@@ -1168,7 +1331,7 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         # them and finished in between, so pick again now that no other start here can interleave.
         worktree, branch = pick_names()
         if worktree.name != job_id:
-            if requested_branch is not None and exists(requested_branch):
+            if requested_branch is not None and exists(requested_branch) and not reuse_branch:
                 raise Refused(f'branch {requested_branch} already exists')
             job_id = worktree.name
             summary.update(job_id=job_id, branch=branch, worktree=str(worktree))
@@ -1181,9 +1344,29 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         # never handed out again (see the id loop above), so one claim names each job id.
         jobs_dir = _path(policy, 'jobs_dir', 'logs/jobs')
         stamp = summary['output_stamp'] = reserve_output_stamp(out_dir, stamp, job_id)
+        admitted = True
         try:
+            admission = ensure_admitted(policy, repo, task_class=task_class, role=role, open_prs=open_prs)
+            if admission and admission.get('warning'):
+                summary['warnings'].append(admission['warning'])
+            allow = ensure_issue_pr_allowed(policy, repo, issue_number, task_class=task_class, role=role,
+                                            open_prs=open_prs)
+            if isinstance(allow, dict) and allow.get('warning'):
+                summary['warnings'].append(allow['warning'])
             live_jobs_feed.write_stamp_record(jobs_dir, job_id, stamp)
-            _create_job_clone(repo, _clone_home(policy, job_id), worktree, branch, base_sha)
+            _create_job_clone(repo, _clone_home(policy, job_id), worktree, branch, base_sha,
+                              reuse_branch=reuse_branch)
+        except Refused as refusal:
+            admitted = False
+            summary['status'] = 'refused'
+            summary['warnings'].append(str(refusal))
+            live_jobs_feed.delete_stamp_record(jobs_dir, job_id)
+            try:
+                (out_dir / f'{stamp}-job.json').unlink()
+            except OSError:
+                pass
+            summary['finished_at'] = td.now_local(policy).isoformat(timespec='seconds')
+            return _store_job(policy, summary)
         except BaseException:
             try:
                 (out_dir / f'{stamp}-job.json').unlink()

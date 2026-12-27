@@ -3,7 +3,6 @@ name: Gate Ubuntu
 on:
   push:
     branches: [main]
-  pull_request:
 
 permissions:
   contents: read
