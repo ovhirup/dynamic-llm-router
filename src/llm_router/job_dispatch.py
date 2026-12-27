@@ -910,15 +910,16 @@ def fetch_open_dlr_prs(policy, repo, open_prs=None):
     return [pr for pr in records if scheduler.is_dlr_pr(pr, policy)]
 
 
-def open_pr_snapshot(policy, repo, open_prs=None):
-    """(open DLR PRs, None) when the opt-in cap is on and PRs can be listed; otherwise (None, warning)."""
+def open_pr_snapshot(policy, repo, open_prs=None, *, for_cap=True):
+    """(open DLR PRs, warning); cap callers list only when enabled, issue checks always list."""
     from . import pr_gate, scheduler
-    if not scheduler.open_pr_cap_enabled(policy):
+    if for_cap and not scheduler.open_pr_cap_enabled(policy):
         return None, None
     try:
         return fetch_open_dlr_prs(policy, repo, open_prs=open_prs), None
     except (pr_gate.Refused, Refused, config.ConfigError, OSError, subprocess.SubprocessError) as error:
-        return None, 'open-PR cap not applied: ' + security.redact(str(error))[:200]
+        warning = 'open-PR cap not applied: ' if for_cap else 'open-PR list not applied: '
+        return None, warning + security.redact(str(error))[:200]
 
 
 def open_pr_admission(policy, repo, kind, open_prs=None):
@@ -949,15 +950,6 @@ def ensure_admitted(policy, repo, task_class=None, role=None, open_prs=None):
     return result
 
 
-def open_pr_list_snapshot(policy, repo, open_prs=None):
-    """(open DLR PR records, warning) for one-PR-per-issue checks; never raises (#587)."""
-    from . import pr_gate
-    try:
-        return fetch_open_dlr_prs(policy, repo, open_prs=open_prs), None
-    except (pr_gate.Refused, Refused, config.ConfigError, OSError, subprocess.SubprocessError) as error:
-        return None, 'open-PR list not applied: ' + security.redact(str(error))[:200]
-
-
 def ensure_issue_pr_allowed(policy, repo, issue_number, task_class=None, role=None, open_prs=None):
     """Refuse a second coding PR for an issue; revision/review units may reuse the open branch (#587)."""
     from . import scheduler
@@ -969,7 +961,7 @@ def ensure_issue_pr_allowed(policy, repo, issue_number, task_class=None, role=No
     if open_prs is not None:
         prs, warning = open_prs, None
     else:
-        prs, warning = open_pr_list_snapshot(policy, repo)
+        prs, warning = open_pr_snapshot(policy, repo, for_cap=False)
     if prs is None:
         return {'allowed': True, 'reason': 'open_prs_unavailable', 'warning': warning}
     refusal = scheduler.refuse_new_pr(issue_number, prs, policy)

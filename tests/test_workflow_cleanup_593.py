@@ -10,6 +10,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+# Support the focused package invocation as well as discovery from tests/.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from helpers import FakeWorkerHarness, load_policy
 from llm_router import cli, config, job_dispatch as jd, pr_gate as pg, unit_review as ur
 from test_job_dispatch import git, repo
@@ -233,6 +236,36 @@ class WorkflowCleanupTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(git(self.repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}'), tip)
         self.assertEqual(result.get('branch_state'), 'kept')
+
+    def test_snapshot_lists_for_duplicates_even_with_cap_off(self):
+        prs = self.open_prs_for('router/issue-593')
+        for enabled in (False, True):
+            with self.subTest(cap_enabled=enabled):
+                self.policy['scheduler'] = {'open_pr_cap_enabled': enabled, 'open_pr_cap': 1}
+                with mock.patch.object(pg, 'list_open_prs', return_value=prs) as listed:
+                    admission = jd.open_pr_admission(self.policy, self.repo, 'coding')
+                    if enabled:
+                        self.assertFalse(admission['admitted'])
+                        listed.assert_called_once()
+                    else:
+                        self.assertIsNone(admission)
+                        listed.assert_not_called()
+                    listed.reset_mock()
+                    with self.assertRaisesRegex(jd.Refused, 'already has open DLR PR #41'):
+                        jd.ensure_issue_pr_allowed(self.policy, self.repo, 593, task_class='feature')
+                    listed.assert_called_once()
+
+    def test_snapshot_failure_preserves_caller_warning_and_redaction(self):
+        self.policy['scheduler'] = {'open_pr_cap_enabled': True}
+        redacted = 'redacted ' * 30
+        for error_type in (pg.Refused, jd.Refused, config.ConfigError, OSError, subprocess.SubprocessError):
+            for for_cap, label in ((True, 'cap'), (False, 'list')):
+                with self.subTest(error_type=error_type, for_cap=for_cap), \
+                        mock.patch.object(jd, 'fetch_open_dlr_prs', side_effect=error_type('unavailable')), \
+                        mock.patch.object(jd.security, 'redact', return_value=redacted) as redact:
+                    self.assertEqual(jd.open_pr_snapshot(self.policy, self.repo, for_cap=for_cap),
+                                     (None, f'open-PR {label} not applied: ' + redacted[:200]))
+                    redact.assert_called_once_with('unavailable')
 
     def test_ensure_issue_pr_allowed_when_prs_unlistable(self):
         self.assertEqual(checked_git(self.repo, 'remote'), '')

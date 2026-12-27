@@ -574,15 +574,10 @@ def list_open_prs(policy, settings, cwd):
     return records
 
 
-def _issue_number_from_job(job):
-    from . import job_dispatch
-    return job_dispatch.issue_number_from_job(job)
-
-
 def _refuse_duplicate_issue_pr(policy, job, settings):
     """Block opening a second DLR PR when the linked issue already has one (#587)."""
-    from . import scheduler
-    issue = _issue_number_from_job(job)
+    from . import job_dispatch, scheduler
+    issue = job_dispatch.issue_number_from_job(job)
     if issue is None:
         return None
     refusal = scheduler.refuse_new_pr(issue, list_open_prs(policy, settings, job['repo']), policy)
