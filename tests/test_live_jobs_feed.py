@@ -130,6 +130,21 @@ class LiveJobsFeedTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, cwd_text, '')
         with mock.patch.object(live_jobs_feed.subprocess, 'run', side_effect=run):
             self.assertEqual(live_jobs_feed.authoritative_live_job_ids(self.policy), {job, lane})
+
+    def test_bot_dispatch_parent_counts_with_test_subprocess_cwd(self):
+        job = 'bot-20261101-175500'
+        process_text = ('50 1 /usr/bin/python -m llm_router bot-dispatch --repo /tmp/repo\n'
+                        '51 50 /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -m unittest\n'
+                        '60 1 /usr/bin/python3 -c "import time; time.sleep(999)"\n')
+        cwd_text = (f'p50\nn{self.base}/wt/{job}\n'
+                    f'p51\nn{self.base}/wt/{job}\n')
+        def run(argv, **kwargs):
+            if argv[0] == 'ps':
+                return subprocess.CompletedProcess(argv, 0, process_text, '')
+            self.assertEqual(argv, ['lsof', '-a', '-p', '50,51', '-d', 'cwd', '-Fn'])
+            return subprocess.CompletedProcess(argv, 0, cwd_text, '')
+        with mock.patch.object(live_jobs_feed.subprocess, 'run', side_effect=run):
+            self.assertEqual(live_jobs_feed.authoritative_live_job_ids(self.policy), {job})
         for failure in (PermissionError(), subprocess.TimeoutExpired('ps', 10)):
             with mock.patch.object(live_jobs_feed.subprocess, 'run', side_effect=failure):
                 self.assertIsNone(live_jobs_feed.authoritative_live_job_ids(self.policy))

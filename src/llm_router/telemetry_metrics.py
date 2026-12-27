@@ -3,8 +3,9 @@
 No files, clocks, processes, network, or provider APIs are accessed. Callers supply
 an aware ``now`` and iterable mappings (one record per observation/job/PR/window):
 
-* quota_snapshots: worker, window, percent_used, read_at, reset_at; optional label
-  and status (omitted or 'ok'). Timestamps accept aware datetimes or ISO strings.
+* quota_snapshots: worker, window, percent_used, read_at, reset_at; optional expires_at
+  (observation freshness, distinct from quota reset), label and status (omitted or 'ok').
+  Timestamps accept aware datetimes or ISO strings.
   Supply historical observations as well to obtain a burn rate.
 * job_records: worker (or final entry in workers), repo, visibility, status/state,
   finished_at, tests_status, tests_skipped. Running/testing/committing/active jobs
@@ -148,7 +149,9 @@ def compute_workers(quota_snapshots, job_records, *, now, workers=(),
                 continue
             row = max(enumerate(rows), key=lambda pair: (_time(pair[1]['read_at']), pair[0]))[1]
             read, reset = _time(row['read_at']), _time(row.get('reset_at'))
+            expires = _time(row.get('expires_at'))
             if (not _valid_reading(row, now) or (now - read).total_seconds() > stale_after_seconds
+                    or (expires is not None and expires <= now)
                     or (reset is not None and reset <= now)):
                 stale = True
             latest.append((window, row))
@@ -478,6 +481,7 @@ def quota_snapshots_from_observation(worker, observation):
                          percent_used=row.get('percent_used'),
                          read_at=row.get('read_at') or row.get('observed_at') or read_at,
                          reset_at=row.get('reset_at'),
+                         expires_at=row.get('expires_at'),
                          status=status))
     return rows
 

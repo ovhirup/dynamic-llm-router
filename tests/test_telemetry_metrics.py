@@ -246,6 +246,19 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertIsNone(worker['seconds_to_reset'])
         self.assertIsNone(worker['burn_rate_pct_per_hour'])
 
+    def test_expired_observation_expires_at_not_published_as_current(self):
+        read_at = (NOW - timedelta(minutes=15)).isoformat()
+        expires_at = (NOW - timedelta(minutes=4)).isoformat()
+        rows = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=read_at, evidence=dict(windows=dict(weekly=dict(
+                percent_used=35, read_at=read_at, observed_at=read_at,
+                expires_at=expires_at, reset_at=stamp(24))))))
+        jobs = [dict(worker='codex', repo='alpha', status='running')]
+        worker = metrics.compute_workers(rows, jobs, now=NOW)[0]
+        self.assertIsNone(worker['used_pct'])
+        self.assertEqual(worker['status'], 'stale')
+        self.assertEqual(worker['active_jobs'], 1)
+
     def test_reset_history_counts_each_expired_window_once_without_next_reading(self):
         def point(hours, reset, used):
             return dict(worker='codex', window='daily', collected_at=stamp(hours),

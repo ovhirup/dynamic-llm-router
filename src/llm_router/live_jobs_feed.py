@@ -906,7 +906,8 @@ def authoritative_live_job_ids(policy):
                 '-m' in argv[:2] and len(argv) > 2 and argv[2] == 'llm_router')
             worker = bool(programs & {'codex', 'codex.js', 'claude',
                                      'cursor-agent', 'agent', 'grok-build', 'grok-bot'})
-            if (router and 'run-job' in argv) or worker:
+            dispatch = router and ('run-job' in argv or 'bot-dispatch' in argv)
+            if dispatch or worker:
                 roots.add(pid)
         pids = set(roots)
         while True:
