@@ -34,11 +34,17 @@ The publisher never discovers or reads credential files.
 
 The repository ships ``scripts/collect_publish.py`` for the five-minute workflow. It
 reads quota observation caches and ``usage_snapshots.jsonl`` history under your DLR
-state directory, merges saved job logs with the scheduler's live running jobs (from
-``live_jobs_feed``), and optionally queries ``gh`` for pull requests and issue
-counts. When ``gh`` is unavailable those flow and backlog counts remain null in the
-raw metrics file rather than zero. It writes the private raw JSON, then calls the
-same publisher as ``telemetry_publish publish``.
+state directory (one shared history load for burn rate and reset windows), merges
+saved job logs with the scheduler's live running jobs (from ``live_jobs_feed``),
+and only counts work-in-progress jobs when the scheduler reports them against a
+saved job record (orphan worktrees are ignored). It optionally queries ``gh`` for
+pull requests and issue counts. When ``gh`` is unavailable, or a query hits its
+``gh`` list limit so completeness cannot be established, those flow and backlog
+counts remain null in the raw metrics file rather than zero. The collector refuses
+to run when ``private_terms.txt`` is missing, when ``--raw-output`` would write
+private canonical JSON into the public ``--output-dir`` (including
+``metrics.json`` there), or when publication would fail. It writes the private raw
+JSON, then calls the same publisher as ``telemetry_publish publish``.
 
 ```sh
 /path/to/checkout/.venv/bin/python /path/to/checkout/scripts/collect_publish.py \

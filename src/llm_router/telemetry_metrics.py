@@ -402,6 +402,35 @@ def job_record_from_running(feed_row, *, repo=None, visibility=None):
                 tests_skipped=tests_skipped_from_job(feed_row))
 
 
+def merge_job_records_for_metrics(saved_rows, running_rows):
+    """Merge saved jobs with scheduler runs; WIP only when the scheduler reports the job live.
+
+    Orphan worktrees without a saved job record are ignored. Stale saved rows that still
+    look active but are absent from the scheduler running set are treated as finished.
+    """
+    saved = [row for row in saved_rows if isinstance(row, dict) and row.get('job_id')]
+    saved_ids = {row['job_id'] for row in saved}
+    scheduler_running = []
+    for row in running_rows:
+        if not isinstance(row, dict):
+            continue
+        job_id = row.get('job_id')
+        if not job_id or job_id not in saved_ids:
+            continue
+        scheduler_running.append(row)
+    running_ids = {row['job_id'] for row in scheduler_running}
+    normalized = []
+    for row in saved:
+        payload = {key: value for key, value in row.items() if key != 'job_id'}
+        job_id = row['job_id']
+        if job_id not in running_ids:
+            state = payload.get('state', payload.get('status'))
+            if not payload.get('finished_at') and state in ACTIVE_STATES:
+                payload = dict(payload, state='done', status='committed')
+        normalized.append({**payload, 'job_id': job_id})
+    return merge_job_records(normalized, scheduler_running)
+
+
 def merge_job_records(saved_rows, running_rows):
     """Saved jobs plus scheduler running jobs; running entries override same job_id."""
     by_id = {}
@@ -488,6 +517,17 @@ def reset_history_from_usage_history(history_rows, *, now):
     return history
 
 
+def _status_check_awaiting_ci(row):
+    """True when a CheckRun or StatusContext rollup row is still waiting on CI."""
+    if not isinstance(row, dict):
+        return False
+    for key in ('state', 'status'):
+        value = row.get(key)
+        if isinstance(value, str) and value.upper() in ('PENDING', 'IN_PROGRESS', 'QUEUED'):
+            return True
+    return False
+
+
 def pr_record_from_github_item(item):
     """Convert one ``gh pr list --json`` object into a pr_records row."""
     if not isinstance(item, dict):
@@ -499,8 +539,7 @@ def pr_record_from_github_item(item):
     waiting = None
     if state == 'open':
         rollup = item.get('statusCheckRollup') or []
-        pending = any(isinstance(row, dict) and row.get('state') in ('PENDING', 'IN_PROGRESS', 'QUEUED')
-                      for row in rollup)
+        pending = any(_status_check_awaiting_ci(row) for row in rollup)
         waiting = 'ci' if pending else 'review'
     return dict(state=state, merged_at=merged, waiting=waiting)
 

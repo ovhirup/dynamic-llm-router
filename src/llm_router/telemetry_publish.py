@@ -96,16 +96,27 @@ def _integer(value, *, nullable=False):
 def _weighted_private_worker_shares(entries):
     """Job-count-weighted worker percentages across private repo rows (not summed pct)."""
     weighted = {}
+    total_jobs = 0
     for entry in entries:
         jobs = _number(entry.get("jobs_count"), integer=True)
-        for worker, share in _worker_shares(entry.get("by_worker")).items():
-            weighted[worker] = weighted.get(worker, 0.0) + jobs * share / 100.0
-    total = sum(weighted.values())
+        total_jobs += jobs
+        by_worker = entry.get("by_worker")
+        if not isinstance(by_worker, dict):
+            continue
+        for worker, share in by_worker.items():
+            if _public_worker_id(worker) is None:
+                continue
+            pct = _number(share, maximum=100) if type(share) in (int, float) else None
+            if pct is None:
+                continue
+            weighted[worker] = weighted.get(worker, 0.0) + jobs * pct / 100.0
+    total = total_jobs if total_jobs else sum(weighted.values())
     if not total:
         return {}
     result = {worker: round(100.0 * weighted[worker] / total, 6) for worker in sorted(weighted)}
-    last = next(reversed(result))
-    result[last] = round(100.0 - sum(v for k, v in result.items() if k != last), 6)
+    if len(result) > 1:
+        last = next(reversed(result))
+        result[last] = round(100.0 - sum(v for k, v in result.items() if k != last), 6)
     return result
 
 

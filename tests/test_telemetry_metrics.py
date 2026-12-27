@@ -208,6 +208,34 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertEqual(rows[0]['worker'], 'cursor')
         self.assertEqual(rows[0]['status'], 'running')
 
+    def test_metrics_merge_ignores_orphan_worktrees_and_stale_saved_running(self):
+        saved = [
+            dict(job_id='saved-run', worker='codex', repo='alpha', status='running',
+                 visibility='public'),
+            *[dict(job_id=f'stale-{index}', worker='cursor', repo='beta', status='running')
+              for index in range(50)],
+        ]
+        running = [dict(job_id='orphan-worktree', worker='claude', repo='gamma', state='running')]
+        rows = metrics.merge_job_records_for_metrics(saved, running)
+        flow = metrics.compute_flow(rows, [], now=NOW)
+        self.assertEqual(flow['wip_active_jobs'], 0)
+        workers = metrics.compute_workers([], rows, now=NOW, workers=['codex', 'cursor', 'claude'])
+        self.assertTrue(all(worker['active_jobs'] == 0 for worker in workers))
+
+    def test_metrics_merge_counts_scheduler_running_with_saved_record(self):
+        saved = [dict(job_id='live', worker='codex', repo='alpha', status='running')]
+        running = [dict(job_id='live', worker='cursor', repo='alpha', state='running')]
+        rows = metrics.merge_job_records_for_metrics(saved, running)
+        self.assertEqual(metrics.compute_flow(rows, [], now=NOW)['wip_active_jobs'], 1)
+
+    def test_status_context_queued_counts_as_waiting_for_ci(self):
+        item = dict(state='OPEN', mergedAt=None, statusCheckRollup=[
+            dict(__typename='StatusContext', status='QUEUED'),
+            dict(__typename='CheckRun', state='SUCCESS'),
+        ])
+        row = metrics.pr_record_from_github_item(item)
+        self.assertEqual(row['waiting'], 'ci')
+
     def test_tests_skipped_from_job_record(self):
         job = dict(tests_status='passed', tests=[dict(
             returncode=0, tail='Ran 3 tests in 0.01s\n\nOK')])

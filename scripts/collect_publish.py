@@ -19,7 +19,7 @@ from llm_router.telemetry_metrics import (
     issue_counts_from_github_json,
     job_record_from_running,
     job_record_from_stored,
-    merge_job_records,
+    merge_job_records_for_metrics,
     pr_records_from_github_json,
     quota_snapshots_from_observation,
     quota_snapshots_from_usage_history,
@@ -61,13 +61,12 @@ def _gh_json(repo, args, *, timeout=45):
         return None
 
 
-def load_quota_snapshots(state_root, workers):
+def load_quota_snapshots(state_root, workers, *, usage_history):
     rows = []
     for worker in workers:
         path = state_root / 'state' / f'{worker}_quota_observation.json'
         rows.extend(quota_snapshots_from_observation(worker, _read_json(path)))
-    history = burn_down.load_snapshots()
-    rows.extend(quota_snapshots_from_usage_history(history))
+    rows.extend(quota_snapshots_from_usage_history(usage_history))
     return rows
 
 
@@ -88,15 +87,29 @@ def load_job_records(policy, now):
         row = job_record_from_running(item)
         if row:
             running.append({**row, 'job_id': item.get('job_id')})
-    return merge_job_records(saved, running)
+    return merge_job_records_for_metrics(saved, running)
+
+
+_PR_LIST_LIMIT = 200
+_ISSUE_LIST_LIMIT = 500
+
+
+def _github_list_complete(items, limit):
+    """None when the fetched page filled the query limit and completeness is unknown."""
+    if not isinstance(items, list) or len(items) >= limit:
+        return None
+    return items
 
 
 def load_pr_records(github_repo):
     payload = _gh_json(
         github_repo,
-        ['pr', 'list', '--state', 'all', '--limit', '200',
+        ['pr', 'list', '--state', 'all', '--limit', str(_PR_LIST_LIMIT),
          '--json', 'state,mergedAt,statusCheckRollup'],
     )
+    if payload is None:
+        return None
+    payload = _github_list_complete(payload, _PR_LIST_LIMIT)
     if payload is None:
         return None
     return pr_records_from_github_json(payload)
@@ -105,8 +118,11 @@ def load_pr_records(github_repo):
 def load_issue_counts(github_repo):
     payload = _gh_json(
         github_repo,
-        ['issue', 'list', '--state', 'open', '--limit', '500', '--json', 'labels'],
+        ['issue', 'list', '--state', 'open', '--limit', str(_ISSUE_LIST_LIMIT), '--json', 'labels'],
     )
+    if payload is None:
+        return None
+    payload = _github_list_complete(payload, _ISSUE_LIST_LIMIT)
     if payload is None:
         return None
     ready = ideas = 0
@@ -125,17 +141,19 @@ def load_issue_counts(github_repo):
         dict(ready_issues_count=ready, ideas_backlog_count=ideas))
 
 
-def ensure_private_terms(path):
-    path = Path(path)
-    if path.is_file():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    user = os.environ.get('USER') or ''
-    lines = ['# local denylist; not deployed']
-    if user:
-        lines.append(user)
-    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    os.chmod(path, 0o600)
+def _reject_raw_metrics_in_public_dir(raw_output, output_dir):
+    """Refuse when private raw metrics would be written into the public deploy folder."""
+    raw = Path(raw_output).resolve()
+    public = Path(output_dir).resolve()
+    public_metrics = (public / 'metrics.json').resolve()
+    if raw == public_metrics or raw == public:
+        raise SystemExit('Refusing to write private raw metrics into the public output folder')
+    try:
+        if raw.is_relative_to(public):
+            raise SystemExit('Refusing to write private raw metrics into the public output folder')
+    except AttributeError:
+        if public in raw.parents:
+            raise SystemExit('Refusing to write private raw metrics into the public output folder')
 
 
 def collect_metrics(policy, *, now, github_repo):
@@ -143,7 +161,7 @@ def collect_metrics(policy, *, now, github_repo):
     state_root = config.state_dir()
     history = burn_down.load_snapshots(policy)
     return build_metrics(
-        load_quota_snapshots(state_root, workers),
+        load_quota_snapshots(state_root, workers, usage_history=history),
         load_job_records(policy, now),
         reset_history_from_usage_history(history, now=now),
         load_issue_counts(github_repo),
@@ -164,7 +182,9 @@ def main(argv=None):
     parser.add_argument('--github-repo', default='ovhirup/dynamic-llm-router',
                         help='repository slug for optional gh queries (empty disables)')
     args = parser.parse_args(argv)
-    ensure_private_terms(args.private_terms)
+    _reject_raw_metrics_in_public_dir(args.raw_output, args.output_dir)
+    if not args.private_terms.is_file():
+        raise SystemExit('Private terms file must exist and be readable before publication')
     policy = config.load_policy()
     now = datetime.now(timezone.utc)
     github_repo = (args.github_repo or '').strip() or None
