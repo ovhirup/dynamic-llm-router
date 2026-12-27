@@ -178,6 +178,10 @@ function capture() {
     resets: Object.fromEntries(resetElements().map(el =>
       [el.attributes['data-reset-worker'], el.textContent])),
     activeJobs: elements.get('workers-grid').children.map(activeJobsFromCard),
+    utilization: elements.get('workers-grid').children.map(card => ({
+      text: card.html.match(/Utilization <strong>([^<]*)<\/strong>/)[1],
+      width: card.html.match(/<span style="width:([^"]*)">/)[1]
+    })),
     bannerHidden: elements.get('demo-banner').hidden,
     banner: elements.get('demo-banner').textContent,
     error: elements.get('load-error').textContent,
@@ -289,6 +293,22 @@ class DashboardHtmlTests(unittest.TestCase):
         }
         frames = _render_dashboard(self.html, payload, [])
         self.assertEqual(frames[0]["activeJobs"], ["—", "0"])
+
+    def test_unknown_utilization_renders_dash_and_zero_stays_numeric(self) -> None:
+        for usage, text, width in (
+            ({"used_pct": None}, "—", "0%"),
+            ({}, "—", "0%"),
+            ({"used_pct": "invalid"}, "—", "0%"),
+            ({"used_pct": "12"}, "—", "0%"),
+            ({"used_pct": False}, "—", "0%"),
+            ({"used_pct": 0}, "0.0%", "0%"),
+            ({"used_pct": 42.5}, "42.5%", "42.5%"),
+            ({"used_pct": 125}, "125.0%", "100%"),
+        ):
+            with self.subTest(usage=usage):
+                payload = {"workers": [{"id": "usage", "status": "stale", **usage}]}
+                frames = _render_dashboard(self.html, payload, [])
+                self.assertEqual(frames[0]["utilization"], [{"text": text, "width": width}])
 
     def test_rendered_refresh_and_ticks_never_restore_original_duration(self) -> None:
         payload = {
