@@ -1,6 +1,7 @@
 """#601: `llm-router who` compact live worker status (read-only)."""
 import io
 import json
+import os
 from datetime import timedelta
 import unittest
 from unittest import mock
@@ -100,6 +101,63 @@ class WhoTests(FeedFixture):
                                                                       'jobs': []}):
             self.assertEqual(cli.main(['who', '--json'], policy=policy), 0)
         self.assertEqual(cli.main(['who', '--silent-seconds', '0'], policy=policy), 2)
+
+    def test_active_job_testing_uses_fresh_tests_log_not_stale_events_for_silence(self):
+        stamp = '20261112-175500'
+        self.running('demo-20261112-175500', stamp)
+        self.events(stamp, 1, 'codex', [('message', 'old')], start=0)  # 17:51:00 vs NOW 18:00
+        worker_log = self.out / f'{stamp}-a1-codex.log'
+        worker_log.write_text('worker\n')
+        tests_log = self.out / f'{stamp}-a1-tests.log'
+        tests_log.write_text('tests running\n')
+        os.utime(tests_log, (NOW.timestamp(), NOW.timestamp()))
+        row = self.report(silent_seconds=300)['jobs'][0]
+        self.assertTrue(row['active'])
+        self.assertEqual(row['phase'], 'testing')
+        self.assertFalse(row['silent'])
+        self.assertTrue(row['activity_known'])
+        self.assertLess(row['seconds_since_activity'], 5)
+
+    def test_history_job_still_waiting_on_push_approval_appears_once(self):
+        job_id = 'demo-20261112-174200'
+        self.finished(job_id, minutes_ago=45)
+        feed = self.feed()
+        self.assertIn(self.find(feed, job_id), feed['history'])
+        ids = [row['job_id'] for row in self.report()['jobs']]
+        self.assertEqual(ids.count(job_id), 1)
+        row = self.report()['jobs'][0]
+        self.assertEqual(row['phase'], 'waiting')
+        self.assertFalse(row['active'])
+
+    def test_history_waiting_jobs_are_bounded_without_duplicates(self):
+        for minute in range(55, 65):
+            job_id = f'demo-20261101-{minute:02d}0000'
+            self.finished(job_id, minutes_ago=60 + minute)
+        report = self.report()
+        ids = [row['job_id'] for row in report['jobs']]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertLessEqual(len(ids), who.MAX_HISTORY_WAITING)
+
+    def test_rejected_review_does_not_show_done(self):
+        job_id = 'demo-20261112-174300'
+        self.finished(job_id, minutes_ago=10, review_required=True,
+                      review={'verdict': 'reject', 'reviewer': 'grok-bot'})
+        row = self.report()['jobs'][0]
+        self.assertEqual(row['phase'], 'failed')
+        self.assertEqual(row['last_action'], {'kind': 'failed', 'source': 'phase'})
+
+    def test_review_error_and_blocked_approval_do_not_show_done(self):
+        blocked_id = 'demo-20261112-174100'
+        self.finished(blocked_id, minutes_ago=8, review_required=True,
+                      review={'status': 'pending', 'reviewer': 'grok-bot', 'next': 'awaiting review'})
+        error_id = 'demo-20261112-174400'
+        self.finished(error_id, minutes_ago=7, review_required=True,
+                      review={'status': 'error', 'reviewer': 'grok-bot', 'reason': 'timeout'})
+        by_id = {row['job_id']: row for row in self.report()['jobs']}
+        self.assertEqual(by_id[blocked_id]['phase'], 'reviewing')
+        self.assertNotEqual(by_id[blocked_id]['phase'], 'done')
+        self.assertEqual(by_id[error_id]['phase'], 'failed')
+        self.assertEqual(by_id[error_id]['last_action']['kind'], 'failed')
 
 
 if __name__ == '__main__':

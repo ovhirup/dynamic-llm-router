@@ -4,7 +4,10 @@ Reads `live_jobs_feed.build_live_jobs_feed()` and cached quota observations only
 refresh, heartbeat writes, or scheduler/watchdog mutation.
 """
 from datetime import datetime, timezone
+import re
+import stat
 import sys
+from pathlib import Path
 
 from . import config, live_jobs_feed, quota_service, task_dispatch as td, watchdog, worker_events
 
@@ -12,8 +15,12 @@ SCHEMA_VERSION = 1
 DEFAULT_SILENT_SECONDS = 300
 MIN_SILENT_SECONDS = 1
 MAX_SILENT_SECONDS = 24 * 3600
+MAX_TRUSTED_LOG_FILES = 40
+MAX_HISTORY_WAITING = 50
 
 _EVENT_KINDS = frozenset(worker_events.KINDS)
+_TRUSTED_EVENTS_RE = re.compile(
+    r'^(?P<stamp>\d{8}-\d{6}(?:-\d+)?)-a\d+-[a-z][a-z0-9_-]{0,31}\.events\.jsonl$')
 
 
 def normalize_silent_seconds(value):
@@ -59,7 +66,59 @@ def _gate_state(gates, name):
     return gate.get('state') if isinstance(gate, dict) else None
 
 
-def _activity_timestamps(job, policy, read_heartbeat):
+def _trusted_output_root(policy):
+    out_dir = config.policy_path(policy, 'run_task', 'output_dir', 'logs/task-output')
+    if not live_jobs_feed.dir_is_safe(out_dir):
+        return None
+    try:
+        return Path(out_dir).resolve()
+    except OSError:
+        return None
+
+
+def _output_stamp_from_job(job):
+    log_path = job.get('log_path')
+    if not isinstance(log_path, str) or not log_path.strip():
+        return None
+    parsed = live_jobs_feed.parse_output_log_name(Path(log_path).name)
+    return parsed['stamp'] if parsed else None
+
+
+def _trusted_log_activity_moments(policy, job, zone):
+    """Newest mtimes of regular, name-validated worker/test/events files under the trusted output dir."""
+    root = _trusted_output_root(policy)
+    stamp = _output_stamp_from_job(job)
+    if root is None or not stamp:
+        return ()
+    moments = []
+    seen = 0
+    for path in sorted(root.glob(f'{stamp}-a*')):
+        if seen >= MAX_TRUSTED_LOG_FILES:
+            break
+        name = path.name
+        if name.endswith('.events.jsonl'):
+            match = _TRUSTED_EVENTS_RE.match(name)
+            if not match or match.group('stamp') != stamp:
+                continue
+        elif name.endswith('.log'):
+            if live_jobs_feed.parse_output_log_name(name) is None:
+                continue
+        else:
+            continue
+        try:
+            info = path.lstat()
+            resolved = path.resolve()
+            resolved.relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        moments.append(datetime.fromtimestamp(info.st_mtime, tz=zone))
+        seen += 1
+    return moments
+
+
+def _activity_timestamps(job, policy, read_heartbeat, zone):
     stamps = []
     for event in job.get('events') or ():
         moment = _parse_ts(event.get('ts'))
@@ -70,6 +129,8 @@ def _activity_timestamps(job, policy, read_heartbeat):
         moment = _parse_ts(heartbeat.get('updated_at'))
         if moment is not None:
             stamps.append(moment)
+    for moment in _trusted_log_activity_moments(policy, job, zone):
+        stamps.append(moment)
     if not stamps:
         return None
     return max(stamps)
@@ -83,10 +144,14 @@ def _last_action(job, *, active):
             return {'kind': kind, 'source': 'event'}
     state = job.get('state')
     gates = job.get('gates') or {}
-    if _gate_state(gates, 'approval') == 'waiting':
-        return {'kind': 'waiting', 'source': 'phase'}
     if _gate_state(gates, 'review') == 'waiting':
         return {'kind': 'reviewing', 'source': 'phase'}
+    if _gate_state(gates, 'approval') == 'waiting':
+        return {'kind': 'waiting', 'source': 'phase'}
+    if _gate_state(gates, 'review') == 'failed':
+        return {'kind': 'failed', 'source': 'phase'}
+    if _gate_state(gates, 'approval') == 'blocked':
+        return {'kind': 'blocked', 'source': 'phase'}
     if active and state == 'testing':
         return {'kind': 'testing', 'source': 'phase'}
     if active and state in ('running', 'committing'):
@@ -100,10 +165,14 @@ def _last_action(job, *, active):
 
 def _base_phase(job, *, active):
     gates = job.get('gates') or {}
-    if _gate_state(gates, 'approval') == 'waiting':
-        return 'waiting'
     if _gate_state(gates, 'review') == 'waiting':
         return 'reviewing'
+    if _gate_state(gates, 'approval') == 'waiting':
+        return 'waiting'
+    if _gate_state(gates, 'review') == 'failed':
+        return 'failed'
+    if _gate_state(gates, 'approval') == 'blocked':
+        return 'blocked'
     state = job.get('state')
     if active:
         if state == 'testing':
@@ -140,8 +209,24 @@ def _quota_for_worker(policy, worker, now, io):
     return {'known': True, 'remaining_percent': round(max(0.0, 100.0 - float(percent)), 2)}
 
 
-def _job_row(job, policy, now_dt, silent_seconds, *, active, read_heartbeat, io):
-    activity_at = _activity_timestamps(job, policy, read_heartbeat)
+def _history_waiting_jobs(feed, seen_ids):
+    """Finished jobs older than the recent window that still wait on human review or approval."""
+    waiting = []
+    for job in feed.get('history') or ():
+        if len(waiting) >= MAX_HISTORY_WAITING:
+            break
+        job_id = job.get('job_id')
+        if not job_id or job_id in seen_ids:
+            continue
+        gates = job.get('gates') or {}
+        if _gate_state(gates, 'approval') == 'waiting' or _gate_state(gates, 'review') == 'waiting':
+            waiting.append(job)
+            seen_ids.add(job_id)
+    return waiting
+
+
+def _job_row(job, policy, now_dt, silent_seconds, zone, *, active, read_heartbeat, io):
+    activity_at = _activity_timestamps(job, policy, read_heartbeat, zone)
     seconds_since = None
     activity_known = activity_at is not None
     if activity_at is not None:
@@ -188,11 +273,17 @@ def build_who_report(policy=None, now=None, silent_seconds=DEFAULT_SILENT_SECOND
     terms = tuple(td.private_terms(policy) or ())
     feed = live_jobs_feed.clean_obj(build(policy=policy, now=now_dt.isoformat(timespec='seconds')), terms)
     jobs = []
+    seen_ids = set()
     for job in feed.get('running') or ():
-        jobs.append(_job_row(job, policy, now_dt, silent_seconds, active=True,
+        seen_ids.add(job.get('job_id'))
+        jobs.append(_job_row(job, policy, now_dt, silent_seconds, zone, active=True,
                              read_heartbeat=read_heartbeat, io=io))
     for job in feed.get('recent') or ():
-        jobs.append(_job_row(job, policy, now_dt, silent_seconds, active=False,
+        seen_ids.add(job.get('job_id'))
+        jobs.append(_job_row(job, policy, now_dt, silent_seconds, zone, active=False,
+                             read_heartbeat=read_heartbeat, io=io))
+    for job in _history_waiting_jobs(feed, seen_ids):
+        jobs.append(_job_row(job, policy, now_dt, silent_seconds, zone, active=False,
                              read_heartbeat=read_heartbeat, io=io))
     return {
         'schema_version': SCHEMA_VERSION,
@@ -244,6 +335,8 @@ def render_table(report, terms=()):
             parts.append(f'silent {_elapsed(job.get("silence_seconds"))}')
         if job.get('phase') == 'waiting':
             parts.append('waiting on gate')
+        if job.get('phase') == 'blocked':
+            parts.append('blocked on gate')
         line = '  '.join(parts)
         if job.get('branch') not in (None, 'unknown'):
             line += f'  branch {job["branch"]}'
