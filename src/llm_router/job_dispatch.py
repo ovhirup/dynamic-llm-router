@@ -345,6 +345,11 @@ def _clone_home(policy, job_id):
 
 
 _PUBLISH_HOOK = '''#!/bin/sh
+# The source repo's own post-commit runs first, from its copied layout; its status never blocks publishing.
+saved=%s
+if [ -f "$saved" ] && [ -x "$saved" ]; then
+    "$saved" "$@" || :
+fi
 set -e
 common=$(git rev-parse --git-common-dir)
 source=$(git -C "$common" config --local --get router.source)
@@ -354,11 +359,53 @@ git push -q "$source" "HEAD:refs/heads/${branch}"
 '''
 
 
-def _install_publish_hook(clone, repo, branch):
-    hooks = clone / 'hooks'
-    hooks.mkdir(exist_ok=True)
-    hook = hooks / 'post-commit'
-    hook.write_text(_PUBLISH_HOOK)
+def _source_hooks_dir(repo, common):
+    """The hooks directory Git uses in the source: its configured core.hooksPath, else <common>/hooks."""
+    configured = _git(repo, 'config', '--type=path', '--get', 'core.hooksPath').stdout.rstrip('\n')
+    if not configured:
+        return common / 'hooks'
+    path = Path(configured)
+    if not path.is_absolute():  # Git runs hooks from the top of the worktree
+        top = _git(repo, 'rev-parse', '--show-toplevel').stdout.rstrip('\n')
+        path = Path(top or repo) / path
+    return Path(os.path.abspath(path))
+
+
+def _copy_source_hooks(repo, common, clone):
+    """Copy the source hooks into the clone and return (copied hooks dir, active hooks dir).
+
+    A nested hooks dir such as husky's `.husky/_` is copied with its parent directory, so shims that
+    resolve scripts or helpers relative to the parent keep working. The copy is never changed: the
+    active directory is a fresh, unused sibling holding a copy of the hooks plus the publish hook.
+    """
+    source = _source_hooks_dir(repo, common)
+    top = _git(repo, 'rev-parse', '--show-toplevel').stdout.rstrip('\n')
+    parent = source.parent
+    # Never copy a directory that holds the worktree, the Git dir or the home dir (or the filesystem root).
+    held = [Path(p).resolve() for p in (top or repo, common, Path.home())]
+    nested = bool(source.name) and not any(parent.resolve() in (h, *h.parents) for h in held)
+    store = Path(tempfile.mkdtemp(prefix='router-hooks-', dir=clone))
+    if nested and parent.is_dir():
+        shutil.copytree(parent, store / parent.name, ignore_dangling_symlinks=True)
+        copied = store / parent.name / source.name
+    else:
+        copied = store / (source.name or 'hooks')
+        if source.is_dir():
+            shutil.copytree(source, copied, ignore_dangling_symlinks=True)
+    copied.parent.mkdir(parents=True, exist_ok=True)
+    # mkdtemp allocates a name no copied sibling helper uses, so nothing is overwritten or deleted.
+    active = Path(tempfile.mkdtemp(prefix=f'{copied.name}.router-', dir=copied.parent))
+    if copied.is_dir():
+        shutil.copytree(copied, active, dirs_exist_ok=True, ignore_dangling_symlinks=True)
+    active.chmod(0o755)
+    return copied, active
+
+
+def _install_publish_hook(clone, repo, branch, saved, active):
+    hook = active / 'post-commit'
+    if hook.is_symlink() or hook.exists():
+        hook.unlink()  # the active copy only; the source post-commit runs from `saved`
+    hook.write_text(_PUBLISH_HOOK % shlex.quote(str(saved / 'post-commit')))
     hook.chmod(0o755)
     _git(clone, 'config', '--local', 'router.source', str(repo), check=True)
     _git(clone, 'config', '--local', 'router.branch', branch, check=True)
@@ -393,12 +440,13 @@ def _create_job_clone(repo, home, worktree, branch, base_sha):
             if (common / name).is_dir():
                 shutil.copytree(common / name, clone / name, dirs_exist_ok=True,
                                 ignore_dangling_symlinks=True)
-        _install_publish_hook(clone, repo, branch)
-        # Included source config can point hooksPath elsewhere; keep hooks on the private clone.
-        _git(clone, 'config', '--local', 'core.hooksPath', str(clone / 'hooks'), check=True)
+        copied, active = _copy_source_hooks(repo, common, clone)
+        _install_publish_hook(clone, repo, branch, copied, active)
+        # Run the source's configured hooks from the private copy, never from the source by path.
+        _git(clone, 'config', '--local', 'core.hooksPath', str(active), check=True)
         _git(clone, 'update-ref', '-d', f'refs/heads/{branch}', check=True)
         _git(clone, 'worktree', 'add', '-q', '-b', branch, str(worktree), base_sha, check=True)
-        _git(worktree, 'config', 'core.hooksPath', str(clone / 'hooks'), check=True)
+        _git(worktree, 'config', 'core.hooksPath', str(active), check=True)
     except BaseException:
         shutil.rmtree(worktree, ignore_errors=True)
         shutil.rmtree(home, ignore_errors=True)
