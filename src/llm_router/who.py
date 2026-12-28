@@ -84,26 +84,31 @@ def _output_stamp_from_job(job):
     return parsed['stamp'] if parsed else None
 
 
+def _trusted_attempt_from_name(name, stamp):
+    if name.endswith('.events.jsonl'):
+        match = _TRUSTED_EVENTS_RE.match(name)
+        if not match or match.group('stamp') != stamp:
+            return None
+        attempt_match = re.search(r'-a(\d+)-', name)
+        return int(attempt_match.group(1)) if attempt_match else None
+    if name.endswith('.log'):
+        parsed = live_jobs_feed.parse_output_log_name(name)
+        if parsed and parsed['stamp'] == stamp:
+            return parsed['attempt']
+    return None
+
+
 def _trusted_log_activity_moments(policy, job, zone):
     """Newest mtimes of regular, name-validated worker/test/events files under the trusted output dir."""
     root = _trusted_output_root(policy)
     stamp = _output_stamp_from_job(job)
     if root is None or not stamp:
         return ()
-    moments = []
-    seen = 0
-    for path in sorted(root.glob(f'{stamp}-a*')):
-        if seen >= MAX_TRUSTED_LOG_FILES:
-            break
+    candidates = []
+    for path in root.glob(f'{stamp}-a*'):
         name = path.name
-        if name.endswith('.events.jsonl'):
-            match = _TRUSTED_EVENTS_RE.match(name)
-            if not match or match.group('stamp') != stamp:
-                continue
-        elif name.endswith('.log'):
-            if live_jobs_feed.parse_output_log_name(name) is None:
-                continue
-        else:
+        attempt = _trusted_attempt_from_name(name, stamp)
+        if attempt is None:
             continue
         try:
             info = path.lstat()
@@ -113,9 +118,10 @@ def _trusted_log_activity_moments(policy, job, zone):
             continue
         if not stat.S_ISREG(info.st_mode):
             continue
-        moments.append(datetime.fromtimestamp(info.st_mtime, tz=zone))
-        seen += 1
-    return moments
+        mtime = info.st_mtime
+        candidates.append((attempt, mtime, datetime.fromtimestamp(mtime, tz=zone)))
+    candidates.sort(key=lambda item: (-item[0], -item[1]))
+    return tuple(moment for _, _, moment in candidates[:MAX_TRUSTED_LOG_FILES])
 
 
 def _activity_timestamps(job, policy, read_heartbeat, zone):
@@ -150,8 +156,6 @@ def _last_action(job, *, active):
         return {'kind': 'waiting', 'source': 'phase'}
     if _gate_state(gates, 'review') == 'failed':
         return {'kind': 'failed', 'source': 'phase'}
-    if _gate_state(gates, 'approval') == 'blocked':
-        return {'kind': 'blocked', 'source': 'phase'}
     if active and state == 'testing':
         return {'kind': 'testing', 'source': 'phase'}
     if active and state in ('running', 'committing'):
@@ -171,8 +175,6 @@ def _base_phase(job, *, active):
         return 'waiting'
     if _gate_state(gates, 'review') == 'failed':
         return 'failed'
-    if _gate_state(gates, 'approval') == 'blocked':
-        return 'blocked'
     state = job.get('state')
     if active:
         if state == 'testing':
@@ -335,8 +337,6 @@ def render_table(report, terms=()):
             parts.append(f'silent {_elapsed(job.get("silence_seconds"))}')
         if job.get('phase') == 'waiting':
             parts.append('waiting on gate')
-        if job.get('phase') == 'blocked':
-            parts.append('blocked on gate')
         line = '  '.join(parts)
         if job.get('branch') not in (None, 'unknown'):
             line += f'  branch {job["branch"]}'

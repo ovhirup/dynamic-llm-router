@@ -129,14 +129,16 @@ class WhoTests(FeedFixture):
         self.assertEqual(row['phase'], 'waiting')
         self.assertFalse(row['active'])
 
+    @mock.patch.object(who, 'MAX_HISTORY_WAITING', 3)
     def test_history_waiting_jobs_are_bounded_without_duplicates(self):
         for minute in range(55, 65):
             job_id = f'demo-20261101-{minute:02d}0000'
             self.finished(job_id, minutes_ago=60 + minute)
         report = self.report()
         ids = [row['job_id'] for row in report['jobs']]
+        self.assertEqual(len(ids), 3)
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertLessEqual(len(ids), who.MAX_HISTORY_WAITING)
+        self.assertEqual(ids, ['demo-20261101-550000', 'demo-20261101-560000', 'demo-20261101-570000'])
 
     def test_rejected_review_does_not_show_done(self):
         job_id = 'demo-20261112-174300'
@@ -146,7 +148,7 @@ class WhoTests(FeedFixture):
         self.assertEqual(row['phase'], 'failed')
         self.assertEqual(row['last_action'], {'kind': 'failed', 'source': 'phase'})
 
-    def test_review_error_and_blocked_approval_do_not_show_done(self):
+    def test_review_pending_and_review_error_do_not_show_done(self):
         blocked_id = 'demo-20261112-174100'
         self.finished(blocked_id, minutes_ago=8, review_required=True,
                       review={'status': 'pending', 'reviewer': 'grok-bot', 'next': 'awaiting review'})
@@ -158,6 +160,47 @@ class WhoTests(FeedFixture):
         self.assertNotEqual(by_id[blocked_id]['phase'], 'done')
         self.assertEqual(by_id[error_id]['phase'], 'failed')
         self.assertEqual(by_id[error_id]['last_action']['kind'], 'failed')
+
+    def test_trusted_log_scan_keeps_highest_attempt_within_cap_for_silence(self):
+        stamp = '20261112-175600'
+        self.running('demo-20261112-175600', stamp)
+        stale_ts = (NOW - timedelta(minutes=20)).timestamp()
+        events_path = self.out / f'{stamp}-a2-codex.events.jsonl'
+        events_path.write_text(json.dumps({
+            'ts': (NOW - timedelta(minutes=20)).isoformat(timespec='milliseconds'),
+            'worker': 'codex', 'stream': 'stdout', 'kind': 'message', 'text': 'stale',
+        }) + '\n')
+        os.utime(events_path, (stale_ts, stale_ts))
+        for attempt in range(1, who.MAX_TRUSTED_LOG_FILES + 6):
+            path = self.out / f'{stamp}-a{attempt}-codex.log'
+            path.write_text('x\n')
+            os.utime(path, (stale_ts, stale_ts))
+        fresh = self.out / f'{stamp}-a{who.MAX_TRUSTED_LOG_FILES + 5}-codex.log'
+        fresh.write_text('still running\n')
+        os.utime(fresh, (NOW.timestamp(), NOW.timestamp()))
+        row = self.report(silent_seconds=300)['jobs'][0]
+        self.assertFalse(row['silent'])
+        self.assertTrue(row['activity_known'])
+        self.assertLess(row['seconds_since_activity'], 5)
+
+    def test_trusted_log_scan_ignores_symlink_and_non_regular_files(self):
+        stamp = '20261112-175700'
+        self.running('demo-20261112-175700', stamp)
+        self.events(stamp, 1, 'codex', [('message', 'stale')], start=0)
+        stale_ts = (NOW - timedelta(minutes=20)).timestamp()
+        os.utime(self.out / f'{stamp}-a1-codex.events.jsonl', (stale_ts, stale_ts))
+        regular = self.out / f'{stamp}-a1-codex.log'
+        regular.write_text('only regular counts\n')
+        os.utime(regular, (stale_ts, stale_ts))
+        symlink = self.out / f'{stamp}-a2-codex.log'
+        os.symlink(regular, symlink)
+        os.utime(symlink, (NOW.timestamp(), NOW.timestamp()), follow_symlinks=False)
+        fifo = self.out / f'{stamp}-a1-tests.log'
+        os.mkfifo(fifo)
+        os.utime(fifo, (NOW.timestamp(), NOW.timestamp()))
+        row = self.report(silent_seconds=300)['jobs'][0]
+        self.assertTrue(row['silent'])
+        self.assertGreater(row['silence_seconds'], 300)
 
 
 if __name__ == '__main__':
