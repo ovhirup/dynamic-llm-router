@@ -26,6 +26,7 @@ GUI_COMMAND = re.compile(r'(?i)(?:^|[\s;&|(`])(?:open|osascript|screencapture|ql
 QUIRK_ACTION = 'missing checks: close and reopen the PR'
 NO_CHECKS_YET = 'no checks reported yet: wait, then run ci again'
 TERMINAL_CI = ('passed', 'failed', 'error', 'closed')
+OPEN_PR_LIST_LIMIT = 1000
 
 
 class Refused(Exception):
@@ -524,11 +525,15 @@ def _require(policy, job_id, action, sha, now):
 # ---- (3) push + draft PR -------------------------------------------------------------
 
 def pr_body(job, head, leak, policy):
+    from . import job_dispatch
     review = _review_dir(policy, job['job_id'])
     stat = (review / 'diffstat.txt').read_text().strip() if (review / 'diffstat.txt').exists() else ''
     tests = next((t for t in reversed(job.get('tests') or []) if t.get('status')), {})
+    issue = job_dispatch.issue_number_from_job(job)
+    issue_line = [f'Related: #{issue}'] if issue is not None else []
     return '\n'.join([
-        'Draft PR opened by the Dynamic LLM Router after an explicit push approval for this exact commit.', '',
+        'Draft PR opened by the Dynamic LLM Router after an explicit push approval for this exact commit.',
+        *issue_line, '',
         f'- Head: `{head}`',
         f'- Tests: {job.get("tests_status")}' + (f' (`{tests.get("command")}`)' if tests.get('command') else ''),
         f'- Leak check: {leak["status"]} (secrets + private terms'
@@ -548,6 +553,40 @@ def find_pr(policy, settings, job):
                 '--json', 'number,url,isDraft,headRefOid')
     items = _json(found, []) if found.returncode == 0 else []
     return items[0] if items else None
+
+
+def list_open_prs(policy, settings, cwd):
+    """Open pull requests as scheduler-ready records (number, head, body, state)."""
+    found = _gh(policy, settings, cwd, 'pr', 'list', '--state', 'open', '--limit', str(OPEN_PR_LIST_LIMIT),
+                '--json', 'number,body,headRefName,state')
+    if found.returncode != 0:
+        raise Refused('cannot list open pull requests: ' + _err(found))
+    items = _json(found, []) or []
+    records = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        number = item.get('number')
+        if type(number) is not int or number <= 0:
+            continue
+        records.append({'number': number, 'head': item.get('headRefName') or '',
+                        'body': item.get('body') or '', 'state': item.get('state') or 'open'})
+    return records
+
+
+def _refuse_duplicate_issue_pr(policy, job, settings):
+    """Block opening a second DLR PR when the linked issue already has one (#587)."""
+    from . import job_dispatch, scheduler
+    issue = job_dispatch.issue_number_from_job(job)
+    if issue is None:
+        return None
+    refusal = scheduler.refuse_new_pr(issue, list_open_prs(policy, settings, job['repo']), policy)
+    if refusal['allowed']:
+        return None
+    number = refusal['pr_number']
+    branch = refusal.get('branch') or 'that branch'
+    return (f'issue #{issue} already has open DLR PR #{number}; '
+            f'push fast-forward revisions onto {branch} instead of opening another PR')
 
 
 def push(job_id, policy=None, now=None):
@@ -581,6 +620,11 @@ def push(job_id, policy=None, now=None):
         raise Refused('remote branch has diverged; that would need a force push, which the router never does')
     result = {'job_id': job_id, 'branch': branch, 'head': head, 'remote': remote, 'leak_check': 'clean',
               'pushed': False, 'pr': None, 'warnings': []}
+    pr = find_pr(policy, settings, job)
+    if pr is None:
+        duplicate = _refuse_duplicate_issue_pr(policy, job, settings)
+        if duplicate is not None:
+            raise Refused(duplicate)
     if remote_sha != head:
         pushed = _git(job['repo'], 'push', '--porcelain', remote, f'refs/heads/{branch}:refs/heads/{branch}',
                       timeout=300)
@@ -589,7 +633,7 @@ def push(job_id, policy=None, now=None):
     result['pushed'] = True
     _mark_used(policy, approval, now)
     gate = load_gate(policy, job_id)
-    pr = find_pr(policy, settings, job)
+    pr = pr or find_pr(policy, settings, job)
     if pr is None:
         body_file = _review_dir(policy, job_id) / 'pr-body.md'
         body_file.parent.mkdir(parents=True, exist_ok=True)
