@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from helpers import load_policy, TERM
 from llm_router import alerts
-from llm_router import cli, pr_gate as pg
+from llm_router import cli, pr_gate as pg, scheduler
 
 IST = ZoneInfo('Asia/Kolkata')
 NOW = datetime(2026, 10, 17, 18, 0, tzinfo=IST)
@@ -312,6 +312,42 @@ class GateTests(unittest.TestCase):
         with self.assertRaisesRegex(pg.Refused, 'already used'):
             self.push()  # an approval is single use
         self.assertTrue(any(a['kind'] == 'push' for a in self.alerts()))
+
+    def test_list_open_prs_uses_high_limit(self):
+        many = [{'number': n, 'headRefName': f'router/x{n}', 'body': '', 'state': 'OPEN'} for n in range(1, 57)]
+        self.respond('pr list', {'stdout': json.dumps(many)})
+        records = pg.list_open_prs(self.policy, self.settings, self.repo)
+        self.assertEqual(len(records), 56)
+        call = [c for c in self.calls() if c[:2] == ['pr', 'list']][-1]
+        self.assertIn('--limit', call)
+
+    def test_push_refuses_when_open_pr_list_fails(self):
+        self.job['issue_number'] = 587
+        self.write_job()
+        self.respond('pr list', {'rc': 1, 'stderr': 'no git remotes found\n'})
+        self.review()
+        self.approve()
+        with self.assertRaisesRegex(pg.Refused, 'cannot list open pull requests'):
+            self.push()
+
+    def test_pr_body_links_issue_for_scheduler_admission(self):
+        self.job['issue_number'] = 587
+        body = pg.pr_body(self.job, self.head, {'status': 'clean'}, self.policy)
+        self.assertIn('Related: #587', body)
+
+    def test_push_refuses_second_pr_for_same_issue(self):
+        self.job['issue_number'] = 587
+        self.write_job()
+        other = {'number': 41, 'headRefName': 'router/other', 'body': 'Related: #587', 'state': 'OPEN'}
+        self.respond('pr list', [
+            {'stdout': '[]'},
+            {'stdout': json.dumps([other])},
+        ])
+        self.review()
+        self.approve()
+        with self.assertRaisesRegex(pg.Refused, r'open DLR PR #41'):
+            self.push()
+        self.assertFalse([c for c in self.calls() if c[:2] == ['pr', 'create']])
 
     def test_push_reuses_existing_pr(self):
         self.respond('pr list', {'stdout': json.dumps([{'number': 9, 'url': 'u/pull/9', 'isDraft': True,

@@ -185,3 +185,19 @@ Claude is excluded from the default; its explicit opt-in and experimental meter 
 `--workers codex,aider --non-interactive` explicitly chooses order. `--never claude`, `--meters codex,cursor`,
 `--dry-run` and `--force` are supported. Non-interactive init without --workers exits 2. Force makes an
 owner-only timestamped config backup; repos.json and private_terms.txt are written only when missing.
+
+## Open PR admission and reviewer evidence
+
+Coding jobs for a linked issue are refused when an open router PR already exists; use class `revision`
+to reuse its branch. If GitHub PR listing is unavailable (including repositories without remotes), local
+job admission proceeds with a warning. Publishing fails closed: `push` refuses when it cannot list PRs
+to check for duplicates. The optional scheduler open-PR cap also admits with a warning when listing fails.
+
+Before review, the router stages complete reports and test logs under `.llm-router-review-evidence/`
+and lists their worktree-relative paths in the prompt. This directory is excluded through local Git
+metadata. Revision reviews automatically include earlier job records, review notes and retained evidence
+for the same repository, branch and issue whose commits are ancestors of the revision base. Current job
+evidence is retained under the jobs directory so pruning a worktree does not erase the next review's
+inputs. Files in `revision-evidence/` and `WORKFLOW-*-report.md` are also discovered as previous evidence.
+Missing referenced evidence or failed tests block reviewer invocation; a passing command with empty output
+remains valid.
