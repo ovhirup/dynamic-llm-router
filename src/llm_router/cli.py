@@ -5,6 +5,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+import platform
 import shutil
 import sys
 
@@ -21,9 +22,10 @@ def build_parser():
     parser.add_argument('--version', action='version', version=f'llm-router {__version__}')
     parser.add_argument('--config', help='config JSON file (default: $LLM_ROUTER_CONFIG or <config dir>/config.json)')
     commands = parser.add_subparsers(dest='command', required=True)
-    from . import allocation_cli, batch_runner
+    from . import allocation_cli, batch_runner, memory_curator
     allocation_cli.register(commands)
     batch_runner.register(commands)
+    memory_curator.register(commands)
     from . import gate as quality_gate
     quality_gate.register_parser(commands)
 
@@ -45,7 +47,25 @@ def build_parser():
     init_map_cmd.add_argument('path', nargs='?', default='.', help='target repository root (default: .)')
     init_map_cmd.add_argument('--force', action='store_true', help='overwrite existing map files')
     commands.add_parser('doctor', help='Validate config, binaries and observers (no worker is run)')
+    preflight_cmd = commands.add_parser(
+        'preflight', help="Check each worker's live sign-in before an overnight run")
+    preflight_cmd.add_argument('--json', action='store_true', dest='as_json',
+                               help='print machine-readable JSON (never includes tokens)')
+    preflight_cmd.add_argument('--worker', action='append', dest='workers',
+                               help='check only this worker (repeatable)')
 
+    overnight = commands.add_parser(
+        'overnight', help='Plan an overnight wave of Ready board items through run-job '
+                          '(dry run by default; --live starts the jobs)')
+    overnight.add_argument('--dry-run', action='store_true',
+                           help='print the plan; nothing is started (this is the default)')
+    overnight.add_argument('--live', action='store_true',
+                           help='explicit opt-in: start the planned run-job processes')
+    overnight.add_argument('--tasks-dir',
+                           help='where --live writes task files (default: a new private temporary directory)')
+    overnight.add_argument('--repo-map', nargs=2, action='append', metavar=('OWNER/NAME', 'PATH'),
+                           default=[], help='local checkout for a board repository (repeatable)')
+    overnight.add_argument('--limit', type=int, default=3, help='most jobs in the wave (default 3)')
     selection = commands.add_parser('select', help='Show which worker would be picked (reads meters)')
     selection.add_argument('--size', choices=('draft', 'full'), default='full')
     selection.add_argument('--cached-only', action='store_true')
@@ -104,6 +124,11 @@ def build_parser():
     watch.add_argument('--job', dest='job_id', help='show only this job')
     watch.add_argument('--json', action='store_true', help='print the feed v2 JSON once and exit')
 
+    who_cmd = commands.add_parser('who', help='Compact live worker status (read-only; flags waiting and silent jobs)')
+    who_cmd.add_argument('--json', action='store_true', help='print stable sanitized JSON and exit')
+    who_cmd.add_argument('--silent-seconds', type=int, default=300,
+                         help='flag active jobs silent longer than this (default 300, max 86400)')
+
     jobs = commands.add_parser('jobs', help='List recent run-job jobs and worktrees, or record an out-of-band '
                                 'verdict on one job')
     jobs.add_argument('--limit', type=int, default=20)
@@ -127,6 +152,8 @@ def build_parser():
     unit_create.add_argument('--units-file', required=True,
                              help='unit list (one worker per unit in `workers`) or {"units": [...], "assign": {...}}')
     unit_create.add_argument('--base', default='HEAD')
+    unit_create.add_argument('--role', choices=('planner', 'coder', 'searcher', 'judge', 'advisor'),
+                             default=None, help='pin every unit to this role in the worktree manifests')
     unit_list = unit_cmds.add_parser('list', help='List unit batches')
     unit_list.add_argument('--repo')
     unit_remove = unit_cmds.add_parser('remove', help='Remove a batch: worktrees, and branches with no commits')
@@ -158,6 +185,8 @@ def build_parser():
                                'workers are picked from current meter evidence')
     unit_run.add_argument('--base', default='HEAD')
     unit_run.add_argument('--assign-file', help='JSON {unit id: worker}; overrides any inline assign')
+    unit_run.add_argument('--role', choices=('planner', 'coder', 'searcher', 'judge', 'advisor'),
+                          default=None, help='pin every unit to this role, including allocation refreshes')
     unit_run.add_argument('--orchestrator', choices=setup_profile.ORCHESTRATORS,
                           help='orchestrator for this batch (default: saved preference / auto-detected caller)')
     unit_run.add_argument('--override-reason', help='why --worker/--orchestrator overrides automatic choice (logged)')
@@ -378,8 +407,20 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
     return summary
 
 
+def _aider_install_hint():
+    command = 'uv tool install aider-chat'
+    version = (platform.mac_ver()[0] or '').partition('.')[0]
+    if version.isdigit() and int(version) >= 27:
+        command = "uv tool install --force aider-chat --with 'scipy>=1.16'"
+    return '; install with ' + command
+
+
+def _ollama_install_hint():
+    return '; install from https://ollama.com/download'
+
+
 def doctor(policy):
-    from . import observers, quota_service
+    from . import doctor_hints, observers, quota_service
     report = paths_report(policy)
     problems = []
     warnings = []
@@ -393,7 +434,13 @@ def doctor(policy):
             for key in config.BINARY_DEFAULTS:
                 executable = executable.replace('{' + key + '}', config.binary(policy, key))
             if not shutil.which(executable):
-                problems.append(f'{worker}: binary {executable!r} not found on PATH')
+                problem = f'{worker}: binary {executable!r} not found on PATH'
+                if Path(executable).name == 'aider':
+                    problem += _aider_install_hint()
+                problems.append(problem)
+            if worker.startswith('aider-ollama') and not shutil.which('ollama'):
+                problems.append(
+                    f"{worker}: binary 'ollama' not found on PATH{_ollama_install_hint()}")
         if policy['run_task'].get('prompt_delivery', {}).get(worker) == 'arg':
             warnings.append(f'{worker}: prompt passed in argv: visible to other local users in the process list')
         quota = config.quota_cfg(policy, worker)
@@ -412,8 +459,13 @@ def doctor(policy):
     if not terms.exists():
         problems.append(f'private terms file missing ({terms}); leak checks are secret-shape only')
     report['cached_meters'] = {r['worker']: r['used'] + ' ' + r['freshness'] for r in quota_service.status_rows(policy)}
+    warnings.extend(doctor_hints.review_warnings(policy))
     report['warnings'] = warnings
     report['problems'] = problems
+    hint = doctor_hints.next_step(policy)
+    if hint:
+        report['next_step'] = hint
+        problems.append('No workers configured.')
     report['ok'] = not problems
     return report
 
@@ -511,6 +563,28 @@ def main(argv=None, *, policy=None):
     if args.command == 'plan':
         from . import allocation_cli
         return allocation_cli.run(args)
+    if args.command == 'memory':
+        from . import memory_curator
+        return memory_curator.run(args)
+    if args.command == 'overnight':
+        from . import overnight_runner, security
+        if args.live and args.dry_run:
+            _print({'ok': False, 'refused': '--live and --dry-run cannot be used together'})
+            return 2
+        live = bool(args.live)
+        tasks_dir = args.tasks_dir
+        if live and not tasks_dir:
+            import tempfile
+            tasks_dir = tempfile.mkdtemp(prefix='llm-router-overnight-')
+        plan = overnight_runner.run_wave(repo_paths=dict(args.repo_map), limit=args.limit, dry_run=not live,
+                                         tasks_dir=tasks_dir,
+                                         read_board=lambda: overnight_runner.default_read_board(
+                                             overnight_runner.default_run),
+                                         run=overnight_runner.default_run,
+                                         start=overnight_runner.default_start)
+        # Issue titles flow unchanged into the plan; redact before it reaches stdout or headless logs.
+        _print(security.redact_obj(plan))
+        return 0 if plan['ok'] else 1
     if args.command == 'setup':
         try:
             _print(run_setup_command(args))
@@ -559,6 +633,9 @@ def main(argv=None, *, policy=None):
             for gate in ('tests', 'leak_check', 'review'):
                 if result.get(gate):
                     print(f"{gate}: {result[gate]['status']}")
+            tests = result.get('tests') or {}
+            if tests.get('status') not in ('passed', 'no_tests') and tests.get('output_tail'):
+                print(tests['output_tail'], end='' if tests['output_tail'].endswith('\n') else '\n')
             for finding in (result.get('leak_check') or {}).get('findings', []):
                 print(f"{finding['file']} ({finding['kind']})")
         return code
@@ -575,6 +652,10 @@ def main(argv=None, *, policy=None):
     if args.command == 'doctor':
         report = doctor(policy)
         _print(report)
+        return 0 if report['ok'] else 1
+    if args.command == 'preflight':
+        from . import preflight
+        report = preflight.run_command(policy, workers=args.workers, as_json=args.as_json)
         return 0 if report['ok'] else 1
     if args.command == 'triggers':
         from . import triggers
@@ -762,8 +843,9 @@ def main(argv=None, *, policy=None):
                     else:
                         args.worker = intent['worker']
             if args.command == 'run-job' or getattr(args, 'units_command', None) == 'run':
-                # units are allocated as coder work, so a coder orchestrator pin applies to units run
-                role = getattr(args, 'role', None) if args.command == 'run-job' else 'coder'
+                role = getattr(args, 'role', None)
+                if args.command == 'units' and role is None:
+                    role = 'coder'
                 decision = orchestrator_decision(policy, args, role)
                 overrides['orchestrator_decision'] = decision
                 if decision is not None:
@@ -788,6 +870,9 @@ def main(argv=None, *, policy=None):
         from . import watch as watch_view
         return watch_view.run(policy=policy, once=args.once, interval=args.interval, job_id=args.job_id,
                               as_json=args.json)
+    if args.command == 'who':
+        from . import who as who_view
+        return who_view.run(policy=policy, as_json=args.json, silent_seconds=args.silent_seconds)
     if args.command in ('run-job', 'jobs', 'cleanup'):
         from . import job_dispatch
         try:
@@ -845,12 +930,19 @@ def main(argv=None, *, policy=None):
             elif args.units_command == 'queue-status':
                 result = merge_queue.queue_status(args.batch, policy=policy)
             elif args.units_command == 'create':
+                from . import task_dag
                 units, assignment = uw.load_units_file(args.units_file)
+                if args.role is not None:
+                    try:
+                        units = task_dag.parse_units([dict(unit, role=args.role) for unit in units])
+                    except task_dag.DagError as error:
+                        raise uw.Refused(f'bad units: {error}')
                 result = uw.create_batch(args.repo, units, assignment, base=args.base, policy=policy)
             elif args.units_command == 'run':
                 from . import wave_runner
                 units, assignment = wave_runner.load_run_files(args.units_file, args.assign_file)
                 result = wave_runner.run_batch(args.repo, units, assignment, base=args.base, policy=policy,
+                                               role=args.role,
                                                orchestrator=args.orchestrator,
                                                orchestrator_decision=overrides.get('orchestrator_decision'),
                                                record_decision=overrides.get('record_decision'))

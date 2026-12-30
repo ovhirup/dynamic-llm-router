@@ -1,5 +1,6 @@
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import task_dag as dag
 
 
@@ -18,6 +19,19 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(units[0]['scope'], ['docs/', 'src/b.py'])
         self.assertEqual(units[0]['deps'], [])
         self.assertIsNone(units[0]['workers'])
+        self.assertEqual(units[0]['role'], 'coder')
+
+    def test_preserves_explicit_roles_and_reparses_normalised_units(self):
+        for role in ('planner', 'coder', 'searcher', 'judge', 'advisor'):
+            with self.subTest(role=role):
+                units = dag.parse_units([dict(unit('a', ['a']), role=role)])
+                self.assertEqual(units[0]['role'], role)
+                self.assertEqual(dag.parse_units(units), units)
+
+    def test_rejects_invalid_role_with_role_error(self):
+        for role in ('invalid', '', 'Judge', None, 1, [], {}):
+            with self.subTest(role=role), self.assertRaisesRegex(dag.DagError, 'role'):
+                dag.parse_units([dict(unit('a', ['a']), role=role)])
 
     def test_rejects_bad_input(self):
         bad = [

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import pr_gate
 from test_job_dispatch import (
     git,

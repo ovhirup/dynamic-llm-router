@@ -83,6 +83,21 @@ class WaveRunnerTests(unittest.TestCase):
         self.assertEqual(result['deferred'], [])
         json.dumps(result)
 
+    def test_automatic_open_pr_cap_counts_pending_units_before_dispatch(self):
+        self.policy['scheduler'] = {'open_pr_cap_enabled': True, 'open_pr_cap': 1}
+        selected = {'eligible': ['claude'], 'allocation': {
+            'order': ['claude'], 'as_of': '2026-12-27T00:00:00+00:00'}}
+        runner = FakeRunner()
+        with mock.patch('llm_router.selection.select', return_value=selected), \
+                mock.patch.object(wr, '_worker_pin', return_value=None):
+            result = wr.run_batch(self.repo, UNITS[:2], policy=self.policy, batch_id='capped',
+                                  open_prs=[], unit_runner=runner,
+                                  acquire_slot=lambda p, w: ('uncapped', None))
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([c[0] for c in runner.calls], ['api'])
+        self.assertEqual([d['id'] for d in result['deferred']], ['ui'])
+        self.assertIn('open_dlr_pr_cap (1/1)', result['deferred'][0]['reason'])
+
     def test_slot_full_defers_unit_and_wave_continues(self):
         def acquire(policy, worker):
             return ('full', None) if worker == 'codex' else ('uncapped', None)
@@ -168,7 +183,26 @@ class WaveRunnerTests(unittest.TestCase):
         self.assertEqual(Path(args[1]), Path(entry['worktree']))
         self.assertEqual(Path(args[0]).read_text(), 'prompt text')
         self.assertEqual((kwargs['worker'], kwargs['allow_dirty']), ('codex', True))
+        self.assertEqual(kwargs['role'], 'coder')
         self.assertEqual(jd._git(Path(entry['worktree']), 'status', '--porcelain').stdout, '')
+
+    def test_default_runner_passes_explicit_role_to_dispatch(self):
+        manifest = uw.create_batch(self.repo, [dict(UNITS[0], role='judge')], {'api': 'codex'},
+                                   policy=self.policy, batch_id='judge')
+        entry = uw.load_manifest('judge', self.policy)['units'][0]
+        self.assertEqual(entry['role'], 'judge')
+        with mock.patch.object(task_dispatch, 'run_task', return_value={'ok': True}) as run:
+            out = wr.default_unit_runner(entry, 'judge prompt', self.policy)
+        self.assertTrue(out['ok'])
+        self.assertEqual(run.call_args.kwargs['role'], 'judge')
+
+    def test_default_runner_legacy_metadata_defaults_to_coder(self):
+        manifest = uw.create_batch(self.repo, UNITS[:1], {'api': 'codex'}, policy=self.policy, batch_id='b1')
+        entry = dict(manifest['units'][0])
+        entry.pop('role', None)
+        with mock.patch.object(task_dispatch, 'run_task', return_value={'ok': True}) as run:
+            self.assertTrue(wr.default_unit_runner(entry, 'legacy prompt', self.policy)['ok'])
+        self.assertEqual(run.call_args.kwargs['role'], 'coder')
 
     def test_cli_units_run(self):
         units_file = self.base / 'units.json'

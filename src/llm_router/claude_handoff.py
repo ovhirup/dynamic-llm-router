@@ -23,6 +23,12 @@ UI_BANS = (
     'UI constraints: no purple gradients, no centered hero, no emoji icons. '
     'Keep typography, spacing, and hierarchy restrained and functional.'
 )
+# Only when the collected note fails validation for a missing or empty Switch reason.
+SWITCH_REASON_REPAIR = (
+    'Repair the handoff note: add a non-empty ## Switch reason section to '
+    '.llm-router-handoff.md. That section is missing or empty, so write it '
+    'before you stop.'
+)
 
 
 def is_ui_task(text):
@@ -58,7 +64,8 @@ def effort(size, template, allow_raised=False):
     return chosen
 
 
-def build_prompt(task, effort, timeout, elapsed=0, prefix='', extra='', tail='', open_items=()):
+def build_prompt(task, effort, timeout, elapsed=0, prefix='', extra='', tail='', open_items=(),
+                 repair_switch_reason=False):
     ui_section = f'\n{UI_BANS}\n' if is_ui_task(task) else ''
     brief = (
         f'Effort: this run is {effort}. Do not raise it. Do not write out internal reasoning.\n\n'
@@ -80,6 +87,8 @@ def build_prompt(task, effort, timeout, elapsed=0, prefix='', extra='', tail='',
     parts.extend(clean(text) for text in (prefix, extra) if text)
     if open_items:
         parts.append('Continue the task. These checklist items remain open:\n' + '\n'.join(open_items))
+    if repair_switch_reason:
+        parts.append(SWITCH_REASON_REPAIR)
     if tail:
         parts.append(clean(tail))
     return '\n\n'.join(parts)

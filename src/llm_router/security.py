@@ -27,8 +27,17 @@ SECRET_PATTERNS = [
 # .env-style `NAME = value` lines where the key is an UPPER_SNAKE name that looks secret (case-sensitive on
 # purpose: `key={id}` in JSX; a value followed by `(` is a call such as re.compile(...), not a literal;
 # also, `event.key`, Swift `forKey:` / `CodingKeys` / `let key =` are code, not secrets).
+# Review verdict exemption (#325, narrowed for #345). After an optional export prefix, the bare
+# name PASS, a colon and horizontal whitespace are skipped only for one plain prose word (letters
+# only, at most a leading capital, optional trailing punctuation, then whitespace or the end of
+# the text) or a relative interpreter command (optional backtick, the PYTHONPATH name, an equals
+# sign, then a path that does not start with a slash). A quote before that command is not skipped.
+# Any other value in that slot, including digits, inner capitals, underscores or hyphens, is still
+# reported.
 ENV_ASSIGNMENT = re.compile(
-    r'((?<![A-Za-z0-9_.$])(?:export\s+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIAL|AUTH|PRIVATE)[A-Z0-9_]*'
+    r'((?<![A-Za-z0-9_.$])(?:export\s+)?'
+    r'(?!PASS[ \t]*:[ \t]+(?:[A-Za-z]?[a-z]+[.,;:!?]*(?!\S)|`?PYTHONPATH=(?!/)\S+))'
+    r'[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|CREDENTIAL|AUTH|PRIVATE)[A-Z0-9_]*'
     r'["\']?\s*[=:]\s*)(["\']?)([^\s"\'#,;{}()]{4,})\2(?![^\s"\'#,;{}()]*\()')
 # Config-style secret names in any case (api_key, client_secret, "password": ...) with a QUOTED literal
 # value of 8+ characters. A bare `key`/`token` identifier never matches; neither does an unquoted value.
@@ -409,6 +418,18 @@ def _skipped(name, skip_dirs):
     return bool(set(Path(name).parts[:-1]) & set(skip_dirs or ()))
 
 
+def repo_relative_path_safe_to_read(repo_root, name):
+    """True when every component of a repo-relative path is a non-symlink under repo_root."""
+    root = Path(repo_root)
+    rel = Path(name)
+    if rel.is_absolute() or '..' in rel.parts:
+        return False
+    for index in range(1, len(rel.parts) + 1):
+        if root.joinpath(*rel.parts[:index]).is_symlink():
+            return False
+    return True
+
+
 def _untracked_symlink_findings(path, cwd, terms, allow):
     """Scan a symlink's own path and its link text. Never open or follow the link."""
     rel = path.relative_to(cwd).as_posix()
@@ -443,7 +464,8 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
         if cached:
             for name in changed_paths(cwd, base, cached=True):
                 path = Path(cwd) / name
-                if not path.is_file() or path.stat().st_size > max_bytes:
+                if (not repo_relative_path_safe_to_read(cwd, name) or path.is_symlink()
+                        or not path.is_file() or path.stat().st_size > max_bytes):
                     continue
                 shown = mask_private_terms(name, terms)
                 data = path.read_bytes()
@@ -505,18 +527,19 @@ def scan_tree(root, terms, allow=(), max_bytes=1_000_000, history=False):
     else:
         names = [n for n in listed.stdout.split('\0') if n]
     for name in names:
+        shown_name = mask_private_terms(name, terms)
+        hits = [t for t in terms or [] if t.lower() in name.lower()]
+        if hits:
+            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
         path = root / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
+        if (not repo_relative_path_safe_to_read(root, name) or path.is_symlink()
+                or not path.is_file() or path.stat().st_size > max_bytes):
             continue
         data = path.read_bytes()
         if b'\0' in data[:8192]:
             continue
-        shown_name = mask_private_terms(name, terms)
         for number, kind, masked in scan_text(data.decode('utf-8', 'replace'), terms, allow):
             findings.append({'file': f'{shown_name}:{number}', 'kind': kind, 'match': masked})
-        hits = [t for t in terms or [] if t.lower() in name.lower()]
-        if hits:
-            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
     if history and listed.returncode == 0:
         log = _leak_git(root, 'log', '--all', '-p', '--no-color', '--no-textconv',
                         '--format=%H%n%an <%ae>%n%B',

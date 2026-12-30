@@ -119,6 +119,9 @@ def cli_version(policy, runner=common.run_capture):
 
 def observe(policy, now=None, runner=None, version=None, worker='codex'):
     """Normalised observation: {'evidence', 'status', 'reason', 'cli_version', 'version_warning'}."""
+    command = config.binary(policy, 'codex')
+    if runner is None and version is None and common.command_missing(command):
+        return common.not_installed(command)
     evidence = read_evidence(policy, now=now, runner=runner, worker=worker)
     try:
         v = (version or (lambda: cli_version(policy)))()

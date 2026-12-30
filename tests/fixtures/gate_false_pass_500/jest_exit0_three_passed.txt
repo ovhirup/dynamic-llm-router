@@ -1,0 +1,2 @@
+Tests: 3 passed, 3 total
+Ran all test suites.

@@ -550,9 +550,12 @@ class JobTests(unittest.TestCase):
                          sorted([f'job:{failed["job_id"]}:failed', f'job:{leaked["job_id"]}:blocked_by_leak_check']))
         self.assertNotIn('Zephyrquill', (self.base / 'alerts.jsonl').read_text())
 
-    @unittest.skipUnless(Path('/usr/bin/caffeinate').exists(), 'macOS only')
     def test_caffeinate_wraps_job_only(self):
+        fake_bin = self.base / 'fake-caffeinate'
+        fake_bin.write_text('#!/bin/sh\nexit 0\n')
+        fake_bin.chmod(0o755)
         self.policy['run_job']['caffeinate'] = True
+        self.policy['run_job']['caffeinate_path'] = str(fake_bin)
         calls = []
 
         class Fake:
@@ -568,8 +571,13 @@ class JobTests(unittest.TestCase):
         self.worker("open('out.txt','w').write('hi\\n')")
         result = self.job(test_cmd='true', popen=Fake)
         self.assertTrue(result['ok'])
-        self.assertEqual(calls[0][:3], ['/usr/bin/caffeinate', '-i', '-w'])
+        self.assertEqual(calls[0][:3], [str(fake_bin), '-i', '-w'])
         self.assertEqual(calls[-1], 'terminate')
+
+    def test_missing_caffeinate_path_does_not_enable_wrap(self):
+        self.policy['run_job']['caffeinate'] = True
+        self.policy['run_job']['caffeinate_path'] = str(self.base / 'missing-caffeinate')
+        self.assertIsNone(jd.resolve_caffeinate_path(self.policy))
 
     def test_jobs_and_cleanup(self):
         self.worker("open('out.txt','w').write('hi\\n')")

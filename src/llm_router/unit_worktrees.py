@@ -168,7 +168,7 @@ def create_batch(repo, units, assignment, base='HEAD', policy=None, batch_id=Non
             taken.add(branch)
             entries.append({'id': unit['id'], 'worker': worker, 'wave': wave, 'branch': branch,
                             'worktree': str(batch_root / slugify(unit['id'], 64)), 'base_sha': base_sha,
-                            'scope': unit['scope'], 'deps': unit['deps']})
+                            'scope': unit['scope'], 'deps': unit['deps'], 'role': unit['role']})
         if len({e['worktree'] for e in entries}) != len(entries):
             raise Refused('two units would share a worktree path')
         created = []

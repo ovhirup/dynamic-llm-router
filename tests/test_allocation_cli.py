@@ -11,6 +11,9 @@ from unittest import mock
 from helpers import load_policy
 from llm_router import cli, selection
 import test_live_jobs_feed
+import test_wave_runner
+import test_allocation_dispatch
+from llm_router import unit_worktrees, wave_runner
 from test_allocation_selection import fake_io, observation
 from test_usage_snapshot import NOW, snapshot
 
@@ -107,6 +110,57 @@ class AllocationCliTests(unittest.TestCase):
         self.assertEqual(result['worker'], 'codex')
         self.assertEqual(result['role_pick']['worker'], result['allocation']['worker'])
         self.assertEqual(result['role_pick']['candidates'], result['eligible'])
+
+
+class UnitsRoleCliTests(unittest.TestCase):
+    setUp = test_wave_runner.WaveRunnerTests.setUp
+    tearDown = test_wave_runner.WaveRunnerTests.tearDown
+
+    def test_units_run_parser_accepts_roles_and_rejects_invalid_role(self):
+        parser, _ = cli.build_parser()
+        argv = ['units', 'run', '--repo', str(self.repo), '--units-file', 'synthetic-units.json']
+        self.assertIsNone(parser.parse_args(argv).role)
+        for role in ('planner', 'coder', 'searcher', 'judge', 'advisor'):
+            with self.subTest(role=role):
+                self.assertEqual(parser.parse_args(argv + ['--role', role]).role, role)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as invalid:
+            parser.parse_args(argv + ['--role', 'invalid'])
+        self.assertEqual(invalid.exception.code, 2)
+
+    def test_units_run_role_pin_survives_allocation_refresh_and_dispatch(self):
+        units_file = self.base / 'units.json'
+        units_file.write_text(json.dumps([dict(test_wave_runner.UNITS[0], role='searcher')]))
+        roles, entries = [], []
+        actual_batch = wave_runner.run_batch
+
+        def select(chars, **kwargs):
+            roles.append(kwargs['role'])
+            worker = 'codex' if len(roles) == 1 else 'claude'
+            return test_allocation_dispatch.selected([worker], role=kwargs['role'])
+
+        def runner(entry, prompt, policy):
+            entries.append((entry['role'], entry['worker']))
+            return test_wave_runner.FakeRunner()(entry, prompt, policy)
+
+        def batch(*args, **kwargs):
+            return actual_batch(*args, unit_runner=runner,
+                                acquire_slot=lambda p, w: ('uncapped', None), **kwargs)
+
+        with mock.patch.object(wave_runner, 'run_batch', side_effect=batch), \
+                mock.patch.object(selection, 'select', side_effect=select), \
+                mock.patch.object(cli, 'orchestrator_decision', return_value=None) as decision, \
+                mock.patch('llm_router.config.load_policy', return_value=self.policy):
+            code, output = run(['units', 'run', '--repo', str(self.repo), '--units-file', str(units_file),
+                                '--role', 'judge'])
+        self.assertEqual(code, 0, output)
+        result = json.loads(output)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(roles, ['judge', 'judge'])
+        self.assertEqual(entries, [('judge', 'claude')])
+        self.assertEqual(decision.call_args.args[2], 'judge')
+        entry = unit_worktrees.load_manifest(result['batch_id'], self.policy)['units'][0]
+        self.assertEqual((entry['role'], entry['allocation']['role']), ('judge', 'judge'))
+        self.assertEqual(result['allocations']['api']['role'], 'judge')
 
 
 class AllocationFeedTests(unittest.TestCase):

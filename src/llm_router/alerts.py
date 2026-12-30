@@ -79,6 +79,12 @@ def ack(policy, ids=None, now=None):
     return chosen
 
 
+def resolve(policy, worker, kind, now=None):
+    """Acknowledge every open alert of one kind for one worker (for example `stale` once its CLI is gone)."""
+    ids = [a['id'] for a in open_alerts(policy) if a.get('worker') == worker and a.get('kind') == kind]
+    return ack(policy, ids, now=now) if ids else []
+
+
 def macos_banner(title, message, runner=subprocess.run):
     """Notification Centre banner only (no window). Used only when alerts.macos_notification is true."""
     script = 'display notification %s with title %s' % (json.dumps(message[:180]), json.dumps(title))
@@ -105,9 +111,10 @@ def job_alert(policy, summary, now=None, notifier=None):
 def write_summary(policy, rows, now=None):
     """Short ALERTS.md: meter table + open alerts."""
     lines = ['# Router alerts and meters', '', f'Updated {_now_local(policy, now).strftime("%Y-%m-%d %H:%M %Z").strip()}.', '',
-             '| Meter | Used | Fresh | Resets | Eligible |', '|---|---|---|---|---|']
+             '| Meter | Used | Fresh | Resets | Eligible | Reason |', '|---|---|---|---|---|---|']
     for row in rows:
-        lines.append(f'| {row["worker"]} | {row["used"]} | {row["freshness"]} | {row["resets"]} | {row["eligible"]} |')
+        lines.append(f'| {row["worker"]} | {row["used"]} | {row["freshness"]} | {row["resets"]} | {row["eligible"]} '
+                     f'| {row.get("reason", "-")} |')
     pending = open_alerts(policy)
     lines += ['', f'## Open alerts ({len(pending)})', '']
     lines += [f'- `{a["id"]}` {a.get("created_at", "")[:16]} **{a["level"]}** {a["message"]}' for a in pending] or ['- none']

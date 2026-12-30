@@ -1,0 +1,4 @@
+#!/bin/bash
+# Rollback pointer for the active pre-push guard (#593). Copy your local backup of the pre-change
+# pre-push hook over the active hooks/pre-push executable (no fast-forward updates).
+echo "Restore with: cp <your-local-pre-push-backup> \"\$(git rev-parse --git-path hooks)/pre-push\" && chmod +x \"\$(git rev-parse --git-path hooks)/pre-push\""

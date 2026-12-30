@@ -1,0 +1,6 @@
+{"type":"text","data":"Checking the synthetic task."}
+{"type":"error","message":"Synthetic worker stopped unexpectedly."}
+{"type":"tool_call_update","status":"completed","rawOutput":{"command":"python -m unittest","exit_code":2}}
+{"type":"tool_call_update","status":"failed","rawOutput":{"command":"rg missing-file"}}
+{"type":"usage","usage":{"input_tokens":1,"output_tokens":1}}
+{"type":"end","stopReason":"error"}

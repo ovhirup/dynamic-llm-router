@@ -248,6 +248,7 @@ class LiveHarnessTests(EvalFixture):
         self.assertEqual(calls[0]['worker'], 'cursor')
         self.assertFalse(calls[0]['keep'])
         self.assertEqual(calls[0]['task_text'], '# Add out.txt\nCreate out.txt.\n')
+        self.assertFalse(calls[0]['meter_refresh'])
         self.assertIsNone(calls[2]['worker'])
         self.assertEqual(calls[2]['policy']['worker_order'], ['cursor', 'codex'])
         self.assertEqual(calls[2]['policy']['run_job']['max_retries'], 0)

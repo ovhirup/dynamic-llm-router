@@ -2,8 +2,8 @@
 
 Splits DLR work across five roles so scarce frontier allowances go to planning and judgment:
   - `planner`:  strongest available worker (`claude > grok-build > codex > cursor > grok-bot`)
-  - `judge`:    strongest available worker (`claude > grok-build > codex > grok-bot`; never local)
-  - `advisor`:  strongest available worker (`claude > grok-build > codex > grok-bot`; never local)
+  - `judge`:    strongest available worker (`claude > grok-build > codex > cursor > grok-bot`; never local)
+  - `advisor`:  strongest available worker (`claude > grok-build > codex > cursor > grok-bot`; never local)
   - `coder`:    next worker with budget (`codex > grok-build > cursor > claude > aider-ollama > grok-bot`)
   - `searcher`: cheapest/local worker first (`aider-ollama > developer > cursor > codex > claude > grok-bot`)
 
@@ -35,18 +35,29 @@ DEFAULT_ROLE_ORDER = {
     'planner': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
     'coder': ['codex', 'grok-build', 'cursor', 'claude', 'aider-ollama', 'grok-bot'],
     'searcher': ['aider-ollama', 'developer', 'cursor', 'codex', 'claude', 'grok-bot'],
-    'judge': ['claude', 'grok-build', 'codex', 'grok-bot'],
-    'advisor': ['claude', 'grok-build', 'codex', 'grok-bot'],
+    'judge': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
+    'advisor': ['claude', 'grok-build', 'codex', 'cursor', 'grok-bot'],
 }
 
-JUDGE_ASSUME_WRONG_RULES = """\
+# Substantive judge instructions, the single source shared with the live unit reviewer
+# (`unit_review.REVIEW_RULES`). Format-neutral: each caller adds its own output format.
+JUDGE_INSTRUCTIONS = """\
+Assume the implementation is wrong until the evidence proves otherwise. Check edge cases, scope
+boundaries, and whether the tests genuinely fail without the fix.
+Check the raw evidence and the diff, not the worker's summary: read the original task file and the diff
+itself, and never take a stated result on trust.
+Name at least one named gap for each check that ran (something that check did not exercise), as
+`GAP: <check> — <what it missed>`. If you cannot name a gap for a check, ask for a deeper review
+instead of approving.
+Confirm each deletion the guard flagged, one line each, as `DELETION: <path> — intended|unintended — reason`.
+If no deletions were flagged, write `DELETION: none flagged`.
+Write one line per finding: `path/to/file:line — defect — concrete local fix`.
+"""
+
+JUDGE_ASSUME_WRONG_RULES = f"""\
 Judge rules (assume the diff has defects until proven otherwise):
-1. Assume the implementation is wrong. Check edge cases, scope boundaries, and whether the tests
-   genuinely fail without the fix.
-2. Output at most one line per finding in the format:
-   `path/to/file:line — defect — concrete local fix`
-3. End with exactly one line:
-   `VERDICT: approve` or `VERDICT: reject`
+{JUDGE_INSTRUCTIONS}End with exactly one line:
+`VERDICT: approve` or `VERDICT: reject`
 """
 
 

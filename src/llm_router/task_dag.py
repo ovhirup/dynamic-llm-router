@@ -1,6 +1,7 @@
 """Task DAG: split a job into units, each with a file scope and dependencies, and plan parallel waves.
 
-A unit is {'id', 'prompt', 'scope', 'deps', 'workers'?}. `scope` lists repo-relative files or
+A unit is {'id', 'prompt', 'scope', 'deps', 'workers'?, 'role'?}. The default role is coder.
+`scope` lists repo-relative files or
 directories (a trailing '/' marks a directory). Two units are independent when neither depends on
 the other (transitively) and their scopes do not overlap; only independent units share a wave.
 
@@ -33,12 +34,13 @@ def _scope_path(value):
 
 def parse_units(data):
     """Validate and normalise a unit list; raise DagError on bad shape, unknown deps or cycles."""
+    from . import roles
     if type(data) is not list or not data or len(data) > MAX_UNITS:
         raise DagError('units must be a non-empty list')
     units, seen = [], set()
     for raw in data:
         if type(raw) is not dict or not {'id', 'prompt', 'scope'} <= set(raw) or \
-                not set(raw) <= {'id', 'prompt', 'scope', 'deps', 'workers'}:
+                not set(raw) <= {'id', 'prompt', 'scope', 'deps', 'workers', 'role'}:
             raise DagError('bad unit shape')
         uid = raw['id']
         if type(uid) is not str or not UNIT_ID.fullmatch(uid) or uid in seen:
@@ -54,8 +56,11 @@ def parse_units(data):
         workers = raw.get('workers')
         if workers is not None and (type(workers) is not list or not all(type(w) is str for w in workers)):
             raise DagError(f'unit {uid}: bad workers')
+        role = raw.get('role', 'coder')
+        if type(role) is not str or role not in roles.ROLES:
+            raise DagError(f'unit {uid}: bad role; use one of {", ".join(roles.ROLES)}')
         units.append({'id': uid, 'prompt': raw['prompt'], 'scope': sorted({_scope_path(p) for p in raw['scope']}),
-                      'deps': list(deps), 'workers': None if workers is None else list(workers)})
+                      'deps': list(deps), 'workers': None if workers is None else list(workers), 'role': role})
     for unit in units:
         missing = [d for d in unit['deps'] if d not in seen or d == unit['id']]
         if missing:

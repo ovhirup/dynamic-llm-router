@@ -78,7 +78,10 @@ def observe(policy, now=None, capture=None, version=None, worker='grok-build'):
         v = (version or (lambda: cli_version(policy)))()
     except Exception:
         v = None
+    command = config.binary(policy, 'grok')
     if v is None:
+        if version is None and common.command_missing(command):
+            return common.not_installed(command)
         return common.unknown('cli_missing_or_no_version')
     warning = None
     expected = opts.get('expected_cli_version')
@@ -87,6 +90,8 @@ def observe(policy, now=None, capture=None, version=None, worker='grok-build'):
     started = datetime.now(timezone.utc) if now is None else now
     try:
         raw = (capture or (lambda seconds: capture_screen(policy, seconds)))(opts.get('capture_timeout_seconds', 25))
+    except FileNotFoundError:
+        return common.not_installed(command, cli_version=v, version_warning=warning)
     except Exception as error:
         return common.unknown('capture_failed:' + type(error).__name__, cli_version=v, version_warning=warning)
     evidence = parse_screen(raw, started, opts.get('freshness_seconds', 1260), config.tz(policy))

@@ -26,7 +26,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
+import subprocess
 import unicodedata
 
 from . import allocation_dispatch, config, security, task_dispatch as td, worker_events
@@ -752,9 +754,12 @@ def finished_gates(data, policy, approvals, now=None):
             if status['ok']:
                 approval = _gate('passed', f'{action} approved for {sha}', sha=sha, action=action)
             else:
+                # #400: the approval surface (Notch) shows the same merge brief the PR body carries.
+                from . import job_dispatch
                 approval = _gate('waiting', f'{action} approval needed for {sha}', sha=sha, action=action,
                                  reason=status['why'],
-                                 command=f'llm-router approve {job_id} --action {action} --sha {sha}')
+                                 command=f'llm-router approve {job_id} --action {action} --sha {sha}',
+                                 merge_brief=job_dispatch.merge_brief(data))
     return {'tests': tests, 'leak_check': leak_gate, 'review': review_gate, 'approval': approval}
 
 
@@ -869,7 +874,72 @@ def _read_sidecar(out_dir, stamp):
 _NO_DIR = Path(os.devnull) / 'no-output-dir'  # never a directory: stands in for an unsafe output dir
 
 
-def build_live_jobs_feed(policy=None, now=None):
+def authoritative_live_job_ids(policy):
+    """Jobs with a live router/worker process in their worktree, independent of lanes.
+
+    A directory, recent log, saved status or stale PID alone is not liveness.
+    Inspect the process tree and cwd without starting workers or taking locks.
+    Unavailable process information returns None. Returned IDs are private input
+    to the dashboard collector, never public process metadata.
+    """
+    try:
+        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,args='],
+                                   capture_output=True, text=True, timeout=10)
+        if processes.returncode:
+            return None
+        parents, roots = {}, set()
+        for line in processes.stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3:
+                continue
+            try:
+                pid, parent = int(fields[0]), int(fields[1])
+                argv = shlex.split(fields[2])
+            except ValueError:
+                continue
+            if not argv:
+                continue
+            parents[pid] = parent
+            # node/python launchers put the CLI script in the second argument.
+            programs = {Path(arg).name for arg in argv[:2]}
+            router = bool(programs & {'llm-router', 'dlr'}) or (
+                '-m' in argv[:2] and len(argv) > 2 and argv[2] == 'llm_router')
+            worker = bool(programs & {'codex', 'codex.js', 'claude',
+                                     'cursor-agent', 'agent', 'grok-build', 'grok-bot'})
+            dispatch = router and ('run-job' in argv or 'bot-dispatch' in argv or 'batch' in argv)
+            if dispatch or worker:
+                roots.add(pid)
+        pids = set(roots)
+        while True:
+            children = {pid for pid, parent in parents.items() if parent in pids}
+            if children <= pids:
+                break
+            pids.update(children)
+        if not pids:
+            return set()
+        cwd = subprocess.run(['lsof', '-a', '-p', ','.join(map(str, sorted(pids))),
+                              '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=10)
+        # lsof may return 1 for a PID that exited while still reporting other
+        # live processes. Only cwd records actually returned are evidence.
+        if not cwd.stdout:
+            return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    root = config.policy_path(policy, 'run_job', 'worktree_root', 'worktrees').resolve()
+    live = set()
+    for line in cwd.stdout.splitlines():
+        if not line.startswith('n'):
+            continue
+        try:
+            relative = Path(line[1:]).resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if relative.parts and _ID_RE.fullmatch(relative.parts[0]):
+            live.add(relative.parts[0])
+    return live
+
+
+def build_live_jobs_feed(policy=None, now=None, *, authoritative_only=False):
     """Build the live jobs feed dict (`running`, `recent`, `history`, `jobs`) from router state."""
     policy = policy or config.load_policy()
     zone = config.tz(policy)
@@ -877,6 +947,10 @@ def build_live_jobs_feed(policy=None, now=None):
     jobs_dir = config.policy_path(policy, 'run_job', 'jobs_dir', 'logs/jobs')
     out_dir = config.policy_path(policy, 'run_task', 'output_dir', 'logs/task-output')
     wt_root = config.policy_path(policy, 'run_job', 'worktree_root', 'worktrees')
+    live_ids = authoritative_live_job_ids(policy) if authoritative_only else None
+    liveness_available = live_ids is not None
+    if authoritative_only and not liveness_available:
+        live_ids = set()
     terms = td.private_terms(policy)
     configured_out_dir = out_dir  # the overlap check below must see the real path, not the stand-in
     if not dir_is_safe(out_dir):  # a symlinked output directory or parent: read nothing through it
@@ -901,7 +975,8 @@ def build_live_jobs_feed(policy=None, now=None):
     worktrees = []
     if wt_root.is_dir():
         for wt in sorted(wt_root.glob('*')):
-            if wt.is_dir() and wt.name not in seen_ids and _ID_RE.match(wt.name):
+            if (wt.is_dir() and wt.name not in seen_ids and _ID_RE.match(wt.name)
+                    and (live_ids is None or wt.name in live_ids)):
                 worktrees.append(wt)
     # Claim files are not read. Ownership is the router record, else a saved output_stamp.
     # Nested dirs would let whoever writes the output dir or the worktree rewrite the record.
@@ -928,6 +1003,9 @@ def build_live_jobs_feed(policy=None, now=None):
         ok = bool(data.get('ok'))
         status = data.get('status') or ('committed' if ok else 'failed')
         state = 'done' if (ok or status == 'committed') else 'failed'
+        if live_ids is not None and jid in live_ids and not finished_dt and status in (
+                'running', 'testing', 'committing', 'active'):
+            state = 'running' if status == 'active' else status
         log_path = info['latest_log'] or str(path)
         hops = data.get('hops') or info['hops']
         allocation = allocation_dispatch.allocation_fields(data) or sidecar[0]
@@ -1008,11 +1086,14 @@ def build_live_jobs_feed(policy=None, now=None):
         item['events'] = job_events(out_dir, item['_stamp'], terms)
     for item in running:
         item['now'] = now_line(item['events'], item['state'])
+        if authoritative_only:
+            item['liveness_verified'] = True
     for item in all_jobs:
         item.pop('_sort_ts', None)
         item.pop('_stamp', None)
 
     return clean_obj({
+        **({'liveness_available': liveness_available} if authoritative_only else {}),
         'updated_at': now_dt.isoformat(timespec='seconds'),
         'running': running,
         'recent': recent,

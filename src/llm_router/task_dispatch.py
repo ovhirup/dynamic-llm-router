@@ -24,6 +24,8 @@ import time
 import urllib.request
 
 from . import claude_handoff, config, cooldown, security, stackwich, worker_events
+from . import handoff as handoff_note
+from .adapters import structured_outputs
 
 # Set by run_task around a worker invocation: run_bounded passes every output line to it as it arrives
 # (#288 live events). A context variable, so injected runners keep their signatures.
@@ -51,6 +53,19 @@ def failure_reason(stderr, stdout='', limit=300):
     return None
 
 
+def grok_build_error(stdout, private_terms=()):
+    """Last top-level Grok error; failed tool calls can be recovered within the same run."""
+    fatal_lines = []
+    for line in (stdout or '').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get('type') == 'error':
+            fatal_lines.append(line)
+    return worker_events.last_error('grok-build', '\n'.join(fatal_lines), private_terms)
+
+
 def stderr_tail(stderr, stdout='', limit=2000):
     """Redacted last `limit` chars of a failed worker's stderr (stdout tail when stderr is empty), or None.
 
@@ -61,8 +76,41 @@ def stderr_tail(stderr, stdout='', limit=2000):
     return None
 
 
+def is_aider_ollama(worker):
+    return isinstance(worker, str) and worker.startswith('aider-ollama')
+
+
+# Issue #14 root cause: aider-ollama's exit 1 was neither a missing model nor bad flags. aider's repo
+# map ranks files with networkx pagerank, which imports scipy.sparse; on macOS 27 scipy 1.15.3 fails to
+# dlopen _spropack, so every run died before talking to Ollama. The router turns the repo map off for
+# aider-ollama (a local mechanical/draft worker) unless the command sets --map-tokens itself.
+AIDER_CAUSES = (
+    ('scipy_import_crash', re.compile(r'(?is)\b(ImportError|ModuleNotFoundError|OSError)\b[^\n]*\bscipy\b')),
+    ('model_not_present', re.compile(r'(?i)(model [\'"]?[\w.:/-]+[\'"]? not found|try pulling it first|'
+                                     r'pull model manifest|OllamaException[^\n]*not found)')),
+    ('aider_arguments', re.compile(r'(?i)(aider: error:|unrecognized arguments:|expected one argument)')),
+)
+
+
+def failure_cause(worker, stderr, stdout=''):
+    """Named root cause of a failed aider-ollama run, or None when unknown or another worker."""
+    if not is_aider_ollama(worker):
+        return None
+    text = f'{stderr or ""}\n{stdout or ""}'
+    return next((name for name, pattern in AIDER_CAUSES if pattern.search(text)), None)
+
+
+def aider_safe_template(worker, template):
+    """aider-ollama argv with the repo map off (--map-tokens 0) unless the command already sets it."""
+    if not is_aider_ollama(worker) or not template or Path(str(template[0])).name != 'aider':
+        return template
+    if any(arg == '--map-tokens' or str(arg).startswith('--map-tokens=') for arg in template):
+        return template
+    return [template[0], '--map-tokens', '0', *template[1:]]
+
+
 def failure_fields(attempts):
-    """failure_reason/stderr_tail/error of the last failed attempt that recorded a cause, or {}."""
+    """failure_reason/stderr_tail/error (and failure_cause when named) of the last failed attempt, or {}."""
     for record in reversed(attempts or []):
         if record.get('ok') or not (record.get('failure_reason') or record.get('stderr_tail')):
             continue
@@ -70,8 +118,11 @@ def failure_fields(attempts):
         tail = record.get('stderr_tail')
         error = reason or tail.strip().splitlines()[-1]
         worker = record.get('worker')
-        return {'failure_reason': reason, 'stderr_tail': tail,
-                'error': f'{worker}: {error}' if worker else error}
+        fields = {'failure_reason': reason, 'stderr_tail': tail,
+                  'error': f'{worker}: {error}' if worker else error}
+        if record.get('failure_cause'):
+            fields['failure_cause'] = record['failure_cause']
+        return fields
     return {}
 
 def coding_workers(policy):
@@ -238,7 +289,7 @@ def handoff_restore(cwd, snapshot):
 def build_argv(policy, worker, cwd, prompt_file=None, prompt=None, repo=None, env=None, size='full',
                claude_version=None, warnings=None):
     """Expand a linted template; task text enters argv only for explicit arg delivery."""
-    template = list(policy['run_task']['commands'][worker])
+    template = aider_safe_template(worker, list(policy['run_task']['commands'][worker]))
     if worker == 'claude':
         if policy['run_task'].get('claude_guard_mod'):
             from . import claude_guard
@@ -624,7 +675,8 @@ def run_task(*args, **kwargs):
 def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, select=None,
               runner=run_bounded, draft=developer_draft, policy=None, output_root=None,
               extra_prompt=None, stamp=None, meter=None, stackwich_cycle=1, _claude_pinned=False,
-              exclude=(), tried=(), _slots=None, handoff=None, task_class=None, role=None):
+              exclude=(), tried=(), _slots=None, handoff=None, task_class=None, role=None,
+              sign_in_check=None):
     """exclude: workers that already failed in this job (never re-run); tried: workers this job has
     already used, counted against MAX_WORKERS. handoff(record, next_worker) runs before every
     failover hop and returns the handoff text the next worker gets in its prompt.
@@ -694,6 +746,26 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         order, summary['reason'] = [worker], 'forced'
     else:
         order, summary['reason'] = hops, selection.get('reason')
+    already_checked = {}
+    def _sign_in_ok(name):
+        from . import preflight
+        if name in already_checked:
+            return already_checked[name]
+        result = (sign_in_check or preflight.check_worker)(policy, name)
+        if result is None or result.get('ok', True):
+            already_checked[name] = True
+            return True
+        summary.setdefault('skip_reasons', {})[name] = result.get('reason') or 'sign_in_failed'
+        message = result.get('message') or f'{name} sign-in check failed'
+        if message not in summary['warnings']:
+            summary['warnings'].append(message)
+        already_checked[name] = False
+        return False
+    if worker is not None:
+        if not _sign_in_ok(worker):
+            raise Refused(summary['warnings'][-1] if summary['warnings'] else f'{worker} sign-in check failed')
+    else:
+        order = [name for name in order if _sign_in_ok(name)]
     if not order and worker is None and (task_class is not None or role is not None) and LAST_RESORT in selection.get('eligible', []):
         return orchestrator_handoff(policy, summary, task_path, 'no_eligible_worker', selection)
     if not order:
@@ -738,6 +810,8 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         if state == 'local_busy':
             summary['warnings'].append(f'{name} skipped: local_busy (another local model job is running)')
             summary.setdefault('skip_reasons', {})[name] = 'local_busy'
+            continue
+        if not _sign_in_ok(name):
             continue
         # A failover from a Stackwich-required attempt keeps the requirement: only a Stackwich-capable worker.
         if (summary['attempts'] and summary['attempts'][-1]['stackwich']['status'] == 'required' and
@@ -852,18 +926,36 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                     if name != 'claude':
                         break
                     final = claude_handoff.inspect(result['stdout'], result['stderr'], result['returncode'])
+                    # Router decisions for this call, saved in the run log next to its output.
+                    call_notes = logs[-1]['router_notes'] = []
+                    if final['open_items']:
+                        # Stays on this attempt when a later continuation closes the list.
+                        record['checklist_open'] = True
+                        marker = f'{name}: checklist_open'
+                        call_notes.append(marker)
+                        if marker not in summary['warnings']:
+                            summary['warnings'].append(marker)
                     # A configured failure signal ends the attempt here; a continuation must not hide it.
                     fail_regex = policy['run_task'].get('success', {}).get(name, {}).get('fail_regex')
+                    limit = claude_handoff.continuation_limit(policy['run_task'])
+                    # Name a repair only when this call's note fails validation for Switch reason.
+                    repair = handoff_note.note_missing_switch_reason(handoff_note.peek_worker_note(cwd))
                     if (result['timed_out'] or result['returncode'] != 0 or final['failure'] or
                             (fail_regex and re.search(fail_regex, result['stdout'] + result['stderr'])) or
                             not final['open_items'] or elapsed >= timeout or
-                            continuation >= claude_handoff.continuation_limit(policy['run_task'])):
+                            continuation >= limit):
                         break
                     continuation += 1
+                    detail = f'{name}: continuing ({continuation} of {limit})'
+                    if repair:
+                        detail += '; repair missing ## Switch reason'
+                    call_notes.append(detail)
+                    summary['warnings'].append(detail)
                     invocation_prompt = claude_handoff.build_prompt(
                         task, chosen_effort, timeout, elapsed=round(elapsed, 1),
                         prefix=policy['run_task']['prompt_prefix'], extra=hop_extra,
-                        tail=claude_tail, open_items=final['open_items'])
+                        tail=claude_tail, open_items=final['open_items'],
+                        repair_switch_reason=repair)
                 if prompt_error is None:
                     if name == 'claude':
                         record['continuations'] = continuation
@@ -895,9 +987,11 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                 break
             record['prompt_delivery'] = mode
             path.write_text(security.redact_lines('\n'.join(
-                '$ exit=%s timed_out=%s elapsed=%ss\n--- stdout\n%s\n--- stderr\n%s\n' % (
+                '$ exit=%s timed_out=%s elapsed=%ss\n--- stdout\n%s\n--- stderr\n%s\n%s' % (
                     item['returncode'], item['timed_out'], item['elapsed_seconds'],
-                    item['stdout'], item['stderr']) for item in logs)))
+                    item['stdout'], item['stderr'],
+                    '--- router\n%s\n' % '\n'.join(item['router_notes']) if item.get('router_notes') else '')
+                for item in logs)))
             # A timeout is not a quota error even if the transcript happens to contain quota words.
             quota = (bool(quota_error.search(result['stderr'] + result['stdout'][-4000:])) and
                      result['returncode'] != 0 and not result['timed_out'])
@@ -911,12 +1005,17 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
                           quota_error=quota, elapsed_seconds=result['elapsed_seconds'],
                           stalled=result.get('stalled', False))
             if not record['ok']:
-                # codex --json reports errors as JSONL events on stdout, not as stderr lines.
+                # Structured worker errors arrive on stdout. Grok tool failures are recoverable.
                 reason = ((worker_events.last_error(name, result.get('stdout', ''), private_terms(policy))
                            if name == 'codex' else None) or
-                          failure_reason(result.get('stderr', ''), result.get('stdout', '')))
-                if reason:
-                    record['failure_reason'] = reason
+                          (grok_build_error(result.get('stdout', ''), private_terms(policy))
+                           if name == 'grok-build' else None) or
+                          failure_reason(result.get('stderr', ''), result.get('stdout', '')) or
+                          'no output captured')
+                record.update(failure_reason=reason, error=reason)
+                cause = failure_cause(name, result.get('stderr', ''), result.get('stdout', ''))
+                if cause:
+                    record['failure_cause'] = cause
                 tail = stderr_tail(result.get('stderr', ''), result.get('stdout', ''))
                 if tail:
                     record['stderr_tail'] = tail
@@ -959,6 +1058,17 @@ def _run_task(task_file, cwd, size='full', worker=None, allow_dirty=False, selec
         summary['ok'] = False
         summary['warnings'].append('leak check %s: %d finding(s); nothing was deleted, review before sharing'
                                    % (summary['leak_check']['status'], len(summary['leak_check']['findings'])))
+    if (summary.get('stackwich') or {}).get('status') == 'required':
+        # The worker writes optional memory_proposals into its structured report.
+        # Read after the leak scan, and validate before whole-result redaction can
+        # turn secret-shaped text into an apparently acceptable suggestion.
+        try:
+            report, _ = stackwich.load(cwd)
+        except (OSError, ValueError, RecursionError):
+            pass  # The job's existing report gate owns missing/invalid evidence.
+        else:
+            summary['memory_proposals'] = structured_outputs.memory_proposals(
+                report.get('memory_proposals', []), summary['warnings'])
     summary['blocked_worker_attempts'] = security.count_lines(block_log) - blocks_before
     if summary['blocked_worker_attempts']:
         summary['warnings'].append('a worker tried to start a denylisted CLI; the shim refused it')
@@ -1027,8 +1137,13 @@ def check_success(policy, worker, result, changed):
     return None
 
 
-def worker_environment(policy, worker=None):
-    """(env, block_log): PATH shims for every `never` CLI, configured env prefixes stripped."""
+def worker_environment(policy, worker=None, token_reader=None):
+    """(env, block_log): PATH shims for every `never` CLI, configured env prefixes stripped.
+
+    For Claude, a keychain item `claude-code-oauth-token` is injected into the child env as
+    CLAUDE_CODE_OAUTH_TOKEN after prefix stripping. It is never logged, never placed on argv,
+    and never written to disk. Missing item: leave env unchanged (normal /login).
+    """
     block_log = _router_path(policy, 'block_log', 'logs/blocked-workers.log')
     shim_dir = security.ensure_block_shims(_router_path(policy, 'shim_dir', 'state/shims'), block_log,
                                            policy.get('never') or [])
@@ -1043,4 +1158,7 @@ def worker_environment(policy, worker=None):
         base = {k: v for k, v in base.items() if any(fnmatch.fnmatchcase(k, p) for p in patterns)}
     base.update(opts.get('set', {}))
     env = security.worker_env(shim_dir, base=base, strip_prefixes=prefixes)
+    if worker == 'claude':
+        from . import preflight
+        env = preflight.apply_claude_oauth_token(env, reader=token_reader)
     return env, block_log

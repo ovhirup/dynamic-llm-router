@@ -55,7 +55,7 @@ Alerts: one message when any worker crosses 75% weekly, when a worker becomes `u
 
 ## 6. Claude account safety
 
-The personal Claude Pro account is allowed; the employer account is never used. Before every Claude job, the router checks the signed-in account (`claude` auth status / account email) against an allow-list held outside the repo. A mismatch or unreadable result marks Claude ineligible for that job and logs why. The check runs every job; it is never cached across sessions.
+The personal Claude Pro account is allowed; the employer account is never used. Before every Claude job, the router checks the signed-in account (`claude` auth status / account email) against an allow-list held outside the repo. A mismatch or unreadable result marks Claude ineligible for that job and logs why. The check runs every job; it is never cached across sessions. `llm-router preflight` also does a live sign-in check and fails when Claude's login ends within 48 hours; `run-job` skips a worker that fails that check. See [docs/workers.md](workers.md#2-claude-account-safety-rule-and-sign-in-preflight).
 
 ## 7. Local models (M4, 16 GB)
 

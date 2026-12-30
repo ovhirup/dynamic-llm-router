@@ -5,13 +5,30 @@ versions follow [SemVer](https://semver.org/) (0.x: minor versions may break con
 
 ## [Unreleased]
 
+- Honour a `--role` pin in `units run`, including units that already have a role in the file (#333, related: #135), with visible override reporting and `units create --role` support (#336).
+- Refresh quota meters during `run-job` (not during batch or eval) so mid-run handoff can see a fresher reading (#334, related: #324), with a bounded refresh-thread join (#338).
+- Stop `run-job` meta-review from false-rejecting Cursor (and other reviewed-worker) review-artifact commits (#335), with the exemption checked against committed paths (#337).
+- Accept a same-day Cursor meter reset after midnight (#332).
+- Add token burn-down (`llm-router usage` / `burn-down`) and a proactive mid-run switch before exhaustion (#329, related: #128, #9, #120). Refill-window preference is shipped (#342); remaining acceptance gaps are in `docs/burn-down-gaps-128.md`.
+- Treat stale meters as ineligible for routing instead of trusting them (#328, #324).
+- Use raw Git diffs in batch verifier prompts (#316).
+- Isolate leak-scan Git calls and handle staged binary files in `llm-router check` (#317, related: #294, #314).
+- Show the waiting-approval label at narrow `llm-router watch` widths (#319).
+- Land role-routing slices and a U6 diff-suppression fix (#326, related: #135, #305).
+
+- Add `llm-router preflight` (#330): a live sign-in check for each worker, including Claude's
+  personal-account check and a 48-hour warning from `claude auth status --text`. `run-job` /
+  `run-task` skip a worker that fails. When the macOS keychain item `claude-code-oauth-token`
+  exists, the Claude subprocess gets `CLAUDE_CODE_OAUTH_TOKEN` in its environment only; the
+  value is never logged, never on argv, and never written to disk. Related: #22.
+
 - Live feed small items (Related: #296): `pr_gate` reads of the gate and approvals files are size-capped and refuse symlinks, FIFOs and directories (treated as absent); the feed never follows a symlinked output directory or parent; private terms match through fullwidth forms and common Cyrillic/Greek look-alikes.
 - JobGit: router-side publish fsck, bounded stderr drain in streaming git I/O, and per-file byte caps only on paths changed from base (Related: #303).
 - Draft the demo rehearsal: a public sample repository, the command sequence, and an offline end-to-end test. The recording itself is still to be made.
 - Leak scans pass `--no-textconv` on the `git diff` and `git log -p` output they read, so a global textconv driver cannot hide committed bytes (#294).
 - `llm-router check` still blocks a deletion whose path contains a private term (#287). The name remains in the diff and in history, and the finding masks it.
 - `llm-router check` path-scans empty files inside a populated submodule (#287), committed, staged, or untracked. The reported path masks the private term.
-- `llm-router check` no longer refuses the whole run when a branch removes a submodule that is not checked out (#281). A submodule still recorded at HEAD and not initialized still refuses, before tests or review, as does a populated submodule whose leak scan errors. Re-adding a different repository at the same path refuses when the base commit is not in that repository. Each submodule leak is reported once, under the submodule path, and that location masks private terms. Submodule roots are computed once per check.
+- `llm-router check` no longer refuses the whole run when a branch removes a submodule that is not checked out (#281). A submodule still recorded at HEAD and not initialized still refuses, before tests or review, as does a populated submodule whose leak scan errors. Re-adding a different repository at the same path refuses when the base commit is not in that repository. If the re-added repository's history contains the recorded base commit, the check scans it like the recorded submodule without refusing for a missing base commit. Each submodule leak is reported once, under the submodule path, and that location masks private terms. Submodule roots are computed once per check.
 - Leak-scan finding locations mask private terms in the file name (#281).
 - Add `JobGit`, a router-owned bare repository that snapshots a job directory as plain bytes and publishes one new branch (#213).
 - Refuse to write worker and review prompt files through a symlink or hard link (Related: #298).

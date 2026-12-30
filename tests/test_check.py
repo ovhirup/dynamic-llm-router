@@ -1,4 +1,5 @@
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -14,11 +15,33 @@ from llm_router import cli, handoff, job_dispatch, security, selection, task_dis
 from test_task_dispatch import repo
 
 
+def _load_test_bootstrap():
+    """Load the shared Git scrub even when discovery does not import tests as a package."""
+    name = 'dlr_tests_bootstrap'
+    loaded = sys.modules.get(name)
+    if loaded is not None:
+        return loaded
+    path = Path(__file__).resolve().parent / '__init__.py'
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def scrub_git_env():
+    _load_test_bootstrap().scrub_inherited_git_env()
+
+
+scrub_git_env()
+
+
 PLANTED_VALUE = 'sk-proj-' + 'A1b2C3d4E5f6G7h8I9j0K1l2'
 
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
+        scrub_git_env()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -156,6 +179,47 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(result['leak_check']['status'], 'blocked')
         self.assertIn('README.md', stdout)
         self.assertNotIn(PLANTED_VALUE, stdout)
+
+    def test_staged_symlink_to_outside_private_content_keeps_copy_refusal(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text(TERM + '\n')
+        (self.target / 'link.txt').symlink_to(outside)
+        self.git(self.target, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self.commit(self.target)
+                result, stdout = self.check_json(2)
+                self.assertEqual(result['refused'],
+                                 'checkout symlink points outside the disposable copy')
+                self.assertIsNone(result['leak_check'])
+                self.assertNotIn(TERM, stdout)
+
+    def test_staged_symlink_does_not_scan_existing_inside_private_content(self):
+        (self.target / 'existing.txt').write_text(TERM + '\n')
+        self.commit(self.target)
+        base = self.git(self.target, 'rev-parse', 'HEAD').strip()
+        (self.target / 'link.txt').symlink_to('existing.txt')
+        self.git(self.target, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self.commit(self.target)
+                result, stdout = self.check_json(0, '--base', base)
+                self.assertEqual(result['leak_check'], {'status': 'clean', 'findings': []})
+                self.assertNotIn(TERM, stdout)
+
+    def test_regular_staged_worktree_private_content_still_blocks(self):
+        path = self.target / 'regular.txt'
+        path.write_text('clean index content\n')
+        self.git(self.target, 'add', 'regular.txt')
+        path.write_text(TERM + '\n')
+        result, stdout = self.check_json(1)
+        self.assertEqual(result['leak_check'], {
+            'status': 'blocked',
+            'findings': [{'file': 'regular.txt:1', 'kind': 'private_term'}],
+        })
+        self.assertNotIn(TERM, stdout)
 
     def test_working_key_in_staged_path_is_scanned_even_if_now_ignored(self):
         path = self.target / 'added.txt'
@@ -419,6 +483,40 @@ class CheckTests(unittest.TestCase):
             (self.target / 'DONE_CHECK.md').write_text('Every branch is checked.\n')
             self.check_json(2, '--review')
         reviewer.assert_not_called()
+
+    def test_review_refusal_names_git_location_and_config_variables_without_values(self):
+        numbered = 'GIT_CONFIG_' + 'KEY_0'
+        unpaired = 'GIT_CONFIG_' + 'KEY_7'
+        missing_global = str(self.root / 'missing-global-config')
+        with mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': missing_global}):
+            plain, plain_out = self.check_json(0)
+        self.assertNotIn('refused', plain)
+        self.assertNotIn(missing_global, plain_out)
+        with mock.patch.dict(os.environ, {'GIT_CONFIG_COUNT': 'not-a-count'}):
+            self.check_json(0)
+        cases = [
+            {'GIT_DIR': str(self.root / 'missing-repository')},
+            {'GIT_WORK_TREE': str(self.root / 'missing-worktree'), 'GIT_INDEX_FILE': 'missing-index'},
+            {'GIT_CONFIG_COUNT': 'not-a-count', numbered: 'fixture.reviewDiagnostic',
+             'GIT_CONFIG_VALUE_0': 'synthetic-config-value'},
+            {'GIT_CONFIG_GLOBAL': missing_global},
+            {unpaired: 'fixture.unpaired', 'GIT_CONFIG_VALUE_7': 'unpaired-value'},
+        ]
+        for variables in cases:
+            with self.subTest(names=tuple(sorted(variables))), mock.patch.dict(os.environ, variables):
+                result, stdout = self.check_json(2, '--review')
+                self.assertIn('GIT_CONFIG_* overrides', result['refused'])
+                listed = result['refused'].rsplit('): ', 1)[-1].split(', ')
+                self.assertEqual(listed, sorted(variables))
+                for value in variables.values():
+                    self.assertNotIn(value, stdout)
+                    self.assertNotIn(value, result['refused'])
+                code, human, stderr = self.invoke('--review')
+                self.assertEqual(code, 2, (human, stderr))
+                self.assertEqual(human.splitlines()[0].rsplit('): ', 1)[-1].split(', '), sorted(variables))
+                for value in variables.values():
+                    self.assertNotIn(value, human)
+                    self.assertNotIn(value, stderr)
 
     def test_review_uses_existing_verdict_and_an_isolated_checkout(self):
         (self.target / 'DONE_CHECK.md').write_text('Every branch is checked.\n')

@@ -19,6 +19,7 @@ from llm_router.observers import codex, common, cursor, grok_build
 HERE = Path(__file__).resolve().parent
 GROK_FIXTURE = (HERE / 'fixtures/grok_usage_screen_66.bin').read_bytes()
 CURSOR_FIXTURE = (HERE / 'fixtures/cursor_usage_screen_100.bin').read_bytes()
+CURSOR_PRO_PLUS_FIXTURE = (HERE / 'fixtures/cursor_usage_screen_pro_plus_dec1.txt').read_bytes()
 KOLKATA = ZoneInfo('Asia/Kolkata')
 GROK_NOW = datetime(2026, 10, 17, 6, 35, tzinfo=timezone.utc)
 CURSOR_NOW = datetime(2026, 10, 17, 7, 40, tzinfo=timezone.utc)
@@ -105,8 +106,67 @@ class CursorTests(unittest.TestCase):
         result = cursor.parse_screen(CURSOR_FIXTURE, CURSOR_NOW, 3960, KOLKATA)
         self.assertEqual(sorted(result['windows']), ['api', 'auto', 'included'])
         self.assertEqual({w['percent_used'] for w in result['windows'].values()}, {100})
-        self.assertEqual(result['windows']['included']['reset_at'], '2026-11-02T18:30:00Z')
+        self.assertEqual(result['windows']['included']['reset_at'], '2026-11-03T18:29:59Z')
         self.assertNotIn('dashboard', json.dumps(result))
+
+    def test_pro_plus_reset_today_after_local_midnight(self):
+        now = datetime(2026, 12, 1, 11, 45, tzinfo=KOLKATA)
+        for observed_at in (now, now.astimezone(timezone.utc)):
+            with self.subTest(timezone=observed_at.tzinfo):
+                result = cursor.parse_screen(CURSOR_PRO_PLUS_FIXTURE, observed_at, 3960, KOLKATA)
+                self.assertIsNotNone(result)
+                self.assertEqual(result['source_worker'], 'cursor')
+                self.assertEqual(result['required_windows'], ['included', 'auto', 'api'])
+                self.assertEqual({name: window['percent_used'] for name, window in result['windows'].items()},
+                                 {'included': 49, 'auto': 48, 'api': 61})
+                for window in result['windows'].values():
+                    self.assertEqual(window['observed_at'], '2026-12-01T06:15:00Z')
+                    self.assertEqual(window['reset_at'], '2026-12-01T18:29:59Z')
+                    self.assertEqual(window['expires_at'], '2026-12-01T07:21:00Z')
+
+    def test_reset_grace_is_bounded_to_24_hours(self):
+        for now in (datetime(2026, 12, 2, 11, 45, tzinfo=KOLKATA),
+                    datetime(2026, 12, 2, 23, 59, 59, tzinfo=KOLKATA)):
+            with self.subTest(now=now):
+                result = cursor.parse_screen(CURSOR_PRO_PLUS_FIXTURE, now, 3960, KOLKATA)
+                self.assertIsNotNone(result)
+                self.assertEqual(result['windows']['included']['reset_at'], '2026-12-01T18:29:59Z')
+        self.assertIsNone(cursor.parse_screen(CURSOR_PRO_PLUS_FIXTURE,
+                                            datetime(2026, 12, 3, tzinfo=KOLKATA), 3960, KOLKATA))
+
+    def test_reset_grace_across_year_boundary(self):
+        raw = CURSOR_PRO_PLUS_FIXTURE.replace(b'Resets Dec 1', b'Resets Dec 31')
+        result = cursor.parse_screen(raw, datetime(2027, 1, 1, 11, 45, tzinfo=KOLKATA), 3960, KOLKATA)
+        self.assertIsNotNone(result)
+        self.assertEqual(result['windows']['included']['reset_at'], '2026-12-31T18:29:59Z')
+
+    def test_old_reset_is_rejected(self):
+        raw = CURSOR_PRO_PLUS_FIXTURE.replace(b'Resets Dec 1', b'Resets Nov 29')
+        self.assertIsNone(cursor.parse_screen(raw, datetime(2026, 12, 1, 11, 45, tzinfo=KOLKATA), 3960, KOLKATA))
+
+    def test_reset_upper_bound_remains_32_days(self):
+        raw = CURSOR_PRO_PLUS_FIXTURE.replace(b'Resets Dec 1', b'Resets Nov 2')
+        boundary = datetime(2026, 10, 1, 23, 59, 59, tzinfo=KOLKATA)
+        result = cursor.parse_screen(raw, boundary, 3960, KOLKATA)
+        self.assertIsNotNone(result)
+        self.assertEqual(result['windows']['included']['reset_at'], '2026-11-02T18:29:59Z')
+        self.assertIsNone(cursor.parse_screen(raw, boundary - timedelta(seconds=1), 3960, KOLKATA))
+
+    def test_observe_reports_reset_outside_window(self):
+        now = datetime(2026, 12, 1, 11, 45, tzinfo=KOLKATA)
+        for raw, observed_at in ((CURSOR_FIXTURE.replace(b'Resets Nov 3', b'Resets Nov 30'), CURSOR_NOW),
+                                 (CURSOR_PRO_PLUS_FIXTURE.replace(b'Resets Dec 1', b'Resets Nov 29'), now)):
+            with self.subTest(now=observed_at):
+                result = cursor.observe(policy(), now=observed_at, capture=lambda s: raw,
+                                        version=lambda: '2026.10.16-e3cb207')
+                self.assertEqual(result, common.unknown('parse_failed:reset_not_in_window',
+                                                        cli_version='2026.10.16-e3cb207'))
+
+    def test_observe_reset_today_is_ok(self):
+        result = cursor.observe(policy(), now=datetime(2026, 12, 1, 11, 45, tzinfo=KOLKATA),
+                                capture=lambda s: CURSOR_PRO_PLUS_FIXTURE, version=lambda: '2026.10.16-e3cb207')
+        self.assertEqual((result['status'], result['reason']), ('ok', None))
+        self.assertEqual(result['evidence']['windows']['included']['reset_at'], '2026-12-01T18:29:59Z')
 
     def test_mismatch_and_observe_unknown(self):
         for old, new in ((b'Resets Nov 3', b'Resets Nov 30'), (b'Monthly plan', b'Weekly plan')):

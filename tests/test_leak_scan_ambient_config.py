@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from datetime import datetime
@@ -27,14 +28,17 @@ GATE_NOW = datetime(2026, 10, 17, 18, 0, tzinfo=ZoneInfo('Asia/Kolkata'))
 
 
 class AmbientDriverTests(unittest.TestCase):
+    _AMBIENT_GIT_ENV = ('GIT_CONFIG_GLOBAL', 'GIT_ALLOW_PROTOCOL')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.marker = self.root / 'marker'
         self.config_path = self.root / 'global.gitconfig'
-        self._saved_global = os.environ.get('GIT_CONFIG_GLOBAL')
-        self._saved_protocol = os.environ.get('GIT_ALLOW_PROTOCOL')
+        self._saved_git = {key: os.environ[key] for key in os.environ if key.startswith('GIT_')}
+        for key in list(self._saved_git):
+            os.environ.pop(key, None)
         os.environ['GIT_CONFIG_GLOBAL'] = str(self.config_path)
         os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
         self.addCleanup(self._restore_env)
@@ -54,17 +58,23 @@ class AmbientDriverTests(unittest.TestCase):
         self.settings = {'test_cmd': 'true', 'allow_no_tests': True}
 
     def _restore_env(self):
-        if self._saved_global is None:
-            os.environ.pop('GIT_CONFIG_GLOBAL', None)
-        else:
-            os.environ['GIT_CONFIG_GLOBAL'] = self._saved_global
-        if self._saved_protocol is None:
-            os.environ.pop('GIT_ALLOW_PROTOCOL', None)
-        else:
-            os.environ['GIT_ALLOW_PROTOCOL'] = self._saved_protocol
+        for key in list(os.environ):
+            if key.startswith('GIT_'):
+                os.environ.pop(key, None)
+        os.environ.update(self._saved_git)
+
+    def _ambient_git_env(self):
+        """Ambient drivers use GIT_CONFIG_GLOBAL only; numbered GIT_CONFIG_* overrides win otherwise."""
+        allowed = self._AMBIENT_GIT_ENV
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith('GIT_') or key in allowed}
+        env['GIT_CONFIG_GLOBAL'] = str(self.config_path)
+        env['GIT_ALLOW_PROTOCOL'] = 'file'
+        return env
 
     def git(self, cwd, *args):
-        done = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True)
+        done = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True, text=True,
+                              env=self._ambient_git_env())
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
@@ -153,9 +163,22 @@ class AmbientDriverTests(unittest.TestCase):
         self._clear_marker()
 
     def _added_blob(self, cwd=None):
-        """Bytes `git add` would commit, which is when a clean filter runs."""
+        """Bytes a hashing add would commit, which is when a clean filter runs.
+
+        Plain ``git add`` leaves a tracked blob untouched when the index stat
+        matches and is not racy, so the clean filter never sees the bytes.
+        Renormalize forces that hash. It implies an update-only add and would
+        skip a path that is not tracked yet.
+        """
         cwd = self.repo if cwd is None else cwd
-        self.git(cwd, 'add', '--', 'secret.txt')
+        listed = subprocess.run(
+            ['git', '-C', str(cwd), 'ls-files', '--', 'secret.txt'],
+            capture_output=True, text=True, env=self._ambient_git_env())
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        if listed.stdout.strip():
+            self.git(cwd, 'add', '--renormalize', '--', 'secret.txt')
+        else:
+            self.git(cwd, 'add', '--', 'secret.txt')
         return self.git(cwd, 'cat-file', 'blob', ':secret.txt')
 
     def check_json(self, repo=None, base=None):
@@ -199,6 +222,38 @@ class AmbientDriverTests(unittest.TestCase):
         self._expect_leak_blocked(
             security.leak_check(self.repo, self.base, [], [TERM], cached=True))
 
+    def test_cached_leak_check_skips_outside_symlink_target(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text(TERM + '\n')
+        (self.repo / 'link.txt').symlink_to(outside)
+        self.git(self.repo, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self._commit(self.repo)
+                result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+                self.assertEqual(result, {'status': 'clean', 'findings': []})
+
+    def test_cached_leak_check_still_scans_regular_staged_worktree_file(self):
+        path = self.repo / 'regular.txt'
+        path.write_text('clean index content\n')
+        self.git(self.repo, 'add', 'regular.txt')
+        path.write_text(TERM + '\n')
+        result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['findings'], [
+            {'file': 'regular.txt:1', 'kind': 'private_term', 'match': security.mask(TERM)},
+        ])
+
+    def test_cached_leak_check_still_scans_symlink_text_in_diff(self):
+        (self.repo / 'link.txt').symlink_to(f'{TERM}.txt')
+        self.git(self.repo, 'add', 'link.txt')
+        result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['findings'], [
+            {'file': 'link.txt:1', 'kind': 'private_term', 'match': security.mask(TERM)},
+        ])
+
     def test_textconv_working_tree_leak_check(self):
         self._plant_textconv('working')
         self._expect_leak_blocked(security.leak_check(self.repo, self.base, [], [TERM]))
@@ -240,7 +295,7 @@ class AmbientDriverTests(unittest.TestCase):
 
     def test_textconv_review_diff_keeps_raw_bytes(self):
         self._plant_textconv('committed')
-        patch = check_mod._diff(self.repo, self.base, os.environ.copy())
+        patch = check_mod._diff(self.repo, self.base, self._ambient_git_env())
         self.assertIn(TERM, patch)
         self.assertNotIn('harmless', patch)
         self.assertFalse(self.marker.exists())
@@ -296,12 +351,49 @@ class AmbientDriverTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertNotIn(TERM, self._added_blob())
 
+    def test_numbered_git_config_override_does_not_replace_global_clean_filter(self):
+        """A numbered Git config pair wins inside Git and would replace the clean command.
+
+        The harness must not pass that pair through, or the staged blob keeps the term.
+        """
+        slot = '0'
+        os.environ['GIT_CONFIG_COUNT'] = '1'
+        os.environ['GIT_CONFIG_' + 'KEY_' + slot] = 'filter.hide.clean'
+        os.environ['GIT_CONFIG_' + 'VALUE_' + slot] = '/bin/cat'
+        self._install_clean()
+        (self.repo / '.gitattributes').write_text('*.txt filter=hide\n')
+        (self.repo / 'secret.txt').write_text(TERM + '\n')
+        self.assertNotIn(TERM, self._added_blob())
+
+    def test_settled_index_stat_clean_filter_still_rewrites_blob(self):
+        """A matching, non-racy index stat makes plain git add skip the clean filter.
+
+        Backdating the worktree file settles the stat the way a non-racy index
+        entry does on its own. The hashing add must still drop the term.
+        """
+        secret = self.repo / 'secret.txt'
+        secret.write_text(TERM + '\n')
+        settled = time.time() - 30
+        os.utime(secret, (settled, settled))
+        self.git(self.repo, 'add', '--', 'secret.txt')
+        self.git(self.repo, 'commit', '-qm', 'fixture')
+        self._install_clean()
+        (self.repo / '.gitattributes').write_text('*.txt filter=hide\n')
+        self.git(self.repo, 'add', '--', '.gitattributes')
+        self.git(self.repo, 'commit', '-qm', 'attrs')
+        self._clear_marker()
+        self.git(self.repo, 'add', '--', 'secret.txt')
+        self.assertFalse(self.marker.exists())
+        self.assertIn(TERM, self.git(self.repo, 'cat-file', 'blob', ':secret.txt'))
+        self.assertNotIn(TERM, self._added_blob())
+        self.assertTrue(self.marker.exists())
+
     def test_clean_filter_retroactive_uncached_diff_reads_raw_worktree(self):
         """A blob committed before the clean filter applied still holds the term.
 
         Isolated leak-scan git ignores ambient filter drivers, so the uncached diff
-        shows worktree bytes. `git diff --cached`, `llm-router check`, and `git add`
-        still use the stored blob until renormalized.
+        shows worktree bytes. `git diff --cached` and `llm-router check` still read
+        that stored blob. A later hashing add renormalizes it through the clean filter.
         """
         (self.repo / 'secret.txt').write_text(TERM + '\n')
         self._commit(self.repo)
@@ -384,11 +476,11 @@ class AmbientDriverTests(unittest.TestCase):
 
     def test_textconv_changed_paths_does_not_run_driver(self):
         self._plant_textconv('committed')
-        names = security.changed_paths(self.repo, self.base, env=os.environ.copy())
+        names = security.changed_paths(self.repo, self.base, env=self._ambient_git_env())
         self.assertIn('secret.txt', names)
         self.assertFalse(self.marker.exists())
         self._clear_marker()
-        staged = security.changed_paths(self.repo, self.base, cached=True, env=os.environ.copy())
+        staged = security.changed_paths(self.repo, self.base, cached=True, env=self._ambient_git_env())
         self.assertIn('secret.txt', staged)
         self.assertFalse(self.marker.exists())
 
@@ -411,7 +503,7 @@ class AmbientDriverTests(unittest.TestCase):
         (sub / 'secret.txt').write_text(TERM + '\n')
         self._commit(sub)
         self._clear_marker()
-        patches = check_mod._submodule_patches(self.repo, 'vendor/lib', parent_base, os.environ.copy())
+        patches = check_mod._submodule_patches(self.repo, 'vendor/lib', parent_base, self._ambient_git_env())
         self.assertTrue(any(TERM in patch for patch in patches), patches)
         self.assertFalse(self.marker.exists())
 
@@ -424,7 +516,7 @@ class AmbientDriverTests(unittest.TestCase):
         self._commit(sub)
         self._clear_marker()
         review = check_mod._submodule_review_diff(
-            self.repo, 'vendor/lib', parent_base, os.environ.copy())
+            self.repo, 'vendor/lib', parent_base, self._ambient_git_env())
         self.assertIn(TERM, review)
         self.assertFalse(self.marker.exists())
 
@@ -436,7 +528,7 @@ class AmbientDriverTests(unittest.TestCase):
         (sub / 'notes.txt').write_text(TERM + '\n')
         self._commit(sub)
         self._clear_marker()
-        names = check_mod._submodule_path_names(sub, start, os.environ.copy())
+        names = check_mod._submodule_path_names(sub, start, self._ambient_git_env())
         self.assertIn('notes.txt', names)
         self.assertFalse(self.marker.exists())
 
@@ -454,6 +546,60 @@ class AmbientDriverTests(unittest.TestCase):
         self.assertNotIn(TERM, stdout)
         self.assertNotIn(TERM, json.dumps(result))
         self.assertFalse(self.marker.exists())
+
+    def _run_job_diff_probe(self, *, retry):
+        run, job = self.policy['run_task'], self.policy['run_job']
+        run.update(ledger=str(self.root / 'ledger.csv'), output_dir=str(self.root / 'worker-out'),
+                   block_log=str(self.root / 'block.log'), shim_dir=str(self.root / 'shims'))
+        job.update(worktree_root=str(self.root / 'wt'), lock_dir=str(self.root / 'locks'),
+                   jobs_dir=str(self.root / 'jobs'), repo_config=str(self.root / 'repos.json'),
+                   caffeinate=False)
+        self.policy['alerts'] = {'file': str(self.root / 'alerts.jsonl'), 'macos_notification': False}
+        for name in ('codex', 'grok-build', 'cursor'):
+            FakeWorkerHarness('fail').install(self.policy, name)
+        self._install_textconv()
+        # The term is benign here: allow the job to reach the diff consumer.
+        self.terms.write_text('')
+        task = self.root / 'task.md'
+        task.write_text('# Exercise the job diff\n')
+        code = ("open('.gitattributes','w').write('*.md diff=hide\\n'); "
+                f"open('README.md','w').write('{TERM}\\n'); "
+                f"import sys; sys.exit({1 if retry else 0})")
+        run['commands']['codex'] = [sys.executable, '-c', code, '-']
+        observed = []
+        real_git = job_dispatch._git
+
+        def git_at_site(worktree, *args, **kwargs):
+            # Select by revision arguments so removing the flag still exercises
+            # this consumer. Other Git sites may run textconv independently.
+            target = (args and args[0] == 'diff' and '--no-color' in args and
+                      (args[-1] == self.base if retry else args[-2] == self.base))
+            if target:
+                self._clear_marker()
+            result = real_git(worktree, *args, **kwargs)
+            if target:
+                observed.append((result.stdout, self.marker.exists()))
+            return result
+
+        select = lambda _chars, **_kw: {'eligible': ['codex'], 'meters': {'codex': 10}, 'reason': 'test'}
+        with mock.patch.object(job_dispatch, '_git', side_effect=git_at_site):
+            result = job_dispatch.run_job(self.repo, task, policy=self.policy,
+                                          test_cmd='true', select=select)
+        self.assertTrue(observed, 'the requested diff consumer never ran')
+        if retry:
+            self.assertIsNone(result['commit'])
+        else:
+            self.assertEqual(result['status'], 'committed', result)
+        for diff, driver_ran in observed:
+            self.assertIn('+' + TERM, diff)
+            self.assertNotIn('harmless', diff)
+            self.assertFalse(driver_ran, 'this diff consumer executed textconv')
+
+    def test_run_job_retry_diff_keeps_raw_bytes_without_textconv(self):
+        self._run_job_diff_probe(retry=True)
+
+    def test_run_job_summary_diff_keeps_raw_bytes_without_textconv(self):
+        self._run_job_diff_probe(retry=False)
 
     def _head(self):
         return self.git(self.repo, 'rev-parse', 'HEAD').strip()

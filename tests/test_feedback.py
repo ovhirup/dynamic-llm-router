@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import feedback, merge_queue as mq
 from test_job_dispatch import job_setup, job_teardown, job_select, job_worker, run_job_fixture
 from test_merge_queue import (

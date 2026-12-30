@@ -27,6 +27,12 @@ cd tests && python -m unittest discover -t . -s . -v
 
 The last line is the exact command CI runs. Activate the venv first so `python` is the one with the editable install. `pytest` is installed alongside because the gate tests import it; without it the full suite fails with "No module named pytest" (CI installs `. pytest` too).
 
+At this snapshot the macOS suite runs 1,534 tests in about 8 minutes and ends with plain `OK` and zero skipped. On Linux the same tree runs 1,533 tests, skips 1, and also takes about 8 minutes. The skipped test is the macOS-only `caffeinate` wrapper, and it is skipped on every platform other than macOS. That Linux skip is tracked separately and does not change the macOS gate.
+
+Collecting that suite imports `test_check`, which clears inherited `GIT_*` variables that select a repository or inject Git config, before any test body runs. Importing the `tests` package clears the same variables at import. A test may still set Git variables inside a case. A one-module run that never imports `test_check` or the `tests` package is not covered by that scrub.
+
+`llm-router check --review` refuses both kinds of override: repository-location variables such as `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`, and every `GIT_CONFIG_*` variable, including numbered keys and values that Git's own list omits. The refusal names the variables and does not include their values. A check without `--review` still strips only Git's repository-local names from the commands it runs, so `GIT_CONFIG_GLOBAL` alone does not refuse the command. Clear the named variables before requesting a review.
+
 No third-party runtime dependencies, please. Anything new should work with the Python 3.10 standard library.
 
 ## Ground rules

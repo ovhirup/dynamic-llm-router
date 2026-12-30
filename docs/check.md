@@ -26,6 +26,9 @@ recorded at HEAD and missing from the checkout refuses the check before tests
 or review. A populated submodule whose commit recorded at the base is not in
 that repository refuses the same way. Reported finding locations mask private
 terms, including a submodule path and a file name inside it.
+Re-adding a different repository at the same submodule path is accepted when
+its history contains the recorded base commit. The check refuses such a re-add
+only when that commit is missing from the repository.
 
 Tests and leak scanning are the default gates. DLR makes no model or network
 calls in this mode. Configured test commands run with their own normal
@@ -44,6 +47,64 @@ existing approve or reject verdict.
 
 Use `--json` to get a single result object on stdout. Leak findings identify
 their file and rule without including the matching value.
+
+When tests fail or time out, `tests.output_tail` contains the end of the test
+log's output, limited to the last 80 lines and 8,000 bytes. Credential-shaped
+values are redacted and configured private terms are masked. The same tail is
+shown in human-readable output on failure. Passing and absent tests do not add
+this field. The tail is read before the disposable check directory is removed.
+
+## Optional GitHub PR evidence artifact
+
+`llm_router.pr_artifacts.publish_pr_artifact` publishes a supplied job merge
+brief and check output tail as one Markdown artifact named `dlr-review-evidence`
+in a GitHub pull request's Artifacts tab. This helper is separate from DLR's
+local verdict-only review commits under `reviews/`. It leaves the existing
+merge brief in the PR body intact and never edits that body.
+
+Publishing is off by default and is never invoked automatically by `check` or
+`run-job`. An integration can explicitly request it after preparing its evidence:
+
+```python
+from llm_router.pr_artifacts import publish_pr_artifact
+
+publication = publish_pr_artifact(
+    github_repo="example/project",
+    pr_number=17,
+    head_sha=job["commit"],
+    merge_brief=merge_brief,
+    check_output_tail=check_output_tail,
+    enabled=True,
+)
+if not publication["ok"]:
+    print(publication["reason"])
+```
+
+Supply the full 40-character lowercase SHA of the commit the evidence describes.
+The helper reads the current PR head and refuses to upload if that SHA is
+missing, invalid, or different. The upload explicitly sets `commit_oid`; it
+never defaults to whichever commit happens to be current later. A concurrent
+head change can make evidence stale, but cannot associate it with a different
+commit. The response must confirm the supplied commit before publishing counts
+as successful. Repeated publishing updates the caller's artifact of the same name.
+
+The helper uses authenticated `gh api` and GitHub's public-preview
+[PR artifact REST API](https://docs.github.com/en/rest/pulls/artifacts), with
+API version `2026-03-10`. No `gh pr-artifact` extension is required. GitHub must
+make the preview available to the account, and authentication needs permission
+to write pull request artifacts. The preview API may change. Missing `gh`,
+authentication/permission errors, preview/API failures, invalid responses, and
+timeouts return `ok: false` with a clear reason; they do not raise into the job.
+Check the `ok` field, since the result object itself is always nonempty.
+
+The result statuses are `disabled`, `refused`, `error`, and `published`. Even
+`published` confirms only delivery of evidence: it never changes a job/check
+verdict or establishes that tests passed. A failure after sending an upload
+can leave its outcome unconfirmed; inspect GitHub before retrying.
+
+Inputs must already have project-specific private terms masked. The helper
+additionally redacts credential-shaped values from both evidence sections and
+API error details, and reads no local policy, job logs, meters, or caches.
 
 ## GitHub Actions
 

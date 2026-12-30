@@ -1,0 +1,19 @@
+#!/bin/bash
+# Staged lane guard (#593): same lane rules as the active guard, but allow fast-forward updates to
+# existing feature-branch refs. Still rejects force pushes, non-fast-forward updates, branch deletions,
+# and any push to main/master. Roll back via scripts/pre-push-guard.rollback (local backup outside the repo).
+z=0000000000000000000000000000000000000000
+while read -r lref lsha rref rsha; do
+  case "$rref" in
+    refs/heads/main|refs/heads/master) echo "pre-push-guard: refusing $rref" >&2; exit 1;;
+    refs/heads/fix/*-20261207|refs/heads/feat/*-20261207|refs/heads/test/*-20261207|refs/heads/docs/*-20261207|refs/heads/fix/*-20261212|refs/heads/feat/*-20261212|refs/heads/test/*-20261212|refs/heads/docs/*-20261212) ;;
+    *) echo "pre-push-guard: refusing non-lane ref $rref" >&2; exit 1;;
+  esac
+  [ "$lsha" = "$z" ] && { echo "pre-push-guard: refusing delete" >&2; exit 1; }
+  if [ "$rsha" != "$z" ]; then
+  git merge-base --is-ancestor "$rsha" "$lsha" || {
+    echo "pre-push-guard: refusing non-fast-forward update of $rref" >&2; exit 1;
+  }
+  fi
+done
+exit 0

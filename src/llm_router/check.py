@@ -14,6 +14,11 @@ DONE_CHECK = 'DONE_CHECK.md'
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 
+def _index_has_unmerged(repo, env):
+    listed = jobs._git(repo, 'ls-files', '-u', '-z', check=True, env=env).stdout
+    return any(filter(None, listed.split('\0')))
+
+
 def _base(repo, head, ref, env):
     if ref is not None:
         sha = jobs.resolve_base(repo, ref, env=env)
@@ -309,14 +314,42 @@ def _temp_root(repo):
     raise jobs.Refused('no temporary directory outside the target checkout')
 
 
+def _test_output_tail(log_path, terms):
+    """Read bounded test diagnostics without publishing the command header."""
+    try:
+        with log_path.open('rb') as log:
+            # run_tests writes two metadata lines before the actual test output.
+            log.readline()
+            log.readline()
+            output_start = log.tell()
+            log.seek(0, os.SEEK_END)
+            log.seek(max(output_start, log.tell() - 8000))
+            data = log.read(8000)
+    except OSError:
+        return ''
+    tail = b''.join(data.splitlines(keepends=True)[-80:]).decode('utf-8', errors='replace')
+    tail = security.mask_private_terms(security.redact(tail), terms)
+    # Replacement decoding or masking can expand the encoded size. Keep valid UTF-8.
+    return tail.encode('utf-8')[-8000:].decode('utf-8', errors='ignore')
+
+
 def check(policy, repo, base=None, review=False):
     """Return (exit code, result) without changing the target checkout."""
     result = {'ok': False, 'tests': None, 'leak_check': None, 'review': None}
     try:
         repo = Path(repo).expanduser().resolve()
-        git_vars = set(jobs._git(repo, 'rev-parse', '--local-env-vars', check=True).stdout.splitlines())
-        if review and git_vars.intersection(os.environ):
-            raise jobs.Refused('clear repository-local Git environment variables before using --review')
+        # Discover names without applying the caller's config or location overrides.
+        # Git's list includes GIT_CONFIG_COUNT but omits numbered keys and values.
+        git_vars = set(jobs._git(repo, 'rev-parse', '--local-env-vars', check=True,
+                                 env=jobs._isolated_git_env()).stdout.splitlines())
+        if review:
+            offending = sorted(name for name in os.environ
+                               if name in git_vars or name.startswith('GIT_CONFIG_'))
+            if offending:
+                raise jobs.Refused(
+                    'clear repository-local Git environment variables before using --review '
+                    '(location variables such as GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, '
+                    'and GIT_CONFIG_* overrides): ' + ', '.join(offending))
         env = {key: value for key, value in os.environ.items() if key not in git_vars}
         env.update(GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='file')
         leak_env = jobs._isolated_git_env(env)
@@ -334,6 +367,8 @@ def check(policy, repo, base=None, review=False):
         timeout = settings.get('test_timeout_seconds', policy['run_job']['test_timeout_seconds'])
         # Refuse on submodule evidence before tests or review. Roots are computed once.
         sub_roots = _submodule_roots_for_evidence(repo, base_sha, head, leak_env)
+        if _index_has_unmerged(repo, leak_env):
+            raise jobs.Refused('index has unmerged paths; resolve the merge first')
         leak_opts = tasks.leak_options(policy)
         terms, allow = tasks.private_terms(policy), leak_opts['allow']
         max_bytes = leak_opts['max_bytes']
@@ -365,13 +400,16 @@ def check(policy, repo, base=None, review=False):
             tests = jobs.run_tests(local_policy, test_checkout, command, timeout, temp / 'tests.log',
                                    runner=run_test, temp_dir=temp)
             result['tests'] = {key: tests[key] for key in ('status', 'returncode', 'elapsed_seconds') if key in tests}
+            if tests['status'] not in ('passed', 'no_tests'):
+                result['tests']['output_tail'] = _test_output_tail(temp / 'tests.log', terms)
             findings = {(finding['file'], finding['kind'])
                         for patch, paths in patches
                         for finding in security.scan_diff(patch, terms, allow, paths=paths)}
             _staged_patch, staged_paths = patches[1]
             for name in staged_paths:
                 path = repo / name
-                if not path.is_file() or path.stat().st_size > max_bytes:
+                if (not security.repo_relative_path_safe_to_read(repo, name) or path.is_symlink()
+                        or not path.is_file() or path.stat().st_size > max_bytes):
                     continue
                 shown = security.mask_private_terms(name, terms)
                 data = path.read_bytes()
