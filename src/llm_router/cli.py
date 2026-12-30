@@ -124,6 +124,11 @@ def build_parser():
     watch.add_argument('--job', dest='job_id', help='show only this job')
     watch.add_argument('--json', action='store_true', help='print the feed v2 JSON once and exit')
 
+    who_cmd = commands.add_parser('who', help='Compact live worker status (read-only; flags waiting and silent jobs)')
+    who_cmd.add_argument('--json', action='store_true', help='print stable sanitized JSON and exit')
+    who_cmd.add_argument('--silent-seconds', type=int, default=300,
+                         help='flag active jobs silent longer than this (default 300, max 86400)')
+
     jobs = commands.add_parser('jobs', help='List recent run-job jobs and worktrees, or record an out-of-band '
                                 'verdict on one job')
     jobs.add_argument('--limit', type=int, default=20)
@@ -865,6 +870,9 @@ def main(argv=None, *, policy=None):
         from . import watch as watch_view
         return watch_view.run(policy=policy, once=args.once, interval=args.interval, job_id=args.job_id,
                               as_json=args.json)
+    if args.command == 'who':
+        from . import who as who_view
+        return who_view.run(policy=policy, as_json=args.json, silent_seconds=args.silent_seconds)
     if args.command in ('run-job', 'jobs', 'cleanup'):
         from . import job_dispatch
         try:

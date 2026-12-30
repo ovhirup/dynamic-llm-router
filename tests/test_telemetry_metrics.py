@@ -20,6 +20,26 @@ def meter(worker='codex', used=40, hours=0, reset=4, window='daily', **extra):
 
 
 class TelemetryMetricsTests(unittest.TestCase):
+    def test_repo_name_fallback_includes_dlr_lanes(self):
+        for name in ('dynamic-llm-router', 'dlr-day-9', 'dlr-lane', 'dlr-lane-1'):
+            with self.subTest(name=name):
+                self.assertEqual(metrics.classify_repo_path('/missing/' + name),
+                                 ('dynamic-llm-router', 'public'))
+        for name in ('u592a', 'dlr-lanes', 'dlr-lane-', 'dlr-laneprivate',
+                     'dynamic-llm-router-private'):
+            with self.subTest(name=name):
+                self.assertEqual(metrics.classify_repo_path('/missing/' + name),
+                                 (name, 'private'))
+        self.assertEqual(metrics.classify_repo_path(None), ('unknown', 'private'))
+
+    def test_relative_repo_names_use_the_same_name_only_fallback(self):
+        for repo, expected in (('u592a', ('u592a', 'private')),
+                               ('nested/u592a', ('u592a', 'private')),
+                               ('dlr-lane-1', ('dynamic-llm-router', 'public')),
+                               ('nested/dlr-lane-1', ('dynamic-llm-router', 'public'))):
+            with self.subTest(repo=repo):
+                self.assertEqual(metrics.classify_repo_path(repo), expected)
+
     def test_normal_multi_worker_contract_and_input_purity(self):
         snapshots = [meter(used=20, hours=-1), meter(), meter('claude', 80)]
         jobs = [dict(worker='codex', repo='alpha', visibility='public', status='running'),
@@ -191,6 +211,144 @@ class TelemetryMetricsTests(unittest.TestCase):
         for now in (None, 'invalid', datetime(2026, 12, 12)):
             with self.subTest(now=now), self.assertRaises(ValueError):
                 metrics.build_metrics(now=now)
+
+    def test_missing_pr_and_issue_sources_stay_unknown(self):
+        result = metrics.build_metrics(now=NOW, issue_counts=None, pr_records=None)
+        self.assertIsNone(result['flow']['prs_merged_7d'])
+        self.assertIsNone(result['backlog']['ready_issues_count'])
+        self.assertIsNone(result['backlog']['ideas_backlog_count'])
+
+    def test_merge_job_records_prefers_scheduler_running_rows(self):
+        saved = [dict(job_id='a', worker='codex', repo='alpha', status='committed',
+                      finished_at=stamp(-1), tests_status='passed', tests_skipped=0)]
+        running = [dict(job_id='a', worker='cursor', repo='alpha', state='running',
+                        status='running', finished_at=None)]
+        rows = metrics.merge_job_records(saved, running)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['worker'], 'cursor')
+        self.assertEqual(rows[0]['status'], 'running')
+
+    def test_metrics_merge_ignores_orphan_worktrees_and_stale_saved_running(self):
+        saved = [
+            dict(job_id='saved-run', worker='codex', repo='alpha', status='running',
+                 visibility='public'),
+            *[dict(job_id=f'stale-{index}', worker='cursor', repo='beta', status='running')
+              for index in range(50)],
+        ]
+        running = [dict(job_id='orphan-worktree', worker='claude', repo='gamma', state='running')]
+        rows = metrics.merge_job_records_for_metrics(saved, running)
+        flow = metrics.compute_flow(rows, [], now=NOW)
+        self.assertEqual(flow['wip_active_jobs'], 0)
+        workers = metrics.compute_workers([], rows, now=NOW, workers=['codex', 'cursor', 'claude'])
+        self.assertTrue(all(worker['active_jobs'] == 0 for worker in workers))
+
+    def test_metrics_merge_counts_scheduler_running_with_saved_record(self):
+        saved = [dict(job_id='live', worker='codex', repo='alpha', status='running')]
+        running = [dict(job_id='live', worker='cursor', repo='alpha', state='running')]
+        rows = metrics.merge_job_records_for_metrics(saved, running)
+        self.assertEqual(metrics.compute_flow(rows, [], now=NOW)['wip_active_jobs'], 1)
+
+    def test_verified_manual_and_lane_runs_need_no_finished_record(self):
+        running = [dict(job_id=name, worker=worker, state='running', liveness_verified=True)
+                   for name, worker in [('manual', 'codex'), ('lane', 'claude')]]
+        rows = metrics.merge_job_records_for_metrics([], running)
+        self.assertEqual(metrics.compute_flow(rows, [], now=NOW)['wip_active_jobs'], 2)
+        self.assertEqual({row['id']: row['active_jobs']
+                          for row in metrics.compute_workers([], rows, now=NOW)},
+                         {'claude': 1, 'codex': 1})
+
+    def test_observation_freshness_expiry_is_not_a_quota_reset(self):
+        rows = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=stamp(), evidence=dict(windows=dict(daily=dict(
+                percent_used=20, expires_at=stamp(1))))))
+        self.assertIsNone(rows[0]['reset_at'])
+        worker = metrics.compute_workers(rows, [], now=NOW)[0]
+        self.assertIsNone(worker['seconds_to_reset'])
+        self.assertIsNone(worker['burn_rate_pct_per_hour'])
+
+    def test_expired_observation_expires_at_not_published_as_current(self):
+        read_at = (NOW - timedelta(minutes=15)).isoformat()
+        expires_at = (NOW - timedelta(minutes=4)).isoformat()
+        rows = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=read_at, evidence=dict(windows=dict(weekly=dict(
+                percent_used=35, read_at=read_at, observed_at=read_at,
+                expires_at=expires_at, reset_at=stamp(24))))))
+        jobs = [dict(worker='codex', repo='alpha', status='running')]
+        worker = metrics.compute_workers(rows, jobs, now=NOW)[0]
+        self.assertIsNone(worker['used_pct'])
+        self.assertEqual(worker['status'], 'stale')
+        self.assertEqual(worker['active_jobs'], 1)
+
+    def test_usage_history_does_not_override_observation_freshness(self):
+        read_at = (NOW - timedelta(minutes=15)).isoformat()
+        expires_at = (NOW - timedelta(minutes=4)).isoformat()
+        reset_at = stamp(24)
+        observation = metrics.quota_snapshots_from_observation('codex', dict(
+            status='ok', read_at=read_at, evidence=dict(windows=dict(weekly=dict(
+                percent_used=35, read_at=read_at, expires_at=expires_at, reset_at=reset_at)))))
+        history = [dict(worker='codex', window='weekly', percent_used=35,
+                        collected_at=read_at, reset_at=reset_at)]
+        merged = observation + metrics.quota_snapshots_from_usage_history(history)
+        self.assertEqual(merged[0].get('expires_at'), expires_at)
+        worker = metrics.compute_workers(merged, [], now=NOW)[0]
+        self.assertIsNone(worker['used_pct'])
+        self.assertEqual(worker['status'], 'stale')
+
+    def test_usage_history_alone_never_supplies_current_state(self):
+        for used in (0, 35, 100):
+            with self.subTest(used=used):
+                history = [dict(worker='codex', window='weekly', percent_used=used,
+                                collected_at=stamp(-0.1), reset_at=stamp(24))]
+                original = deepcopy(history)
+                rows = metrics.quota_snapshots_from_usage_history(history)
+                self.assertTrue(rows[0]['_history'])
+                worker = metrics.compute_workers(rows, [], now=NOW)[0]
+                self.assertEqual(worker['status'], 'stale')
+                for key in ('used_pct', 'remaining_pct', 'burn_rate_pct_per_hour'):
+                    self.assertIsNone(worker[key])
+                self.assertEqual(history, original)
+
+    def test_reset_history_counts_each_expired_window_once_without_next_reading(self):
+        def point(hours, reset, used):
+            return dict(worker='codex', window='daily', collected_at=stamp(hours),
+                        reset_at=stamp(reset), percent_used=used)
+        history = [point(-4, -2, 40), point(-3, -2, 80), point(-3, -2, 80),
+                   point(-1, 4, 10), point(1, 4, 20), point(-1, -2, 99)]
+        result = metrics.reset_history_from_usage_history(history, now=NOW)
+        self.assertEqual(result, [dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'),
+                                       utilized_pct=80.0)])
+        self.assertEqual(metrics.reset_history_from_usage_history(history[:3], now=NOW), result)
+
+    def test_status_context_queued_counts_as_waiting_for_ci(self):
+        item = dict(state='OPEN', mergedAt=None, statusCheckRollup=[
+            dict(__typename='StatusContext', status='QUEUED'),
+            dict(__typename='CheckRun', state='SUCCESS'),
+        ])
+        row = metrics.pr_record_from_github_item(item)
+        self.assertEqual(row['waiting'], 'ci')
+
+    def test_tests_skipped_from_job_record(self):
+        job = dict(tests_status='passed', tests=[dict(
+            returncode=0, tail='Ran 3 tests in 0.01s\n\nOK')])
+        self.assertEqual(metrics.tests_skipped_from_job(job), 0)
+        job['tests_skipped'] = 2
+        self.assertEqual(metrics.tests_skipped_from_job(job), 2)
+
+    def test_private_repo_weighted_shares_after_allocation(self):
+        jobs = [dict(worker='claude', repo='a', visibility='private'),
+                dict(worker='codex', repo='b', visibility='private'),
+                dict(worker='cursor', repo='c', visibility='private')]
+        rows = metrics.compute_repo_allocation(jobs)
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertAlmostEqual(sum(row['by_worker'].values()), 100)
+
+    def test_quota_history_enables_burn_rate(self):
+        snapshots = metrics.quota_snapshots_from_usage_history([dict(
+            worker='codex', window='daily', percent_used=20,
+            collected_at=stamp(-2), reset_at=stamp(4))]) + [meter(used=40)]
+        self.assertEqual(metrics.compute_workers(snapshots, [], now=NOW)[0]['burn_rate_pct_per_hour'],
+                         10.0)
 
     def test_generators_match_list_inputs_in_helpers_and_aggregate(self):
         snapshots = [meter()]

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from helpers import load_policy
 from llm_router import burn_down, cli
@@ -104,6 +105,13 @@ class BurnDownTests(unittest.TestCase):
         parsed = json.loads(out_json.getvalue())
         self.assertIn('workers', parsed)
         self.assertIn('next_worker', parsed)
+
+    def test_unreadable_history_fails_soft_without_inventing_burn(self):
+        with mock.patch.object(Path, 'read_text', side_effect=PermissionError):
+            history = burn_down.load_snapshots(self.policy)
+            self.assertIsNone(burn_down.load_snapshots(self.policy, unknown_on_error=True))
+        self.assertEqual(history, [])
+        self.assertIsNone(burn_down.compute_burn_rate(history, 'codex')['percent_per_hour'])
 
 
 if __name__ == '__main__':

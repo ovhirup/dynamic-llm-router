@@ -87,6 +87,41 @@ def _worker_shares(value):
             if _public_worker_id(worker) is not None}
 
 
+def _integer(value, *, nullable=False):
+    if nullable and value is None:
+        return None
+    return _number(value, integer=True)
+
+
+def _weighted_private_worker_shares(entries):
+    """Job-count-weighted worker percentages across private repo rows (not summed pct)."""
+    weighted = {}
+    total_jobs = 0
+    for entry in entries:
+        jobs = _number(entry.get("jobs_count"), integer=True)
+        total_jobs += jobs
+        by_worker = entry.get("by_worker")
+        if not isinstance(by_worker, dict):
+            continue
+        for worker, share in by_worker.items():
+            if _public_worker_id(worker) is None:
+                continue
+            pct = _number(share, maximum=100) if type(share) in (int, float) else None
+            if pct is None:
+                continue
+            weighted[worker] = weighted.get(worker, 0.0) + jobs * pct / 100.0
+    total = total_jobs if total_jobs else sum(weighted.values())
+    if not total:
+        return {}
+    result = {worker: round(100.0 * weighted[worker] / total, 6) for worker in sorted(weighted)}
+    # Only rounding residue belongs to the final cell. Unknown identities still
+    # own their jobs, even though their labels must not reach public output.
+    if len(result) > 1 and abs(sum(weighted.values()) - total) < 1e-6:
+        last = next(reversed(result))
+        result[last] = round(100.0 - sum(v for k, v in result.items() if k != last), 6)
+    return result
+
+
 def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     """Copy v1.0 fields with fixed public identities and anonymous repo totals.
 
@@ -116,7 +151,7 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
             "reset_at": _timestamp(worker.get("reset_at"), nullable=True),
             "seconds_to_reset": _number(worker.get("seconds_to_reset"), integer=True, nullable=True),
             "status": _choice(worker.get("status"), ("active", "idle", "stale", "exhausted")),
-            "active_jobs": _number(worker.get("active_jobs"), integer=True),
+            "active_jobs": _number(worker.get("active_jobs"), integer=True, nullable=True),
         })
     resets = _object(metrics.get("resets"))
     history = []
@@ -134,7 +169,7 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
     allocations = []
     bucket = {"repo": _choice(private_repo_label, ("Private Repos",)), "visibility": "private",
               "share_pct": 0.0, "jobs_count": 0, "by_worker": {}}
-    private_count = 0
+    private_entries = []
     for entry in _list(metrics.get("repo_allocation")):
         entry = _object(entry)
         visibility = _choice(entry.get("visibility"), ("public", "private"))
@@ -143,16 +178,15 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         by_worker = _worker_shares(entry.get("by_worker"))
         repo = entry.get("repo")
         if visibility == "private" or not isinstance(repo, str) or repo not in _PUBLIC_REPOS:
-            private_count += 1
+            private_entries.append(entry)
             bucket["share_pct"] += share
             bucket["jobs_count"] += count
-            for worker, value in by_worker.items():
-                bucket["by_worker"][worker] = bucket["by_worker"].get(worker, 0.0) + value
         else:
             allocations.append({"repo": repo,
                                 "visibility": visibility, "share_pct": share,
                                 "jobs_count": count, "by_worker": by_worker})
-    if private_count:
+    if private_entries:
+        bucket["by_worker"] = _weighted_private_worker_shares(private_entries)
         allocations.append(bucket)
     flow = _object(metrics.get("flow"))
     backlog = _object(metrics.get("backlog"))
@@ -168,19 +202,20 @@ def sanitize_metrics_for_public(metrics, *, private_repo_label="Private Repos"):
         },
         "workers": workers,
         "resets": {
-            **{field: _number(resets.get(field), maximum=100)
+            **{field: _number(resets.get(field), maximum=100, nullable=True)
                for field in ("utilized_pct_avg", "wasted_pct_avg")},
-            "completed_windows": _number(resets.get("completed_windows"), integer=True),
+            "completed_windows": _number(resets.get("completed_windows"), integer=True, nullable=True),
             "history": history,
         },
         "repo_allocation": allocations,
         "flow": {
-            **{field: _number(flow.get(field), integer=True) for field in
-               ("prs_merged_7d", "prs_open_waiting_ci", "prs_open_waiting_review", "wip_active_jobs")},
+            **{field: _integer(flow.get(field), nullable=True) for field in
+               ("prs_merged_7d", "prs_open_waiting_ci", "prs_open_waiting_review")},
+            "wip_active_jobs": _number(flow.get("wip_active_jobs"), integer=True, nullable=True),
             "zero_skip_pass_rate_pct": _number(flow.get("zero_skip_pass_rate_pct"), maximum=100, nullable=True),
         },
         "backlog": {
-            **{field: _number(backlog.get(field), integer=True)
+            **{field: _integer(backlog.get(field), nullable=True)
                for field in ("ready_issues_count", "ideas_backlog_count")},
             "estimated_runway_days": _number(backlog.get("estimated_runway_days"), nullable=True),
             "health": _choice(backlog.get("health"), ("healthy", "low", "critical")),
