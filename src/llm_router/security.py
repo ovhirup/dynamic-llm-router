@@ -418,6 +418,18 @@ def _skipped(name, skip_dirs):
     return bool(set(Path(name).parts[:-1]) & set(skip_dirs or ()))
 
 
+def repo_relative_path_safe_to_read(repo_root, name):
+    """True when every component of a repo-relative path is a non-symlink under repo_root."""
+    root = Path(repo_root)
+    rel = Path(name)
+    if rel.is_absolute() or '..' in rel.parts:
+        return False
+    for index in range(1, len(rel.parts) + 1):
+        if root.joinpath(*rel.parts[:index]).is_symlink():
+            return False
+    return True
+
+
 def _untracked_symlink_findings(path, cwd, terms, allow):
     """Scan a symlink's own path and its link text. Never open or follow the link."""
     rel = path.relative_to(cwd).as_posix()
@@ -441,10 +453,12 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
     Files over max_bytes and symlinks are skipped unless the matching scan_* flag is set.
     Symlink scans use os.readlink and never read through the link."""
     findings = []
+    redundant_worktree = set()
     try:
         if untracked is None:
             untracked = untracked_files(cwd, skip_dirs)
-        for name, lines in _added_lines(cwd, base, cached).items():
+        added = _added_lines(cwd, base, cached)
+        for name, lines in added.items():
             shown = mask_private_terms(name, terms)
             for number, text in lines:
                 for _, kind, masked in scan_text(text, terms, allow):
@@ -452,13 +466,29 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
         if cached:
             for name in changed_paths(cwd, base, cached=True):
                 path = Path(cwd) / name
-                if not path.is_file() or path.stat().st_size > max_bytes:
+                if (not repo_relative_path_safe_to_read(cwd, name) or path.is_symlink()
+                        or not path.is_file() or path.stat().st_size > max_bytes):
                     continue
                 shown = mask_private_terms(name, terms)
                 data = path.read_bytes()
                 if b'\0' in data[:8192]:
                     continue
-                for number, kind, masked in scan_text(data.decode('utf-8', 'replace'), terms, allow):
+                text = data.decode('utf-8', 'replace')
+                source_lines = text.split('\n')
+                worktree_lines = {}
+                source_number = 1
+                for number, line in enumerate(text.splitlines(keepends=True), 1):
+                    # Git counts LF lines; scan_text also splits other separators.
+                    # Compare the full, unnormalized source only at the same location.
+                    if number == source_number:
+                        worktree_lines[number] = source_lines[source_number - 1]
+                    source_number += line.endswith('\n')
+                staged_lines = dict(added.get(name, ()))
+                for number, kind, masked in scan_text(text, terms, allow):
+                    # Compare raw source only in memory: masked findings can collide.
+                    # Keep every occurrence from the staged line, in scan order.
+                    if number in staged_lines and staged_lines[number] == worktree_lines.get(number):
+                        redundant_worktree.add(len(findings))
                     findings.append({'file': f'{shown}:{number}', 'kind': kind, 'match': masked})
         for name in untracked:
             if _skipped(name, skip_dirs) or Path(name).name in (skip_dirs or ()):
@@ -489,6 +519,8 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
                     findings.append({'file': f'{shown}:{number}', 'kind': kind, 'match': masked})
     except Exception as error:  # report, don't guess clean
         return {'status': 'error', 'error': type(error).__name__, 'findings': findings}
+    # Partial error returns above retain all observations, as before.
+    findings = [finding for index, finding in enumerate(findings) if index not in redundant_worktree]
     status = 'blocked' if findings else 'clean'
     result = {'status': status, 'findings': findings}
     if terms is None:
@@ -510,18 +542,19 @@ def scan_tree(root, terms, allow=(), max_bytes=1_000_000, history=False):
     else:
         names = [n for n in listed.stdout.split('\0') if n]
     for name in names:
+        shown_name = mask_private_terms(name, terms)
+        hits = [t for t in terms or [] if t.lower() in name.lower()]
+        if hits:
+            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
         path = root / name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > max_bytes:
+        if (not repo_relative_path_safe_to_read(root, name) or path.is_symlink()
+                or not path.is_file() or path.stat().st_size > max_bytes):
             continue
         data = path.read_bytes()
         if b'\0' in data[:8192]:
             continue
-        shown_name = mask_private_terms(name, terms)
         for number, kind, masked in scan_text(data.decode('utf-8', 'replace'), terms, allow):
             findings.append({'file': f'{shown_name}:{number}', 'kind': kind, 'match': masked})
-        hits = [t for t in terms or [] if t.lower() in name.lower()]
-        if hits:
-            findings += [{'file': f'{shown_name} (path)', 'kind': 'private_term', 'match': mask(t)} for t in hits]
     if history and listed.returncode == 0:
         log = _leak_git(root, 'log', '--all', '-p', '--no-color', '--no-textconv',
                         '--format=%H%n%an <%ae>%n%B',

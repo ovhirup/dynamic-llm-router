@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import alerts, cli, config, quota_service, selection
 
 ROOT = Path(__file__).resolve().parents[1]

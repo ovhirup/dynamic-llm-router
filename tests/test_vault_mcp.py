@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import vault_mcp
 
 

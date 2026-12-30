@@ -1,4 +1,6 @@
-"""Unit scheduler: score each parallel worker by capability x quota headroom x week-curve pace.
+"""Unit scheduler: worker scoring and PR admission helpers (Related: #587).
+
+Unit scheduler — score each parallel worker by capability x quota headroom x week-curve pace.
 
 score = capability * headroom * pace
 - capability: policy scheduler.capabilities[worker][unit_kind] in [0, 1]. A worker with no entry
@@ -15,6 +17,7 @@ capable and has headroom left.
 An explicit allocation.reset_rule prioritizes fresh required 5-hour, weekly or monthly
 allowances inside its reset cutoff, before comparing ordinary scores.
 """
+import re
 from datetime import timedelta
 
 from . import adaptive, capabilities, config, quota_service, scorecards, selection
@@ -22,6 +25,10 @@ from . import adaptive, capabilities, config, quota_service, scorecards, selecti
 FALLBACK = 'grok-bot'
 WEEK = timedelta(days=7)
 WEEKLY = 'weekly'
+DEFAULT_OPEN_PR_CAP = 8
+NON_BLOCKING_UNIT_KINDS = frozenset({'review', 'revision', 'merge'})
+DLR_BRANCH_PREFIXES = ('router/', 'cursor/', 'dlr/')
+_ISSUE_REF = re.compile(r'(?i)\b(?:closes|related|fix(?:es)?)\s*:?\s*#(\d+)\b')
 
 
 def capability(policy, worker, unit_kind):
@@ -124,3 +131,111 @@ def assign(policy, unit_kind, evidences, now):
             and not config.blocked_worker(policy, FALLBACK):
         return {'worker': FALLBACK, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
     return {'worker': None, 'reason': 'no_capable_worker_with_quota', 'scores': scores}
+
+
+# ---- open PR admission (#587) -----------------------------------------------------------
+
+
+def _sched_cfg(policy):
+    return (policy or {}).get('scheduler') or {}
+
+
+def open_pr_cap(policy):
+    """Maximum open DLR pull requests before new coding units are held (default 8)."""
+    value = _sched_cfg(policy).get('open_pr_cap', DEFAULT_OPEN_PR_CAP)
+    try:
+        cap = int(value)
+    except (TypeError, ValueError):
+        cap = DEFAULT_OPEN_PR_CAP
+    return max(cap, 0)
+
+
+def open_pr_cap_enabled(policy):
+    """The open-PR cap is opt-in (``scheduler.open_pr_cap_enabled: true``); off by default (#587)."""
+    return _sched_cfg(policy).get('open_pr_cap_enabled') is True
+
+
+def dlr_branch_prefixes(policy):
+    prefixes = []
+    configured = _sched_cfg(policy).get('branch_prefixes')
+    if configured is None:
+        prefixes.extend(DLR_BRANCH_PREFIXES)
+    else:
+        prefixes.extend(str(p) for p in configured if p)
+    run_prefix = ((policy or {}).get('run_job') or {}).get('branch_prefix')
+    if run_prefix:
+        prefixes.append(str(run_prefix))
+    return tuple(dict.fromkeys(prefixes))
+
+
+def is_dlr_pr(pr, policy=None):
+    """True for an open PR managed on a DLR branch prefix (or explicit ``dlr: true``)."""
+    if not isinstance(pr, dict):
+        return False
+    if (pr.get('state') or 'open').lower() != 'open':
+        return False
+    if pr.get('dlr') is True:
+        return True
+    head = pr.get('head') or pr.get('headRefName') or ''
+    return any(str(head).startswith(prefix) for prefix in dlr_branch_prefixes(policy))
+
+
+def pr_issue_numbers(pr):
+    """Issue numbers linked to a PR record via ``issues`` or closing/related lines in ``body``."""
+    if not isinstance(pr, dict):
+        return ()
+    explicit = pr.get('issues')
+    numbers = []
+    if explicit is not None:
+        for raw in explicit:
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                continue
+            numbers.append(raw)
+    if not numbers:
+        body = pr.get('body') or ''
+        numbers = [int(match) for match in _ISSUE_REF.findall(body)]
+    return tuple(dict.fromkeys(numbers))
+
+
+def open_dlr_prs(prs, policy=None):
+    return [pr for pr in (prs or []) if is_dlr_pr(pr, policy)]
+
+
+def open_dlr_pr_for_issue(issue_number, prs, policy=None):
+    """Return the open DLR PR for ``issue_number``, or None."""
+    target = int(issue_number)
+    for pr in open_dlr_prs(prs, policy):
+        if target in pr_issue_numbers(pr):
+            return pr
+    return None
+
+
+def refuse_new_pr(issue_number, prs, policy=None):
+    """Refuse opening another PR when the issue already has an open DLR PR (#587)."""
+    existing = open_dlr_pr_for_issue(issue_number, prs, policy)
+    if existing is None:
+        return {'allowed': True, 'reason': 'no_open_dlr_pr_for_issue'}
+    number = existing.get('number')
+    if type(number) is not int or number <= 0:
+        raise ValueError('open DLR PR record must include a positive integer number')
+    return {'allowed': False, 'reason': 'issue_has_open_dlr_pr', 'pr_number': number,
+            'branch': existing.get('head') or existing.get('headRefName')}
+
+
+def holds_for_open_pr_cap(unit_kind):
+    """Coding units honor the open-PR cap; review, revision and merge units do not."""
+    kind = (unit_kind or 'coding').lower()
+    return kind not in NON_BLOCKING_UNIT_KINDS
+
+
+def admit_scheduled_unit(unit_kind, prs, policy=None):
+    """Whether a scheduled unit may start given current open DLR PRs (#587)."""
+    if not holds_for_open_pr_cap(unit_kind):
+        return {'admitted': True, 'reason': 'not_subject_to_open_pr_cap', 'unit_kind': unit_kind}
+    open_count = len(open_dlr_prs(prs, policy))
+    cap = open_pr_cap(policy)
+    if open_count >= cap:
+        return {'admitted': False, 'reason': 'open_pr_cap', 'open_count': open_count, 'cap': cap,
+                'unit_kind': unit_kind}
+    return {'admitted': True, 'reason': 'below_open_pr_cap', 'open_count': open_count, 'cap': cap,
+            'unit_kind': unit_kind}

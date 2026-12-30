@@ -4,7 +4,7 @@ Status: decided (31 Oct 2026). Parent: #46 (Router Brain). *Note: external memor
 
 ## 1. Context & Constraints
 
-The evaluation used an Apple Silicon M4 Mac with **16 GB unified RAM** as one example, alongside local 14B coding models (`qwen2.5-coder:14b` / `nativ` at ~9 GB) and zero third-party Python dependencies (`pyproject.toml` `dependencies = []`). The Router Brain stores job outcomes (`jobs/`), handoffs (`handoffs/`), worker scorecards (`scorecards/`), research digests (`research/`), and standing rules (`rules.md` + `wiki/`).
+This evaluation uses an Apple Silicon M4 Mac with **16 GB unified RAM** and local 14B coding models (`qwen2.5-coder:14b` / `nativ`) as an illustrative setup, not a DLR hardware requirement. Deployments can use a smaller local model or remote workers without a local model. DLR has zero third-party Python dependencies (`pyproject.toml` `dependencies = []`). The Router Brain stores job outcomes (`jobs/`), handoffs (`handoffs/`), worker scorecards (`scorecards/`), research digests (`research/`), and standing rules (`rules.md` + `wiki/`).
 
 ## 2. Comparison
 
@@ -18,4 +18,4 @@ The evaluation used an Apple Silicon M4 Mac with **16 GB unified RAM** as one ex
 ## 3. Decision
 
 1. **Keep the plain-markdown Obsidian vault (`vault/` + `brain_wiki.py` #93 + `vault_mcp.py` #50) as the sole Router Brain store.** It uses zero model tokens, zero background daemons, and zero external dependencies while preserving 100% git auditability and secret scanning.
-2. **Defer Graphiti/Zep and Letta:** Do not add a graph DB or Letta server to the example local setup. Revisit temporal graph indexing only if the vault exceeds **10,000+ notes** and keyword/hierarchical search (`context_navigator.py`, #115) becomes a measured bottleneck in the evaluation harness (#61).
+2. **Defer Graphiti/Zep and Letta:** Do not add a graph DB or Letta server to the Router Brain because of the additional daemon/database, LLM calls per update, and weaker git auditability. Revisit temporal graph indexing only if the vault exceeds **10,000+ notes** and keyword/hierarchical search (`context_navigator.py`, #115) becomes a measured bottleneck in the evaluation harness (#61).

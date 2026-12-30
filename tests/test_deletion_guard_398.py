@@ -3,6 +3,7 @@ import json
 import subprocess
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import job_dispatch as jd
 import test_job_dispatch as job_helpers
 

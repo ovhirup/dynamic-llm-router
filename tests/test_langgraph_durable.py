@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router.adapters import NativeOrchestrator
 from llm_router.adapters.langgraph_job import END, NODES, install_graph, run_durable_job
 from llm_router import retry_feedback, traces

@@ -4,7 +4,7 @@ Status: decided (31 Oct 2026). Owner: Abhirup. Related: #15 (Local LLM integrati
 
 ## 1. What Hark Is
 
-**Hark** (`com.harklabs.hark.mac` 0.1.18, tested on an example 16 GB M4 Mac (macOS)) is a local voice dictation and meeting transcription application with an MCP server (`hark-mcp`). It is **not** a generative coding LLM and cannot edit repositories, run tests, or act as a DLR execution worker.
+**Hark** (`com.harklabs.hark.mac` 0.1.18) is a local voice dictation and meeting transcription application with an MCP server (`hark-mcp`). This **macOS-only evaluation** uses an M4 Mac with 16 GB RAM as an illustrative setup, not a DLR hardware requirement. DLR can use a smaller coding model or remote workers without a local coding model; Hark is optional. It is **not** a generative coding LLM and cannot edit repositories, run tests, or act as a DLR execution worker.
 
 ## 2. Evaluation: Can `hark-mcp` Transcripts Seed Task Files?
 

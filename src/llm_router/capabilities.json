@@ -37,6 +37,12 @@
         "claim": "claude capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 0.9,
+        "claim": "claude capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     },
     "codex": {
@@ -75,6 +81,12 @@
         "claim": "codex capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 0.85,
+        "claim": "codex capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     },
     "grok-build": {
@@ -113,6 +125,12 @@
         "claim": "grok-build capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 0.7,
+        "claim": "grok-build capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     },
     "cursor": {
@@ -151,6 +169,12 @@
         "claim": "cursor capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 0.8,
+        "claim": "cursor capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     },
     "aider-ollama": {
@@ -189,6 +213,12 @@
         "claim": "aider-ollama capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 0.4,
+        "claim": "aider-ollama capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     },
     "developer": {
@@ -227,6 +257,12 @@
         "claim": "developer capability for design task class",
         "source": "docs/design-plugins.md",
         "verified_at": "2026-11-02"
+      },
+      "revision": {
+        "score": 1.0,
+        "claim": "developer capability for revision task class",
+        "source": "docs/decisions.md",
+        "verified_at": "2026-12-27"
       }
     }
   }
