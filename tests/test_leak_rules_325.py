@@ -1,6 +1,7 @@
 """Review verdicts must scan clean without hiding credential assignments."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import security
 import test_leak_rules
 

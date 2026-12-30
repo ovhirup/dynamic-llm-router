@@ -12,8 +12,9 @@ No capable worker sits idle while it has quota and there is eligible work. Grok 
 - **Assign** with a score per (unit, worker): capability for class (scorecard) x remaining-quota headroom vs
   week-curve pace x freshness of meter reading. Highest quality first; overflow goes to the next eligible worker
   instead of waiting.
-- **Concurrency caps** per worker (config): Claude 2-3, Grok Build 2, Codex 2, Cursor 2, local 1 (M4 16 GB fits one
-  large local model; never two).
+- **Concurrency caps** per worker (config): Claude 2-3, Grok Build 2, Codex 2, Cursor 2, local 1 to limit memory
+  contention. An M4 Mac with 16 GB RAM is an illustrative evaluation setup, not a requirement or a model-fit guarantee;
+  a smaller local model or remote workers without a local model are alternatives.
 - **Isolation:** one git worktree + branch per unit (`dlr/<issue>-<worker>`). Never push.
 - **Merge queue:** finished units go to a local queue; tests + diff-scope gate + stronger-model review (#12, #13), then
   a human "yes" before any push/merge.
@@ -30,7 +31,7 @@ No capable worker sits idle while it has quota and there is eligible work. Grok 
   worktree with the note as the first prompt context.
 
 ## (c) Second brain: needed? Yes, lightweight.
-Recommendation: an **Obsidian vault as plain markdown in git** (`~/dev/dlr-brain`), written by the router, read by
+Recommendation: an **Obsidian vault as plain markdown in git** at a location you choose, written by the router, read by
 workers via an MCP filesystem/Obsidian server. Not a heavy memory DB yet.
 - Folders: `jobs/` (outcome per job), `handoffs/`, `scorecards/` (worker x class: pass rate, review fixes, tokens/unit),
   `research/` (model-news digests), `rules.md` (10-20 always-loaded rules; wiki pages pulled on demand, the
@@ -78,8 +79,9 @@ baseline in the harness. Related: #26 #55 #12 #13 #60.
 ## (g) Self-learning router (no fine-tuning)
 Learns from its own outcomes: feedback loop updates worker scorecards; adaptive routing weights (bandit-style
 exploration with a safety floor); drift detection when a worker's quality drops; every weight change validated by
-the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning**
-(16 GB Mac, and frontier models outpace it). Related: #49 #56 #53-#55.
+the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning** because
+frontier models outpace it. The 16 GB Mac is an illustrative evaluation setup, not a hardware requirement. Smaller
+local models or remote workers without a local model can use the same feedback loop. Related: #49 #56 #53-#55.
 
 ## (h) External tool integrations (plugins)
 Once public, DLR lets users plug in productivity tools over MCP via a simple plugin manifest: name, capabilities
@@ -90,9 +92,8 @@ The [orchestrator adapter ADR](adr-235-orchestrator-adapters.md) records the sep
 for the [external integrations epic](https://github.com/ovhirup/dynamic-llm-router/issues/73).
 
 ## (i) Notch actionable approvals
-Code lives outside this repo: `~/dev/notch-dashboard` (ovhirup/notch-dashboard; `RouterNotchCore/OrchestrationLogic.swift`
-banners, `ProjectsLogic.swift` counts, `RouterNotch/ActivityWorkspace.swift`, `RequestCenter.swift`) and `~/dev/router-live`
-(DLR Live iPhone; `RouterLiveCore/RejectAction.swift`, `RouterLiveRelayKit/RequestInbox.swift`, `PushPolicy.swift`).
+The Notch dashboard and DLR Live iPhone app are separate projects, not part of this checkout.
+This section describes the planned approval flow, rather than setup steps for DLR.
 Plan: approval rows deep-link to the decision owner (Grok Bot chat vs worker job/worktree/log); low-risk items get inline
 Approve/Reject with a one-line summary; high-risk actions (merge, push, PR, config/secrets edits, spend, deletes) are never
 one-tap: full context/diff + confirm; audit log to job log + vault; actionable notices (Grok Bot fallback / wait until

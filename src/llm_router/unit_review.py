@@ -10,7 +10,9 @@ merge_queue.record_review, bound to the head that was reviewed. A single run-job
 Never pushes, never merges, never opens a PR: the best outcome is `ready_for_human`, and a human "yes" for main
 stays outside this module.
 """
+import json
 import re
+import shutil
 from pathlib import Path
 
 from . import claude_handoff, config, merge_queue, roles, security
@@ -20,7 +22,9 @@ from .job_dispatch import Refused, _git
 
 REVIEWERS = ('claude', 'grok-bot')
 PROMPT_NAME = '.llm-router-review-prompt.md'
+REVIEW_EVIDENCE_DIR = '.llm-router-review-evidence'
 MAX_DIFF_CHARS = 60_000
+MAX_REPORT_CHARS = 40_000
 
 REVIEW_RULES = f"""\
 Judge instructions (shared with the judge role, #135):
@@ -74,15 +78,119 @@ def build_packet(batch_id, unit_id, policy=None):
     if not diff.strip():
         raise Refused(f'unit {unit_id!r} review blocked: empty diff')
     log_tail = tests.get('tail', '')
-    if not log_tail and tests.get('log') and Path(tests['log']).is_file():
+    if 'tail' not in tests and tests.get('log') and Path(tests['log']).is_file():
         log_tail = Path(tests['log']).read_text()[-4000:]
     truncated = len(diff) > MAX_DIFF_CHARS
     return {'batch_id': batch_id, 'unit': unit_id, 'worker': record['worker'], 'head': record['head'],
+            'repo': str(repo),
             'base_sha': record['base_sha'], 'branch': record.get('branch'), 'worktree': record.get('worktree'),
             'scope': list(record['scope']), 'changed': (record.get('diff_scope') or {}).get('changed', []),
             'diff': security.redact(diff[:MAX_DIFF_CHARS]), 'diff_truncated': truncated,
             'tests': {'command': tests['command'], 'status': tests['status'],
-                      'returncode': tests.get('returncode'), 'tail': security.redact(log_tail)}}
+                      'returncode': tests.get('returncode'), 'tail': security.redact(log_tail),
+                      'log': tests.get('log')}}
+
+
+def _read_optional(path, limit=MAX_REPORT_CHARS):
+    try:
+        text = Path(path).read_text()
+    except OSError:
+        return ''
+    return security.redact(text[:limit])
+
+
+def prepare_reviewer_evidence(packet, policy):
+    """Copy implementer report, tests and prior evidence into the worktree before review (#561)."""
+    worktree = Path(packet['worktree'])
+    if not worktree.is_dir():
+        raise Refused(f'review blocked: worktree {worktree} is missing')
+    tests = packet.get('tests') or {}
+    if (tests.get('status') != 'passed' or not tests.get('command')
+            or tests.get('returncode') not in (None, 0)):
+        raise Refused('review blocked: missing passing test evidence for the reviewed head')
+    staged = worktree / REVIEW_EVIDENCE_DIR
+    staged.mkdir(mode=0o700, exist_ok=True)
+    # Local Git exclusion keeps evidence out of commits without hiding similarly named product files.
+    exclude = Path(_git(worktree, 'rev-parse', '--git-path', 'info/exclude', check=True).stdout.strip())
+    if not exclude.is_absolute():
+        exclude = worktree / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    rule = f'/{REVIEW_EVIDENCE_DIR}/'
+    existing = exclude.read_text() if exclude.exists() else ''
+    if rule not in existing.splitlines():
+        exclude.write_text(existing + '\n' + rule + '\n')
+    staged_paths = []
+
+    def stage(source, relative):
+        source = Path(source)
+        if not source.is_file() or source.is_symlink():
+            raise Refused(f'review blocked: missing prior evidence or report file {str(source)!r}')
+        dest = staged / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(security.redact(source.read_text()))
+        staged_paths.append(dest)
+        return dest
+
+    report_parts = []
+    if packet.get('implementer_report'):
+        report_parts.append(packet['implementer_report'])
+    for index, path in enumerate(packet.get('implementer_report_paths') or ()):
+        dest = stage(path, Path(f'worker-{index}-{Path(path).name}'))
+        report_parts.append(_read_optional(dest, limit=None))
+    # Prior evidence is supplied by the caller, scoped to the job rather than repository contents.
+    for index, rel in enumerate(dict.fromkeys(packet.get('prior_evidence_paths') or ())):
+        src = worktree / rel if not Path(rel).is_absolute() else Path(rel)
+        stage(src, Path('prior') / str(index) / src.name)
+    for name in ('WORKFLOW-report.md', '.llm-router-handoff.md'):
+        src = worktree / name
+        if src.is_file():
+            dest = stage(src, Path(name))
+            report_parts.append(_read_optional(dest, limit=None))
+    if packet.get('subject') == 'job':
+        from . import job_dispatch as jd
+        jobs_dir = jd._path(policy, 'jobs_dir', 'logs/jobs')
+        record = jobs_dir / f"{packet['unit']}.json"
+        if record.is_file():
+            try:
+                job = json.loads(record.read_text())
+            except (OSError, json.JSONDecodeError):
+                job = {}
+            evidence = job.get('evidence') or {}
+            for command, code, tail in zip(evidence.get('commands', []), evidence.get('exit_codes', []),
+                                           evidence.get('output_tail', [])):
+                report_parts.append(f'Command: {command}\nExit: {code}\n{tail}')
+            note = job.get('vault_note')
+            if note:
+                report_parts.append(_read_optional(note))
+    test_output = tests.get('tail') or ''
+    if tests.get('log'):
+        stage(tests['log'], Path('tests.txt'))
+    else:
+        dest = staged / 'tests.txt'
+        dest.write_text(security.redact(
+            f"Command: {tests['command']}\nStatus: passed\nExit: {tests.get('returncode')}\n{test_output}"))
+        staged_paths.append(dest)
+    report = '\n\n'.join(part for part in report_parts if part.strip())
+    if not report.strip() and not (tests.get('tail') or '').strip():
+        report = (f"Tests passed (`{tests['command']}`) with no captured output for "
+                  f"`{packet.get('unit')}` at head {packet.get('head')}.")
+    if not report.strip():
+        raise Refused('review blocked: missing implementer report text')
+    report = security.redact(report)
+    packet['implementer_report'] = report
+    dest = staged / 'implementer-report.md'
+    dest.write_text(report)
+    staged_paths.append(dest)
+    packet['staged_evidence'] = sorted(str(p.relative_to(worktree)) for p in staged_paths)
+    if packet.get('subject') == 'job':
+        from . import job_dispatch as jd
+        snapshot = jd._path(policy, 'jobs_dir', 'logs/jobs') / packet['unit'] / 'review-evidence'
+        snapshot.mkdir(parents=True, exist_ok=True)
+        # Archive current evidence only: later revisions select ancestor snapshots themselves.
+        for src in staged_paths:
+            if src.parent == staged:
+                shutil.copy2(src, snapshot / src.name)
+    return packet
 
 
 def review_prompt(packet):
@@ -101,8 +209,12 @@ def review_prompt(packet):
     flagged = '\n'.join(f'- {p}' for p in packet.get('flagged_deletions') or ()) or \
         '- (none flagged; write `DELETION: none flagged`)'
     task_file = packet.get('task_file') or '(not recorded in this packet; name this as a gap)'
+    staged = '\n'.join(f'- `{name}`' for name in packet.get('staged_evidence') or ()) or '- (none staged)'
+    report = packet.get('implementer_report') or '(missing; review should have been blocked)'
     return (f"{intro}\n\n"
             f"{REVIEW_RULES}\n"
+            f"## Staged evidence files (read these paths under the worktree)\n{staged}\n\n"
+            f"## Implementer report (full)\n```\n{report}\n```\n\n"
             f"## Original task file\n{task_file}\n\n"
             f"## Declared scope\n{scope}\n\n## Changed paths\n{changed}\n\n"
             f"## Check gaps\nChecks that ran; name at least one gap for each:\n"
@@ -262,11 +374,14 @@ def dispatch_review(packet, prompt, policy, reviewers=REVIEWERS, reviewer=None):
     parsed for the reviewed head. A Grok Bot handoff, an invalid verdict, a moved head, or no available
     reviewer leaves the verdict unrecorded (``handoff_to_orchestrator``, ``invalid_verdict``, ``stale``,
     or ``no_reviewer``)."""
+    packet = prepare_reviewer_evidence(dict(packet), policy)
+    prompt = review_prompt(packet)
     reviewer = reviewer or default_reviewer
     for name in reviewers:
         if name not in REVIEWERS:
             raise Refused(f'reviewer must be one of {REVIEWERS}')
     worktree = Path(packet['worktree'])
+    _write_prompt(worktree, prompt)
     # Dirt that was already present (a test artifact) is not a patch from this review run.
     before_status = _worktree_status(worktree)
     tried = []
@@ -316,6 +431,7 @@ def review_unit(batch_id, unit_id, policy=None, reviewers=REVIEWERS, reviewer=No
         if name not in REVIEWERS:
             raise Refused(f'reviewer must be one of {REVIEWERS}')
     packet = build_packet(batch_id, unit_id, policy)
+    packet = prepare_reviewer_evidence(packet, policy)
     prompt = review_prompt(packet)
     worktree = Path(packet['worktree'])
     tried = []

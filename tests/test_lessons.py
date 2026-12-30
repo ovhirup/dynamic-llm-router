@@ -2,6 +2,7 @@
 from pathlib import Path
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import lessons
 from test_job_dispatch import (
     job_setup,

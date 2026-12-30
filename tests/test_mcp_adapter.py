@@ -2,6 +2,7 @@
 import json
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import mcp_adapter
 
 

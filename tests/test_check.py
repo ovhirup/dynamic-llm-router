@@ -180,6 +180,47 @@ class CheckTests(unittest.TestCase):
         self.assertIn('README.md', stdout)
         self.assertNotIn(PLANTED_VALUE, stdout)
 
+    def test_staged_symlink_to_outside_private_content_keeps_copy_refusal(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text(TERM + '\n')
+        (self.target / 'link.txt').symlink_to(outside)
+        self.git(self.target, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self.commit(self.target)
+                result, stdout = self.check_json(2)
+                self.assertEqual(result['refused'],
+                                 'checkout symlink points outside the disposable copy')
+                self.assertIsNone(result['leak_check'])
+                self.assertNotIn(TERM, stdout)
+
+    def test_staged_symlink_does_not_scan_existing_inside_private_content(self):
+        (self.target / 'existing.txt').write_text(TERM + '\n')
+        self.commit(self.target)
+        base = self.git(self.target, 'rev-parse', 'HEAD').strip()
+        (self.target / 'link.txt').symlink_to('existing.txt')
+        self.git(self.target, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self.commit(self.target)
+                result, stdout = self.check_json(0, '--base', base)
+                self.assertEqual(result['leak_check'], {'status': 'clean', 'findings': []})
+                self.assertNotIn(TERM, stdout)
+
+    def test_regular_staged_worktree_private_content_still_blocks(self):
+        path = self.target / 'regular.txt'
+        path.write_text('clean index content\n')
+        self.git(self.target, 'add', 'regular.txt')
+        path.write_text(TERM + '\n')
+        result, stdout = self.check_json(1)
+        self.assertEqual(result['leak_check'], {
+            'status': 'blocked',
+            'findings': [{'file': 'regular.txt:1', 'kind': 'private_term'}],
+        })
+        self.assertNotIn(TERM, stdout)
+
     def test_working_key_in_staged_path_is_scanned_even_if_now_ignored(self):
         path = self.target / 'added.txt'
         path.write_text('clean\n')

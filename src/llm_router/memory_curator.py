@@ -2,9 +2,12 @@
 from datetime import date
 import difflib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 
 from . import security
 
@@ -153,7 +156,32 @@ def curate_file(repo_root, proposals_path, *, apply=False, today=None):
         raise ValueError('could not read AGENTS.md or valid proposals JSON') from None
     result = curate(original, proposals, today=today)
     if apply and result['text'] != original:
-        target.write_bytes(result['text'].encode('utf-8'))
+        mode = stat.S_IMODE(target.stat().st_mode)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='wb', dir=target.parent,
+                                             prefix=f'.{target.name}.', suffix='.tmp',
+                                             delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(result['text'].encode('utf-8'))
+                handle.flush()
+                os.fchmod(handle.fileno(), mode)
+                os.fsync(handle.fileno())
+            temporary.replace(target)
+            temporary = None
+            # The replacement already succeeded; directory durability is best effort.
+            try:
+                flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+                directory = os.open(target.parent, flags)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     return result
 
 

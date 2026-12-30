@@ -83,6 +83,21 @@ class WaveRunnerTests(unittest.TestCase):
         self.assertEqual(result['deferred'], [])
         json.dumps(result)
 
+    def test_automatic_open_pr_cap_counts_pending_units_before_dispatch(self):
+        self.policy['scheduler'] = {'open_pr_cap_enabled': True, 'open_pr_cap': 1}
+        selected = {'eligible': ['claude'], 'allocation': {
+            'order': ['claude'], 'as_of': '2026-12-27T00:00:00+00:00'}}
+        runner = FakeRunner()
+        with mock.patch('llm_router.selection.select', return_value=selected), \
+                mock.patch.object(wr, '_worker_pin', return_value=None):
+            result = wr.run_batch(self.repo, UNITS[:2], policy=self.policy, batch_id='capped',
+                                  open_prs=[], unit_runner=runner,
+                                  acquire_slot=lambda p, w: ('uncapped', None))
+        self.assertTrue(result['ok'], result)
+        self.assertEqual([c[0] for c in runner.calls], ['api'])
+        self.assertEqual([d['id'] for d in result['deferred']], ['ui'])
+        self.assertIn('open_dlr_pr_cap (1/1)', result['deferred'][0]['reason'])
+
     def test_slot_full_defers_unit_and_wave_continues(self):
         def acquire(policy, worker):
             return ('full', None) if worker == 'codex' else ('uncapped', None)

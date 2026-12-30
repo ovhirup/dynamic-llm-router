@@ -64,13 +64,15 @@ def record_snapshot(policy, rows, now=None):
     return written
 
 
-def load_snapshots(policy=None, worker=None):
+def load_snapshots(policy=None, worker=None, *, unknown_on_error=False):
     """Load historical usage snapshots (optionally filtered to `worker`)."""
     path = snapshots_path(policy)
-    if not path.is_file():
-        return []
+    try:
+        text = path.read_text(errors='replace')
+    except OSError:
+        return None if unknown_on_error else []
     out = []
-    for line in path.read_text(errors='replace').splitlines():
+    for line in text.splitlines():
         if not line.strip():
             continue
         try:

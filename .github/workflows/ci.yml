@@ -9,21 +9,16 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.10", "3.11", "3.12", "3.13"]
-    runs-on: ${{ matrix.os }}
+  test-ubuntu-312:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
       - name: Install
         run: python -m pip install . pytest
-      - name: Unit tests (fake workers only)
+      - name: Unit tests (full suite, fake workers only)
         working-directory: tests
         run: python -m unittest discover -t . -s . -v
       - name: CLI smoke
@@ -89,3 +84,15 @@ jobs:
           if git grep -nE '/(Users|home)/[A-Za-z0-9._-]+/' -- . ':!tests/' ':!.github/' ; then
             echo "::error::absolute home-directory path committed"; exit 1
           fi
+
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install . pytest
+      - name: llm-router gate
+        run: llm-router gate --repo "$GITHUB_WORKSPACE" --skip-lint

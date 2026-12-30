@@ -13,7 +13,10 @@ import hashlib
 import json
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
+
+from . import run_log, security
 
 BOARD_OWNER = '@me'
 BOARD_NUMBER = 2
@@ -164,20 +167,59 @@ def preflight_command(executable='llm-router'):
     return [executable, 'preflight', '--json']
 
 
+def _skip_reason(row):
+    return _text((row or {}).get('reason')) or 'sign_in_failed'
+
+
+def _skip_message(row):
+    """The human preflight message as plain, redacted, single-line text ('' if absent)."""
+    message = (row or {}).get('message')
+    if not isinstance(message, str):
+        return ''
+    return ' '.join(security.redact(message).split())
+
+
+def sign_out_notice(skipped, messages=None):
+    """One-line summary naming each skipped worker, its reason and its preflight message."""
+    if not skipped:
+        return ''
+    messages = messages or {}
+    parts = []
+    for name in sorted(skipped):
+        reason = _text(skipped[name])
+        message = _text(messages.get(name))
+        parts.append(f'{name} ({reason}: {message})' if message else f'{name} ({reason})')
+    return 'Preflight skipped: ' + '; '.join(parts) + '.'
+
+
+def wave_run_log_text(plan):
+    """Wave run-log title and comment; comment carries the sign-out notice when present."""
+    title = _text(plan.get('run_log_title'))
+    comment = _text(plan.get('sign_out_notice'))
+    return {'title': title, 'comment': comment}
+
+
 def run_preflight(run=default_run, executable='llm-router'):
-    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped}. Fails closed."""
+    """Run `llm-router preflight --json` once. Returns {ran, usable, skipped, messages}.
+
+    `skipped[worker]` is the machine reason; `messages[worker]` is the redacted human
+    preflight message, both plain strings so they survive json.dumps and redact_obj.
+    Fails closed.
+    """
     result = run(preflight_command(executable))
     try:
         report = json.loads(result.get('stdout') or '')
         workers = report.get('workers') or {}
         if not isinstance(workers, dict):
             raise ValueError('workers is not a mapping')
-    except (ValueError, AttributeError):
-        return {'ran': True, 'usable': [], 'skipped': {}, 'error': 'preflight output unreadable'}
+    except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+        return {'ran': True, 'usable': [], 'skipped': {}, 'messages': {},
+                'error': 'preflight output unreadable'}
     usable = [name for name, row in workers.items() if (row or {}).get('ok')]
-    skipped = {name: (row or {}).get('reason') or 'sign_in_failed'
-               for name, row in workers.items() if not (row or {}).get('ok')}
-    return {'ran': True, 'usable': usable, 'skipped': skipped}
+    failed = {name: row for name, row in workers.items() if not (row or {}).get('ok')}
+    skipped = {name: _skip_reason(row) for name, row in failed.items()}
+    messages = {name: _skip_message(row) for name, row in failed.items() if _skip_message(row)}
+    return {'ran': True, 'usable': usable, 'skipped': skipped, 'messages': messages}
 
 
 def job_argv(repo_path, task_file, executable='llm-router'):
@@ -201,17 +243,86 @@ def task_file_path(tasks_dir, item):
     return Path(tasks_dir) / f"{slug}-{digest}-{item['number']}.md"
 
 
+def record_job_result(result, *, repository, title, issues, github, private_terms=(), dry_run=False):
+    """Record one completed run-job JSON object using the caller's GitHub transport.
+
+    Pass the decoded saved result, not process stdout or worker output. PID-only and
+    unfinished run-job snapshots return pending without calling GitHub. This is the
+    completion path for asynchronous waves: supply the repository, issue references
+    and run_log_title from the plan once run-job has saved its final result JSON.
+
+    The input result is never changed. Publication status is separate from job status;
+    a privacy block returns a fixed safe reason, never scanner or exception text.
+    Transport errors propagate for caller retry, as in write_run_log. Serialize calls
+    for a shared title; replaying a completed result appends another entry.
+    """
+    if dry_run:
+        return {'status': 'dry_run'}
+    status = _text(result.get('status'))
+    if status in ('finished', 'failed', 'blocked'):
+        outcome = status
+    elif not result.get('finished_at'):
+        return {'status': 'pending'}
+    elif status == 'committed' and result.get('ok'):
+        outcome = 'finished'
+    elif status.startswith('blocked_') or status in (
+            'refused', 'no_tests', 'diff_out_of_scope', 'handoff_to_orchestrator', 'review_rejected'):
+        outcome = 'blocked'
+    elif result.get('ok') is False:
+        outcome = 'failed'
+    else:
+        raise ValueError('Unrecognized completed run-job outcome')
+
+    workers = result.get('workers') or []
+    tests = result.get('tests') or []
+    attempts = result.get('attempts') or []
+    warnings = result.get('warnings') or []
+    reason = (_text(result.get('reason'))
+              or _text(result.get('failure_reason'))
+              or (_text(attempts[-1].get('failure_reason')) if attempts else '')
+              or (_text(warnings[-1]) if warnings else '') or status)
+    entry = run_log.RunEntry(
+        started_at=_text(result.get('started_at')),
+        finished_at=_text(result.get('finished_at')),
+        worker=_text(result.get('worker')) or (_text(workers[-1]) if workers else '') or 'not selected',
+        job_id=_text(result.get('job_id')), issues=issues,
+        commit=_text(result.get('commit')) or 'none',
+        test_result=(_text(result.get('tests_status'))
+                     or (_text(tests[-1].get('status')) if tests else '') or 'not run'),
+        outcome=outcome, reason=reason,
+    )
+    try:
+        number = run_log.write_run_log(repository, title, entry, github, private_terms=private_terms)
+    except run_log.RunLogBlocked:
+        return {'status': 'blocked', 'reason': 'Run log publication blocked by privacy scan'}
+    return {'status': 'written', 'issue_number': number}
+
+
 def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, start=default_start,
-             limit=DEFAULT_LIMIT, dry_run=True, executable='llm-router'):
+             limit=DEFAULT_LIMIT, dry_run=True, executable='llm-router', github=None,
+             run_log_title=None, private_terms=()):
     """Plan (and unless dry_run, start) one overnight wave. Returns the plan dict.
 
     Order of work: preflight first, then the board read, then selection. No job starts if no
     worker passed preflight. The wave size is capped by both `limit` and the number of
     workers that passed preflight, so a failed sign-in removes that worker's slot.
+
+    Terminal results supplied by start are logged when github is configured. The
+    default starter returns only a PID: retain dispatch metadata and mark the log
+    pending for record_job_result rather than inventing a completed outcome.
     """
+    wave_started_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
     preflight = run_preflight(run, executable)
     plan = {'dry_run': bool(dry_run), 'preflight': preflight, 'jobs': [], 'skipped': [],
-            'started': [], 'ok': True}
+            'started': [], 'ok': True,
+            'run_log_title': run_log_title or f'Overnight {wave_started_at[:10]}'}
+    notice = sign_out_notice(preflight.get('skipped') or {}, preflight.get('messages') or {})
+    if notice:
+        plan['sign_out_notice'] = notice
+    if preflight.get('error'):
+        plan['ok'] = False
+        plan['stopped'] = 'preflight_unreadable'
+        return plan
     usable = preflight['usable']
     if not usable:
         plan['ok'] = False
@@ -246,8 +357,27 @@ def run_wave(*, repo_paths, tasks_dir=None, read_board=None, run=default_run, st
         return plan
     if not tasks_dir:
         raise ValueError('tasks_dir is required to start jobs')
+    private_terms = tuple(private_terms)
+    if github is not None and notice and plan['jobs']:
+        log_repo = plan['jobs'][0]['repo']
+        wave = wave_run_log_text(plan)
+        record_job_result(
+            {'started_at': wave_started_at, 'finished_at': wave_started_at, 'status': 'blocked',
+             'ok': False, 'reason': wave['comment'], 'worker': 'preflight', 'job_id': 'wave-preflight',
+             'workers': ['preflight'], 'commit': 'none', 'tests_status': 'not run'},
+            repository=log_repo, title=wave['title'], issues=tuple(),
+            github=github, private_terms=private_terms,
+        )
     Path(tasks_dir).mkdir(parents=True, exist_ok=True)
     for job, item in zip(plan['jobs'], planned):
         Path(job['task_file']).write_text(task_text(item), encoding='utf-8')
-        plan['started'].append(start(job['argv']))
+        job['started_at'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        result = start(job['argv'])
+        plan['started'].append(result)
+        snapshot = {'started_at': job['started_at'], **result}
+        job['run_log'] = record_job_result(
+            snapshot, repository=job['repo'], title=plan['run_log_title'],
+            issues=(job['number'],), github=github, private_terms=private_terms,
+        ) if github is not None else {'status': 'pending', 'reason':
+                                     'Record saved run-job JSON with record_job_result and a GitHub transport'}
     return plan

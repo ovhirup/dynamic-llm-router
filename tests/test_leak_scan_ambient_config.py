@@ -222,6 +222,38 @@ class AmbientDriverTests(unittest.TestCase):
         self._expect_leak_blocked(
             security.leak_check(self.repo, self.base, [], [TERM], cached=True))
 
+    def test_cached_leak_check_skips_outside_symlink_target(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text(TERM + '\n')
+        (self.repo / 'link.txt').symlink_to(outside)
+        self.git(self.repo, 'add', 'link.txt')
+        for state in ('staged', 'committed'):
+            with self.subTest(state=state):
+                if state == 'committed':
+                    self._commit(self.repo)
+                result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+                self.assertEqual(result, {'status': 'clean', 'findings': []})
+
+    def test_cached_leak_check_still_scans_regular_staged_worktree_file(self):
+        path = self.repo / 'regular.txt'
+        path.write_text('clean index content\n')
+        self.git(self.repo, 'add', 'regular.txt')
+        path.write_text(TERM + '\n')
+        result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['findings'], [
+            {'file': 'regular.txt:1', 'kind': 'private_term', 'match': security.mask(TERM)},
+        ])
+
+    def test_cached_leak_check_still_scans_symlink_text_in_diff(self):
+        (self.repo / 'link.txt').symlink_to(f'{TERM}.txt')
+        self.git(self.repo, 'add', 'link.txt')
+        result = security.leak_check(self.repo, self.base, [], [TERM], cached=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['findings'], [
+            {'file': 'link.txt:1', 'kind': 'private_term', 'match': security.mask(TERM)},
+        ])
+
     def test_textconv_working_tree_leak_check(self):
         self._plant_textconv('working')
         self._expect_leak_blocked(security.leak_check(self.repo, self.base, [], [TERM]))

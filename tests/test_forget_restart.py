@@ -1,6 +1,7 @@
 """Tests for forget-and-restart policy for long retry loops (#100)."""
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import forget_restart
 from test_job_dispatch import (
     job_setup,

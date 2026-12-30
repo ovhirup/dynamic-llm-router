@@ -121,7 +121,7 @@ def _worker_pin(policy, role='coder'):
 
 def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=None, quota_left=None,
               assign=None, unit_runner=None, acquire_slot=None, test_runner=None, orchestrator=None,
-              orchestrator_decision=None, record_decision=None, role=None):
+              orchestrator_decision=None, record_decision=None, role=None, open_prs=None):
     """Assign, create worktrees, run waves, gate after each wave; returns a JSON-serialisable summary.
 
     quota_left: {worker: n} or callable(units, policy) -> {worker: n} (default: current meter evidence).
@@ -131,6 +131,7 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
     Automatic assignment honours the setup role/default worker pin (#212); an explicit assignment wins.
     record_decision(orchestrator_decision) logs a deferred orchestrator switch after the units and
     assignment checks pass.
+    open_prs: injected open PR records for the opt-in open-PR cap (#587); default lists them with gh.
     """
     policy = policy or config.load_policy()
     detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
@@ -147,13 +148,21 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
         raise Refused(f'bad units: {error}')
     automatic = assignment is None and assign is None and quota_left is None
     allocations, pins = {}, {}
+    cap_prs, cap_warning = None, None
     if automatic:
-        from . import allocation_dispatch
-        allocations = {unit['id']: allocation_dispatch.plan_unit(unit, policy) for unit in units}
-        pins = {unit['id']: _worker_pin(policy, unit['role']) for unit in units}
-        for uid, plan in allocations.items():
-            if pins[uid] is not None:
-                allocation_dispatch.apply_pin(plan, pins[uid])
+        from . import allocation_dispatch, job_dispatch, scheduler
+        cap_prs, cap_warning = job_dispatch.open_pr_snapshot(policy, repo, open_prs=open_prs)
+        pending = []
+        for unit in units:
+            cap_args = {} if cap_prs is None else {'repo': repo, 'open_prs': cap_prs + pending}
+            plan = allocations[unit['id']] = allocation_dispatch.plan_unit(unit, policy, **cap_args)
+            pin = pins[unit['id']] = _worker_pin(policy, unit['role'])
+            if pin is not None and plan.get('dispatch_reason') != 'open_pr_cap':
+                allocation_dispatch.apply_pin(plan, pin)
+            kind = job_dispatch.scheduled_unit_kind(role=unit['role'])
+            if cap_prs is not None and plan['worker'] in task_dag.PARALLEL_POOL \
+                    and scheduler.holds_for_open_pr_cap(kind):
+                pending.append({'dlr': True, 'state': 'open', 'pending_unit': unit['id']})
         assignment = {uid: plan['worker'] for uid, plan in allocations.items()}
     elif assignment is None:
         left = quota_left(units, policy) if callable(quota_left) else \
@@ -184,7 +193,9 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
         if worker in task_dag.PARALLEL_POOL:
             runnable[unit['id']] = worker
             continue
-        why = (allocations.get(unit['id']) or {}).get('pin_blocked') or (
+        alloc = allocations.get(unit['id']) or {}
+        held = alloc.get('dispatch_reason') == 'open_pr_cap'
+        why = alloc.get('pin_blocked') or (f"held: {alloc['stop_reason']}" if held else None) or (
             'no parallel-pool worker with quota' if worker is None else
             f'worker {worker!r} is not in the parallel pool (orchestrator handles it)')
         deferred.append({'id': unit['id'], 'worker': worker, 'status': 'deferred_to_orchestrator', 'reason': why})
@@ -200,6 +211,8 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
         summary['orchestrator_decision'] = orch_module.decision_summary(orchestrator_decision)
     if automatic:
         summary['allocations'] = allocations
+    if cap_warning:
+        summary.setdefault('warnings', []).append(cap_warning)
     if not runnable:
         stall = {
             'stalled': True,
@@ -250,15 +263,17 @@ def run_batch(repo, units, assignment=None, base='HEAD', policy=None, batch_id=N
                 results.append(record)
                 continue
             if automatic:
-                plan = allocation_dispatch.plan_unit(by_id[uid], policy)
+                cap_args = {} if cap_prs is None else {'repo': repo, 'open_prs': cap_prs}
+                plan = allocation_dispatch.plan_unit(by_id[uid], policy, **cap_args)
                 pin = pins[uid]
-                if pin is not None:
+                if pin is not None and plan.get('dispatch_reason') != 'open_pr_cap':
                     allocation_dispatch.apply_pin(plan, pin)
                 summary['allocations'][uid] = plan
                 record['allocation'] = plan
                 if plan['worker'] is None:
                     record.update(ok=False, status='deferred_allocation',
-                                  reason=plan.get('pin_blocked') or 'no eligible parallel worker in refreshed allocation')
+                                  reason=plan.get('pin_blocked') or plan.get('stop_reason')
+                                  or 'no eligible parallel worker in refreshed allocation')
                     summary['deferred'].append(dict(record))
                     results.append(record)
                     continue

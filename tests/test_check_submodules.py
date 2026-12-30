@@ -428,6 +428,74 @@ class SubmoduleCheckTests(unittest.TestCase):
         self.assertIsNone(result['tests'])
         self.assertNotIn(TERM, stdout)
 
+    def _gitlink_sha(self, treeish, path):
+        row = self.git(self.target, 'ls-tree', treeish, path).strip()
+        meta = row.split('\t', 1)[0]
+        parts = meta.split()
+        self.assertEqual(parts[0], '160000', row)
+        return parts[-1]
+
+    def _readd_unrelated_submodule_p5_probe(self, *, remove_git_modules):
+        readme = self.sub / 'README.md'
+        if readme.exists():
+            readme.unlink()
+            self.commit(self.sub, 'drop README before p5 re-add')
+            self.commit(self.target, 'bump vendor/lib for p5 re-add')
+        base = self.git(self.target, 'rev-parse', 'HEAD').strip()
+        original_head = self.git(self.sub, 'rev-parse', 'HEAD').strip()
+        self.git(self.target, 'rm', '-r', 'vendor/lib')
+        if remove_git_modules:
+            modules = self.target / '.git' / 'modules'
+            if modules.exists():
+                shutil.rmtree(modules)
+        other = self.root / 'unrelated'
+        other.mkdir()
+        self.git(other, 'init', '-q', '-b', 'main')
+        (other / 'readme.md').write_text(TERM + '\n')
+        self.commit(other, 'unrelated')
+        other_commit = self.git(other, 'rev-parse', 'HEAD').strip()
+        self.git(self.target, 'submodule', 'add', '--force', str(other), 'vendor/lib')
+        self.commit(self.target, 're-add submodule')
+        return base, original_head, other, other_commit
+
+    def test_p5_readd_base_present_unrelated_readme_checked_out_blocks(self):
+        """P5 (#304): recorded base commit in the store blocks when unrelated readme.md is checked out."""
+        base, _original_head, other, other_commit = self._readd_unrelated_submodule_p5_probe(
+            remove_git_modules=False,
+        )
+        sub = self.target / 'vendor/lib'
+        self.git(sub, 'remote', 'add', 'planted', str(other))
+        self.git(sub, 'fetch', 'planted')
+        self.git(sub, 'checkout', '--detach', other_commit)
+        self.assertEqual(self.git(sub, 'rev-parse', 'HEAD').strip(), other_commit)
+        recorded_sha = self._gitlink_sha(base, 'vendor/lib')
+        self.assertEqual(
+            subprocess.run(['git', '-C', str(sub), 'cat-file', '-e', f'{recorded_sha}^{{commit}}'],
+                           env={**os.environ, 'GIT_ALLOW_PROTOCOL': 'file'}).returncode,
+            0,
+        )
+        self.assertIn(TERM, (sub / 'readme.md').read_text())
+        result, stdout = self.check_json(1, '--base', base)
+        self.assertEqual(result['leak_check']['status'], 'blocked')
+        self.assertEqual(
+            result['leak_check']['findings'],
+            [{'file': 'vendor/lib/readme.md:1', 'kind': 'private_term'}],
+        )
+        self.assertNotIn(TERM, stdout)
+
+    def test_p5_readd_force_reuses_stored_module_repo_keeps_original_head(self):
+        """P5 (#304): force re-add reuses `.git/modules`; checkout stays on the original submodule HEAD."""
+        base, original_head, _other, other_commit = self._readd_unrelated_submodule_p5_probe(
+            remove_git_modules=False,
+        )
+        sub = self.target / 'vendor/lib'
+        self.assertNotEqual(original_head, other_commit)
+        self.assertEqual(self.git(sub, 'rev-parse', 'HEAD').strip(), original_head)
+        result, stdout = self.check_json(0, '--base', base)
+        self.assertEqual(result['leak_check']['status'], 'clean')
+        self.assertEqual(result['leak_check']['findings'], [])
+        self.assertNotIn(TERM, stdout)
+
     def test_submodule_change_reaches_review_packet(self):
         (self.target / 'DONE_CHECK.md').write_text('Every branch is checked.\n')
         (self.sub / 'README.md').write_text('sub change\n')

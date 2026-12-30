@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import model_news
 
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
