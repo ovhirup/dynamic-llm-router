@@ -446,6 +446,10 @@ Draft until a real run is recorded: [docs/demo.md](docs/demo.md).
 
 ## Development
 
+[Top-level task files](tasks/) record development work for this repository. The [vault](vault/)
+is a template for router notes, not a required setup step. For the public tutorial use the separate
+[sample tasks](examples/demo/tasks/) that the quickstart copies into its disposable repository.
+
 ```bash
 python -m venv .venv && .venv/bin/pip install -e . pytest
 source .venv/bin/activate
