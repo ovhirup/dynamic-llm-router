@@ -429,13 +429,13 @@
     (workers || []).forEach(function (w) {
       const card = document.createElement("div");
       card.className = "worker-card";
-      const used = w.used_pct != null ? w.used_pct : 0;
+      const used = Number.isFinite(w.used_pct) ? w.used_pct : null;
       const badgeClass = "badge " + (w.status || "idle");
       const remaining = remainingResetSeconds(w, generatedAt, null, workerResetClocks);
       card.innerHTML =
         "<h3>" + escapeHtml(w.label || w.id) + "</h3>" +
         "<span class=\"" + badgeClass + "\">" + escapeHtml(w.status || "idle") + "</span>" +
-        "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used) + "%\"></span></div>" +
+        "<div class=\"gauge\" aria-hidden=\"true\"><span style=\"width:" + Math.min(100, used || 0) + "%\"></span></div>" +
         "<p class=\"meta\">Utilization <strong>" + fmtPct(used) + "</strong> · Burn " + fmtRate(w.burn_rate_pct_per_hour) + "</p>" +
         "<p class=\"meta\">Reset in <strong data-reset-worker=\"" + escapeHtml(w.id) + "\">" + formatCountdown(remaining) + "</strong></p>" +
         "<p class=\"meta\">Active jobs: <strong>" + (w.active_jobs != null ? w.active_jobs : "—") + "</strong></p>";
