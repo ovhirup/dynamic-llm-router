@@ -79,8 +79,8 @@ baseline in the harness. Related: #26 #55 #12 #13 #60.
 ## (g) Self-learning router (no fine-tuning)
 Learns from its own outcomes: feedback loop updates worker scorecards; adaptive routing weights (bandit-style
 exploration with a safety floor); drift detection when a worker's quality drops; every weight change validated by
-the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning** remains
-the decision across setups. The 16 GB Mac is an illustrative evaluation setup, not a hardware requirement. Smaller
+the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning** because
+frontier models outpace it. The 16 GB Mac is an illustrative evaluation setup, not a hardware requirement. Smaller
 local models or remote workers without a local model can use the same feedback loop. Related: #49 #56 #53-#55.
 
 ## (h) External tool integrations (plugins)

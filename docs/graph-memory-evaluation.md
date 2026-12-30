@@ -18,4 +18,4 @@ This evaluation uses an Apple Silicon M4 Mac with **16 GB unified RAM** and loca
 ## 3. Decision
 
 1. **Keep the plain-markdown Obsidian vault (`vault/` + `brain_wiki.py` #93 + `vault_mcp.py` #50) as the sole Router Brain store.** It uses zero model tokens, zero background daemons, and zero external dependencies while preserving 100% git auditability and secret scanning.
-2. **Defer Graphiti/Zep and Letta:** Do not add a graph DB or Letta server to the Router Brain; the 16 GB M4 Mac is an example evaluation setup, not a hardware requirement. Revisit temporal graph indexing only if the vault exceeds **10,000+ notes** and keyword/hierarchical search (`context_navigator.py`, #115) becomes a measured bottleneck in the evaluation harness (#61).
+2. **Defer Graphiti/Zep and Letta:** Do not add a graph DB or Letta server to the Router Brain because of the additional daemon/database, LLM calls per update, and weaker git auditability. Revisit temporal graph indexing only if the vault exceeds **10,000+ notes** and keyword/hierarchical search (`context_navigator.py`, #115) becomes a measured bottleneck in the evaluation harness (#61).
