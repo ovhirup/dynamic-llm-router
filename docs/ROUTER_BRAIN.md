@@ -12,8 +12,9 @@ No capable worker sits idle while it has quota and there is eligible work. Grok 
 - **Assign** with a score per (unit, worker): capability for class (scorecard) x remaining-quota headroom vs
   week-curve pace x freshness of meter reading. Highest quality first; overflow goes to the next eligible worker
   instead of waiting.
-- **Concurrency caps** per worker (config): Claude 2-3, Grok Build 2, Codex 2, Cursor 2, local 1 (M4 16 GB fits one
-  large local model; never two).
+- **Concurrency caps** per worker (config): Claude 2-3, Grok Build 2, Codex 2, Cursor 2, local 1 to limit memory
+  contention. An M4 Mac with 16 GB RAM is an illustrative evaluation setup, not a requirement or a model-fit guarantee;
+  a smaller local model or remote workers without a local model are alternatives.
 - **Isolation:** one git worktree + branch per unit (`dlr/<issue>-<worker>`). Never push.
 - **Merge queue:** finished units go to a local queue; tests + diff-scope gate + stronger-model review (#12, #13), then
   a human "yes" before any push/merge.
@@ -78,8 +79,9 @@ baseline in the harness. Related: #26 #55 #12 #13 #60.
 ## (g) Self-learning router (no fine-tuning)
 Learns from its own outcomes: feedback loop updates worker scorecards; adaptive routing weights (bandit-style
 exploration with a safety floor); drift detection when a worker's quality drops; every weight change validated by
-the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning**
-(16 GB Mac, and frontier models outpace it). Related: #49 #56 #53-#55.
+the harness before applying; human-readable change log in the Obsidian vault. **No local model fine-tuning** remains
+the decision across setups. The 16 GB Mac is an illustrative evaluation setup, not a hardware requirement. Smaller
+local models or remote workers without a local model can use the same feedback loop. Related: #49 #56 #53-#55.
 
 ## (h) External tool integrations (plugins)
 Once public, DLR lets users plug in productivity tools over MCP via a simple plugin manifest: name, capabilities
