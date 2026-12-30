@@ -112,17 +112,22 @@ exported in the shell that starts DLR does reach the Claude worker by default, b
 policy keeps `CLAUDE_` variables for that worker (`env_keep_prefixes.claude`); DLR passes it through
 unchanged.
 
-## 3. Local models and 16 GB RAM notes (Apple Silicon M4)
+## 3. Local model sizing examples
+
+The 16 GB Apple Silicon M4 measurements below are examples, not minimum requirements. With less
+memory, choose a smaller model supported by your runner and adjust its preset, or skip local-model
+workers entirely. The [no-account quickstart](../README.md#quickstart-no-ai-account-needed) uses
+the demo worker without downloading a model.
 
 - **`aider-ollama`** (`src/llm_router/examples/workers/aider-ollama.json`): runs `aider` with
   `--model ollama_chat/qwen2.5-coder:14b` (~9 GB RAM); used for `mechanical` and `draft` tasks.
-  On macOS 27, install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
+  macOS 27 example only: install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
 - **`nativ`** (`io.github.blaizzy.nativ`), macOS (Apple Silicon) only: local MLX server exposing OpenAI- and Anthropic-compatible
   endpoints (`/v1/models`, `/v1/chat/completions`), tested with
   `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit` (~9 GB RAM).
 - **`developer`**: built-in OpenAI-compatible HTTP draft worker (`developer.enabled` + `developer.endpoint`)
   for short draft text (`<= draft_max_chars`).
-- **Single-model RAM guard:** on a 16 GB machine, only **one** `>=14B` local model may be loaded at a time
+- **Single-model RAM guard:** the router runs only **one** local-model job at a time
   (`concurrency: 1` across local workers). A second concurrent local job is refused/deferred with `local_busy`.
 - **Hark (`com.harklabs.hark.mac`):** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
@@ -142,7 +147,7 @@ pipx install aider-chat
 # Small option for machines with 8 GB of RAM or less
 ollama pull qwen2.5-coder:1.5b
 
-# Default preset model; needs about 9 GB of free RAM (16 GB machine recommended)
+# Default preset model; needs about 9 GB of free RAM (16 GB machine is an example, not a minimum)
 ollama pull qwen2.5-coder:14b
 ```
 
@@ -170,7 +175,7 @@ ollama pull qwen2.5-coder:14b
   selection GETs `<base_url>/v1/models` (2 s timeout, no proxies, no redirects). An unreachable server,
   non-200 reply or invalid JSON gives reason `server_not_running`; a model missing from `data[].id`
   (exact or `/`-suffix match) gives `model_not_present`. Tested with
-  `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit`, which uses about 9 GB of RAM on a 16 GB M4 Mac;
+  `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit`, example: about 9 GB of RAM on a 16 GB M4 Mac;
   start Nativ and load the model before routing work to it.
 - [opencode](../src/llm_router/examples/workers/opencode.json): `opencode run {prompt}`, explicit arg delivery.
   Warning: prompt passed in argv: visible to other local users in the process list.
@@ -192,8 +197,8 @@ it still requires `aider` and a configured local model. No detection step execut
 
 ## Single local model guard (`local_busy`)
 
-A 16 GB RAM machine cannot hold two >=14B local models at once, so the router never runs two local model
-jobs concurrently. Local model workers are `developer`, `aider-ollama`, `nativ` and `local`, plus any worker
+To avoid memory contention, the router never runs two local-model jobs concurrently, regardless of
+installed RAM. Local model workers are `developer`, `aider-ollama`, `nativ` and `local`, plus any worker
 whose name starts with `aider-ollama` or `nativ`. Besides its own `run_task.concurrency` slot, every local
 model job takes an exclusive, non-blocking flock on `local_model.lock` under `run_task.slot_dir` (shared
 across all router processes, released when the job ends or its process exits).
