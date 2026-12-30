@@ -3,6 +3,7 @@ import subprocess
 import unittest
 from unittest import mock
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import fail_first, job_dispatch as jd
 from test_job_dispatch import (
     git,

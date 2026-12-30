@@ -4,6 +4,19 @@ You choose your own worker order. These config fragments are also packaged under
 `src/llm_router/examples/workers/`; merge a fragment into `config.json` and add its worker to `worker_order`.
 Flags must be checked against your installed CLI version before use.
 
+## Shared worker rules
+
+Every `run-job` worker receives the same packaged
+[DLR worker rules](../src/llm_router/examples/skills/dlr-worker-rules.md), including Claude,
+Codex, and Cursor (`cursor`). `shared_skills.render_worker_rules()` loads and redacts this source;
+the common job context includes its full text and source reference on initial dispatch,
+retries, and worker handoffs. Missing or empty rules stop prompt planning.
+
+The pack is mandatory for every task class, separate from optional task-class skills/plugins.
+Edit the shared file to update worker workflow and safety rules. Repository maps still provide
+project context and task briefs still define scope and focused checks. The router owns the full
+test gate, independent review, local commits, and human approval gates; the pack does not change them.
+
 ## 1. Per-worker reference (meter source, cap, and class rank)
 
 There is no default order: `worker_order` is empty until you set it (see the README's minimal config).
@@ -39,22 +52,39 @@ without probing sign-in. Human publication approval remains a separate gate for 
 
 ## 2. Claude account safety rule and sign-in preflight
 
-Only the personal Claude Pro account is allowed; an employer account is never used for routed jobs.
+By default, sign-in preflight requires a personal Claude account. The job-time personal-account rule
+is controlled separately by `claude_account_check.enabled` (opt-in).
 Before every Claude job (when `claude_account_check` is enabled), `claude_account.check()` inspects the
 signed-in profile (`~/.claude.json`) against the configured personal allowlist (`personal_domains` or
-exact `allowed_emails` outside the repo). Any mismatch, employer domain, or unreadable profile marks
+exact `personal_emails` outside the repo). Any mismatch or unreadable profile marks
 `claude` ineligible for that job (`claude_account_<reason>`) and logs the reason. The check runs before
 every job and is never cached across sessions.
 
+For a personal account on a custom domain, merge this one-line configuration into your external router
+configuration, replacing the synthetic address with your own:
+
+```json
+{"claude_account_check": {"personal_emails": ["me@personal.example"]}}
+```
+
+This exact-email allowlist applies to both checks; `claude_account_check.personal_domains` can allow
+an entire personal domain instead. The usual personal domains (such as Gmail) remain allowed unless
+you explicitly set `personal_domains`, which replaces the defaults (an empty list allows exact emails
+only). Preserve any existing keys in `claude_account_check` when merging.
+
+`claude_account_check.preflight` is a boolean that defaults to `true`, independently of `enabled`.
+To disable only the preflight personal-account rule, set `"preflight": false` in that object.
+Live sign-in and expiry checks still run; the job-time rule controlled by `enabled` is unchanged.
+
 That profile check is not enough on its own: the saved email can still look personal after the live
 Claude Code login has expired. Anthropic's ordinary `/login` has a fixed end date, and using Claude
-Code does not extend it. Before an overnight lane, run `llm-router preflight` and fix any
-failure with the owner before the run starts. The command:
+Code does not extend it. Before an overnight lane, run `llm-router preflight` and follow the reported
+installation, account-policy, or sign-in remedy before the run starts. The command:
 
 - checks each cloud worker's live sign-in with a cheap CLI call (Claude: `claude auth status --text`
   plus `claude -p 'say ok' --max-turns 1`; Codex: `codex login status`; Cursor: `cursor-agent status`;
   Grok Build: `grok -p 'say ok' --max-turns 1`, because that CLI has no status subcommand);
-- confirms Claude is the personal account;
+- confirms Claude is on the personal-account allowlist unless `claude_account_check.preflight` is false;
 - fails if Claude's earlier `Sign-in ends` date is within 48 hours (UTC midnight of that date), or if
   the status says the login may have ended;
 - prints the result in plain words and exits non-zero when any worker fails, so you can fix the
@@ -65,21 +95,29 @@ forced that worker) anyone who fails.
 
 ### Durable Claude token
 
-`claude setup-token` issues a one-year OAuth token for headless use. Store it only in the macOS
-login keychain as a generic password, service `claude-code-oauth-token`, account = your Mac user.
-Never put it in `config.json`, `repos.json`, `.env`, or chat. When that keychain item exists, the
-Claude worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only,
-read with `security find-generic-password -s claude-code-oauth-token -w`. The value is never
-logged, never placed on argv, and never written to disk. If the item is absent, Claude uses the
-ordinary `/login`. The official `setup-token` token cannot be used with `--bare`, Remote Control,
-or claude.ai connectors.
+`claude setup-token` issues a one-year OAuth token for headless use. Never put it in `config.json`,
+`repos.json`, `.env`, or chat. The official `setup-token` token cannot be used with `--bare`,
+Remote Control, or claude.ai connectors.
+
+**macOS only:** store the token only in the macOS login keychain as a generic password, service
+`claude-code-oauth-token`, account = your Mac user. When that keychain item exists, the Claude
+worker's headless subprocess receives `CLAUDE_CODE_OAUTH_TOKEN` in its environment only, read with
+`security find-generic-password -s claude-code-oauth-token -w`. The value is never logged, never
+placed on argv, and never written to disk. If the item is absent, Claude uses the ordinary `/login`.
+
+**Linux and other Unix:** DLR has no token store here, so the keychain step does not apply. Run
+`claude` once as the user that runs DLR and sign in with the ordinary `/login`; headless Claude jobs
+then use that sign-in. DLR does not load a token from a file. A `CLAUDE_CODE_OAUTH_TOKEN` already
+exported in the shell that starts DLR does reach the Claude worker by default, because the default
+policy keeps `CLAUDE_` variables for that worker (`env_keep_prefixes.claude`); DLR passes it through
+unchanged.
 
 ## 3. Local models and 16 GB RAM notes (Apple Silicon M4)
 
 - **`aider-ollama`** (`src/llm_router/examples/workers/aider-ollama.json`): runs `aider` with
   `--model ollama_chat/qwen2.5-coder:14b` (~9 GB RAM); used for `mechanical` and `draft` tasks.
   On macOS 27, install with `scipy>=1.16` (`uv tool install --force aider-chat --with 'scipy>=1.16'`).
-- **`nativ`** (`io.github.blaizzy.nativ`): local MLX server exposing OpenAI- and Anthropic-compatible
+- **`nativ`** (`io.github.blaizzy.nativ`), macOS (Apple Silicon) only: local MLX server exposing OpenAI- and Anthropic-compatible
   endpoints (`/v1/models`, `/v1/chat/completions`), tested with
   `mlx-community/Qwen2.5-Coder-14B-Instruct-4bit` (~9 GB RAM).
 - **`developer`**: built-in OpenAI-compatible HTTP draft worker (`developer.enabled` + `developer.endpoint`)
@@ -89,14 +127,40 @@ or claude.ai connectors.
 - **Hark (`com.harklabs.hark.mac`):** local dictation and meeting transcription (`hark-mcp`), used only as a
   task-input source plugin (#19 / #76), **never** as a coding LLM worker.
 
+### Local models on Linux
+
+Nativ needs Apple Silicon, so it does not run on Linux. On Linux, use the `aider-ollama` preset with
+Ollama instead:
+
+```sh
+# Install Ollama (official install script; it sets up the ollama service)
+curl -fsSL https://ollama.com/install.sh | sh
+
+# Install aider (needs pipx; on Debian/Ubuntu: sudo apt install pipx)
+pipx install aider-chat
+
+# Small option for machines with 8 GB of RAM or less
+ollama pull qwen2.5-coder:1.5b
+
+# Default preset model; needs about 9 GB of free RAM (16 GB machine recommended)
+ollama pull qwen2.5-coder:14b
+```
+
+- `qwen2.5-coder:1.5b`: about 2 GB of RAM, so it fits on a machine with 8 GB of RAM or less. Good for
+  `mechanical` and `draft` tasks, not for feature work. To use it, change `--model` in your copy of the
+  `aider-ollama` preset to `ollama_chat/qwen2.5-coder:1.5b`.
+- `qwen2.5-coder:14b`: about 9 GB of RAM; this is the model the `aider-ollama` preset uses by default.
+- Ollama listens on `http://127.0.0.1:11434`. If yours runs elsewhere, set `OLLAMA_API_BASE`, which the
+  preset passes through to aider.
+
 ## 4. Packaged worker presets
 
 - [aider](../src/llm_router/examples/workers/aider.json): `aider --yes-always --no-auto-commits --no-gitignore --message-file {prompt_file}`;
   file delivery, explicitly unmetered.
 - [aider with Ollama](../src/llm_router/examples/workers/aider-ollama.json): adds `--model ollama_chat/qwen2.5-coder:14b`;
   allows parent `OLLAMA_API_BASE` plus essential environment variables, explicitly unmetered.
-- [Nativ](../src/llm_router/examples/workers/nativ.json): aider against a local [Nativ](https://github.com/Blaizzy/nativ)
-  (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
+- [Nativ](../src/llm_router/examples/workers/nativ.json), macOS (Apple Silicon) only: aider against a local
+  [Nativ](https://github.com/Blaizzy/nativ) (`io.github.blaizzy.nativ` 0.4.3) MLX server through its OpenAI-compatible API:
   `aider ... --openai-api-base {base_url}/v1 --model openai/{model} --message-file {prompt_file}`;
   file delivery, `concurrency: 1`, explicitly unmetered. Worker fields:
   - `base_url` (default `http://127.0.0.1:8080`): an `http://` or `https://` URL; expands `{base_url}`.
@@ -116,7 +180,7 @@ or claude.ai connectors.
 ## Role-based routing & direct Claude Code tips (#135)
 
 DLR can split work by role (`--role {planner,coder,searcher,judge,advisor}`):
-- `planner`, `judge`, and `advisor` route to the strongest available worker (`claude > grok-build > codex`).
+- `planner`, `judge`, and `advisor` route to the strongest available worker (`claude > grok-build > codex > cursor`).
 - `coder` routes to the next worker with budget (`codex > grok-build > cursor > claude > aider-ollama`).
 - `searcher` routes to local/cheaper workers first (`aider-ollama > developer > cursor`).
 - When a `coder` hits repeated identical errors or a loop, DLR escalates a transcript summary to the `advisor` role and feeds its guidance back to the `coder`.

@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router import agent_map, cli
 from test_job_dispatch import (
     git,

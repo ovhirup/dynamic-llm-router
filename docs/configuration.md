@@ -24,7 +24,7 @@ Relative paths in the config resolve against the **state dir**, except `run_task
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `timezone` | `"local"` | IANA zone (e.g. `"Europe/Berlin"`) for display, quota resets and screen parsing. |
-| `worker_order` | `[]` | User-chosen preference order; empty means no workers configured. Run `llm-router init`. |
+| `worker_order` | `[]` | User-chosen preference order; empty means no workers configured. Run `llm-router init`. Without a `--role`, eligible workers with fresh meters are ranked by lowest % used (in 5-point bands), then soonest reset, then this order among unpaced metered workers. Workers without a fresh meter, grok-family workers (placed by the week curve) and the orchestrator keep their places. When no candidate has a usable fresh meter but workers are still eligible (for example `unmetered_workers`), selection keeps this order with `routing.mode` `worker_order` and no invented percentages. Stale or unknown metered workers stay excluded under quota safety; the run is deterministic (`no_eligible_worker` when nobody is eligible) and does not crash. A refill deadline from `allocation.reset_rule` still comes first. Role selection (`--role`) keeps its role score. `select` output includes `routing`: the chosen worker, each candidate's `percent_used` and `reset_at` (or `unknown`), and why that worker won. When grok-family pacing leaves a pool member later despite lower usage, `routing.why` names pacing and `worker_order`, not lowest-percent usage. |
 | `class_order.<class>` | unset | Per-class order for `feature`, `bugfix`, `review`, `mechanical`, `draft`, used when `select`, `run-task` or `run-job` gets `--class`. A class without an entry uses `worker_order`. `grok-bot` (the orchestrator) is always appended last, is never quota-gated, and may only appear last. When every other worker in the class is out, the run returns `status: handoff_to_orchestrator` with `task_file` (exit 0) instead of refusing. Without `--class` the flat `worker_order` behaviour is unchanged. |
 | `never` | `[]` | CLIs that must never run. They are refused as workers and shadowed by refusing PATH shims inside worker environments. |
 | `ineligible` | `{}` | `{"worker": "reason"}`: temporarily take a worker out without editing the order. |
@@ -46,7 +46,7 @@ Relative paths in the config resolve against the **state dir**, except `run_task
 | `timeouts_seconds`, `stall_seconds`, `kill_grace_seconds` | Wall-clock limit, no-output watchdog and SIGTERM→SIGKILL grace. |
 | `pacing.warn_percent` / `pacing.refuse_full_percent` | 70 / 85 by default. |
 | `max_prompt_chars` | Maximum assembled prompt length in characters, default 100000. Checked before each worker launch, including Claude continuations; counts the brief, task, prefix, router extra text and Stackwich tail. Oversized prompts are refused before delivery or execution. |
-| `concurrency.<worker>` | Max simultaneous runs of that worker across all router processes (`null` or absent = uncapped; custom workers may set `workers.<name>.concurrency`). Default `developer: 1`: the local model takes the whole 16GB machine. A capped worker that is full is skipped for the next eligible worker; if none is free the run is refused before anything starts. Slots are `flock`ed files under `slot_dir` (state dir, default `state/slots`) and free themselves when the run ends or the process dies. |
+| `concurrency.<worker>` | Max simultaneous runs of that worker across all router processes (`null` or absent = uncapped; custom workers may set `workers.<name>.concurrency`). Default `developer: 1`: local runs are serialized to limit memory contention; a 16 GB machine is an illustrative setup, not a requirement. A smaller local model or remote workers without a local model are alternatives. A capped worker that is full is skipped for the next eligible worker; if none is free the run is refused before anything starts. Slots are `flock`ed files under `slot_dir` (state dir, default `state/slots`) and free themselves when the run ends or the process dies. |
 | `prompt_prefix` | Text prepended to ordinary worker tasks; for Claude, included outside the fenced task after its effort, file-reading, checklist and time brief. Sentences demanding written reasoning are stripped from the Claude handoff; the rest of the line is kept. |
 | `claude_continuations` | Automatic fresh Claude invocations for open final checkboxes: default 2, hard cap 3, sharing its wall-clock budget. No checklist means no retry. |
 | `claude_allow_raised_effort` | Default false. Claude uses `--effort low` for draft and `--effort medium` for full, overwriting existing flags. True permits explicit `xhigh` or `max` in the argv template; `{claude_effort}` expands to the selected effort. |
@@ -185,3 +185,19 @@ Claude is excluded from the default; its explicit opt-in and experimental meter 
 `--workers codex,aider --non-interactive` explicitly chooses order. `--never claude`, `--meters codex,cursor`,
 `--dry-run` and `--force` are supported. Non-interactive init without --workers exits 2. Force makes an
 owner-only timestamped config backup; repos.json and private_terms.txt are written only when missing.
+
+## Open PR admission and reviewer evidence
+
+Coding jobs for a linked issue are refused when an open router PR already exists; use class `revision`
+to reuse its branch. If GitHub PR listing is unavailable (including repositories without remotes), local
+job admission proceeds with a warning. Publishing fails closed: `push` refuses when it cannot list PRs
+to check for duplicates. The optional scheduler open-PR cap also admits with a warning when listing fails.
+
+Before review, the router stages complete reports and test logs under `.llm-router-review-evidence/`
+and lists their worktree-relative paths in the prompt. This directory is excluded through local Git
+metadata. Revision reviews automatically include earlier job records, review notes and retained evidence
+for the same repository, branch and issue whose commits are ancestors of the revision base. Current job
+evidence is retained under the jobs directory so pruning a worktree does not erase the next review's
+inputs. Files in `revision-evidence/` and `WORKFLOW-*-report.md` are also discovered as previous evidence.
+Missing referenced evidence or failed tests block reviewer invocation; a passing command with empty output
+remains valid.

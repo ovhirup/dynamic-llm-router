@@ -4,6 +4,7 @@ The scorer remains pure. Sidecar IO is restricted to the explicit output directo
 included in dispatch logs or sidecars.
 """
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -215,11 +216,25 @@ def apply_pin(plan, pin):
     return plan
 
 
-def plan_unit(unit, policy):
-    """Allocate a full-size unit for its role, preserving capability constraints."""
-    from . import scheduler, selection, task_dag
-    chars = (policy.get('developer') or {}).get('draft_max_chars', 4000) + 1
+def plan_unit(unit, policy, repo=None, open_prs=None):
+    """Allocate a full-size unit for its role, preserving capability constraints.
+
+    With repo given and scheduler.open_pr_cap_enabled, a coding unit is held (worker None,
+    dispatch_reason open_pr_cap) at or above the open DLR PR cap; review/judge/merge units are not.
+    If open PRs cannot be listed the unit is admitted (see job_dispatch.open_pr_admission).
+    """
+    from . import job_dispatch, scheduler, selection, task_dag
     role = unit.get('role', 'coder')
+    if repo is not None:
+        kind = job_dispatch.scheduled_unit_kind(role=role)
+        admission = job_dispatch.open_pr_admission(policy, repo, kind, open_prs=open_prs)
+        if admission is not None and not admission['admitted']:
+            return {'as_of': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                    'role': role, 'worker': None, 'order': [],
+                    'excluded': {}, 'scores': {}, 'actions': [], 'reasons': {},
+                    'dispatch_reason': 'open_pr_cap',
+                    'stop_reason': (f'open_dlr_pr_cap ({admission["open_count"]}/{admission["cap"]})')}
+    chars = (policy.get('developer') or {}).get('draft_max_chars', 4000) + 1
     result = selection.select(chars, policy=policy, cached_only=True, role=role)
     source = result['allocation']
     plan = minimal_plan(result, source['order'], source['as_of'])

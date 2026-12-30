@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
+import helpers  # noqa: F401  (bootstrap before importing llm_router)
 from llm_router.task_dispatch import failure_fields, failure_reason, stderr_tail
 
 

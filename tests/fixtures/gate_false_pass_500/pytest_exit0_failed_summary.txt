@@ -1,0 +1,4 @@
+F
+=========================== short test summary info ============================
+FAILED fixtures/gate_false_pass_500/test_bad.py::test_bad - AssertionError
+1 failed in 0.02s

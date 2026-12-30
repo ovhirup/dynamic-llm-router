@@ -9,8 +9,14 @@ import os
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
+
+# Prefer this checkout over installed packages, preserving explicit source overrides.
+_pythonpath = [str(Path(entry).resolve())
+               for entry in os.environ.get('PYTHONPATH', '').split(os.pathsep) if entry]
+sys.path[:0] = [*_pythonpath, str(Path(__file__).resolve().parents[1] / 'src')]
 
 _ROOT = tempfile.mkdtemp(prefix='llm-router-tests-')
 atexit.register(shutil.rmtree, _ROOT, True)
@@ -19,7 +25,10 @@ os.environ['LLM_ROUTER_STATE_DIR'] = os.path.join(_ROOT, 'state')
 os.environ.pop('LLM_ROUTER_CONFIG', None)
 
 Path(os.environ['LLM_ROUTER_CONFIG_DIR']).mkdir(parents=True)
-Path(os.environ['LLM_ROUTER_CONFIG_DIR'], 'config.json').write_text(json.dumps({'worker_order': ['codex', 'grok-build', 'cursor', 'developer']}))
+Path(os.environ['LLM_ROUTER_CONFIG_DIR'], 'config.json').write_text(json.dumps({
+    'worker_order': ['codex', 'grok-build', 'cursor', 'developer'],
+    'run_job': {'allow_grok_build': True},
+}))
 
 from llm_router import config, cooldown  # noqa: E402
 from llm_router import preflight as _preflight  # noqa: E402
