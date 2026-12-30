@@ -103,5 +103,37 @@ class SchedulerTests(unittest.TestCase):
         self.assertIsNone(scheduler.assign(p, 'code', ev, NOW)['worker'])
 
 
+def dlr_pr(number, issues, head='router/job-1', **extra):
+    return {'number': number, 'state': 'open', 'head': head, 'issues': issues, **extra}
+
+
+class OpenPrAdmissionTests(unittest.TestCase):
+    def test_default_open_pr_cap_is_eight(self):
+        self.assertEqual(scheduler.open_pr_cap({}), 8)
+        self.assertFalse(scheduler.open_pr_cap_enabled({}))
+
+    def test_refuse_second_pr_for_issue_reports_existing_number(self):
+        prs = [dlr_pr(41, [587], head='router/a'), dlr_pr(55, [580])]
+        result = scheduler.refuse_new_pr(587, prs)
+        self.assertFalse(result['allowed'])
+        self.assertEqual(result['pr_number'], 41)
+
+    def test_cap_is_opt_in(self):
+        from llm_router import job_dispatch as jd
+        from unittest import mock
+        from llm_router import pr_gate
+        self.assertIsNone(jd.ensure_admitted({'scheduler': {}}, '/nonexistent', task_class='bugfix'))
+
+    def test_unlistable_prs_admit_with_warning(self):
+        from llm_router import job_dispatch as jd, pr_gate
+        from unittest import mock
+        pol = {'scheduler': {'open_pr_cap_enabled': True}}
+        failure = pr_gate.Refused('cannot list open pull requests: no git remotes found')
+        with mock.patch.object(pr_gate, 'list_open_prs', side_effect=failure):
+            admission = jd.ensure_admitted(pol, '/nonexistent', task_class='bugfix')
+        self.assertTrue(admission['admitted'])
+        self.assertEqual(admission['reason'], 'open_prs_unavailable')
+
+
 if __name__ == '__main__':
     unittest.main()

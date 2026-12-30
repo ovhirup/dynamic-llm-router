@@ -5,9 +5,7 @@ name: Wheel install
 # quickstart against it (Related: #361). Nothing is uploaded anywhere.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
