@@ -453,10 +453,12 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
     Files over max_bytes and symlinks are skipped unless the matching scan_* flag is set.
     Symlink scans use os.readlink and never read through the link."""
     findings = []
+    redundant_worktree = set()
     try:
         if untracked is None:
             untracked = untracked_files(cwd, skip_dirs)
-        for name, lines in _added_lines(cwd, base, cached).items():
+        added = _added_lines(cwd, base, cached)
+        for name, lines in added.items():
             shown = mask_private_terms(name, terms)
             for number, text in lines:
                 for _, kind, masked in scan_text(text, terms, allow):
@@ -471,7 +473,22 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
                 data = path.read_bytes()
                 if b'\0' in data[:8192]:
                     continue
-                for number, kind, masked in scan_text(data.decode('utf-8', 'replace'), terms, allow):
+                text = data.decode('utf-8', 'replace')
+                source_lines = text.split('\n')
+                worktree_lines = {}
+                source_number = 1
+                for number, line in enumerate(text.splitlines(keepends=True), 1):
+                    # Git counts LF lines; scan_text also splits other separators.
+                    # Compare the full, unnormalized source only at the same location.
+                    if number == source_number:
+                        worktree_lines[number] = source_lines[source_number - 1]
+                    source_number += line.endswith('\n')
+                staged_lines = dict(added.get(name, ()))
+                for number, kind, masked in scan_text(text, terms, allow):
+                    # Compare raw source only in memory: masked findings can collide.
+                    # Keep every occurrence from the staged line, in scan order.
+                    if number in staged_lines and staged_lines[number] == worktree_lines.get(number):
+                        redundant_worktree.add(len(findings))
                     findings.append({'file': f'{shown}:{number}', 'kind': kind, 'match': masked})
         for name in untracked:
             if _skipped(name, skip_dirs) or Path(name).name in (skip_dirs or ()):
@@ -502,6 +519,8 @@ def leak_check(cwd, base, untracked, terms, max_bytes=1_000_000, cached=False, a
                     findings.append({'file': f'{shown}:{number}', 'kind': kind, 'match': masked})
     except Exception as error:  # report, don't guess clean
         return {'status': 'error', 'error': type(error).__name__, 'findings': findings}
+    # Partial error returns above retain all observations, as before.
+    findings = [finding for index, finding in enumerate(findings) if index not in redundant_worktree]
     status = 'blocked' if findings else 'clean'
     result = {'status': status, 'findings': findings}
     if terms is None:
