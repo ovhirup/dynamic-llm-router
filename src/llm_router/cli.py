@@ -377,7 +377,13 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
         if name == 'opencode':
             warnings.append('prompt passed in argv: visible to other local users in the process list')
         if name == 'nativ' and platform.system() == 'Linux':
-            warnings.append('Nativ runs locally on macOS (Apple Silicon) only; on Linux use aider-ollama for a local model.')
+            warnings.append(
+                'nativ runs locally on macOS (Apple Silicon) only; on Linux use the aider-ollama preset '
+                '(default model qwen2.5-coder:14b, about 9 GB free RAM; ollama pull qwen2.5-coder:14b); '
+                'for 8 GB RAM or less use ollama pull qwen2.5-coder:1.5b (about 2 GB) and set '
+                '--model ollama_chat/qwen2.5-coder:1.5b in your copy of the aider-ollama preset '
+                '(install steps in docs/workers.md under Local models on Linux)'
+            )
     config.validate(config.deep_merge(config.defaults(), fragment))
     target = config.config_dir()
     path = target / 'config.json'
