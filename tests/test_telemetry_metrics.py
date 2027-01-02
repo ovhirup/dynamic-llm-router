@@ -336,6 +336,41 @@ class TelemetryMetricsTests(unittest.TestCase):
                                        utilized_pct=80.0)])
         self.assertEqual(metrics.reset_history_from_usage_history(history[:3], now=NOW), result)
 
+    def test_reset_history_ignores_sliding_reset_at_and_refresh_dips(self):
+        def point(hours, reset_hours, used):
+            read = NOW + timedelta(hours=hours)
+            return dict(worker='codex', window='weekly', percent_used=used,
+                        collected_at=read.isoformat(),
+                        reset_at=(read + timedelta(hours=reset_hours)).isoformat())
+        sliding = [point(-48 + index * (5 / 60), 5, 40 + (index % 3))
+                   for index in range(200)]
+        self.assertEqual(metrics.reset_history_from_usage_history(sliding, now=NOW), [])
+        refresh = [
+            dict(worker='codex', window='weekly', percent_used=60,
+                 collected_at=stamp(-2), reset_at=stamp(4)),
+            dict(worker='codex', window='weekly', percent_used=55,
+                 collected_at=stamp(-1), reset_at=stamp(5)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(refresh, now=NOW), [])
+        dipped = [
+            dict(worker='codex', window='weekly', percent_used=50,
+                 collected_at=stamp(-3), reset_at=stamp(4)),
+            dict(worker='codex', window='weekly', percent_used=48,
+                 collected_at=stamp(-2), reset_at=stamp(4)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(dipped, now=NOW), [])
+        real = [
+            dict(worker='codex', window='weekly', percent_used=70,
+                 collected_at=stamp(-6), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=71,
+                 collected_at=stamp(-5), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=5,
+                 collected_at=stamp(-1), reset_at=stamp(4)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(real, now=NOW), [
+            dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'), utilized_pct=71.0),
+        ])
+
     def test_status_context_queued_counts_as_waiting_for_ci(self):
         item = dict(state='OPEN', mergedAt=None, statusCheckRollup=[
             dict(__typename='StatusContext', status='QUEUED'),

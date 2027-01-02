@@ -545,8 +545,23 @@ def quota_snapshots_from_usage_history(history_rows):
     return rows
 
 
+def _close_usage_window(history, seen, worker, window_reset, window_used):
+    key = (worker, window_reset)
+    if window_used is None or key in seen:
+        return
+    seen.add(key)
+    history.append(dict(worker=worker, window_end=_iso(window_reset), utilized_pct=window_used))
+
+
 def reset_history_from_usage_history(history_rows, *, now):
-    """Completed quota windows from historical readings (utilization at prior reset_at)."""
+    """Completed quota windows from usage history (utilization at the prior reset_at).
+
+    A window counts only after the provider reset time passed, shown by either
+    multiple pre-reset samples for the same reset_at or a later reading whose
+    reset_at rolled forward only once collected_at is at/after the prior reset.
+    Sliding one-off reset_at timestamps (quota refresh) and small used-percent
+    dips without rollover are ignored.
+    """
     now = _clock(now)
     if history_rows is None:
         return None
@@ -559,12 +574,27 @@ def reset_history_from_usage_history(history_rows, *, now):
         used = _percent(item.get('percent_used'))
         if read is None or reset is None or used is None or read > now or read >= reset:
             continue
-        grouped[(item['worker'], item.get('window') or 'weekly', reset)].append((read, used))
-    history = []
-    for (worker, _window, reset), points in sorted(grouped.items()):
-        if reset <= now:
-            _read, used = max(points, key=lambda point: point[0])
-            history.append(dict(worker=worker, window_end=_iso(reset), utilized_pct=used))
+        grouped[(item['worker'], item.get('window') or 'weekly')].append((read, reset, used))
+    history, seen = [], set()
+    for (worker, _window), points in sorted(grouped.items()):
+        window_reset = window_used = None
+        window_samples = 0
+        for read, reset, used in sorted(points, key=lambda row: row[0]):
+            if window_reset is None:
+                window_reset, window_used, window_samples = reset, used, 1
+                continue
+            if reset > window_reset:
+                if window_reset <= read:
+                    _close_usage_window(history, seen, worker, window_reset, window_used)
+                window_reset, window_used, window_samples = reset, used, 1
+            elif reset == window_reset:
+                window_used = max(window_used, used)
+                window_samples += 1
+            else:
+                window_reset, window_used, window_samples = reset, used, 1
+        if (window_reset is not None and window_reset <= now and window_samples >= 2):
+            _close_usage_window(history, seen, worker, window_reset, window_used)
+    history.sort(key=lambda row: (row['window_end'], row['worker'], row['utilized_pct']))
     return history
 
 
