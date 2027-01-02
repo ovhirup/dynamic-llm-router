@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import claude_handoff, config, roles, security, setup_profile, task_dispatch
+from . import claude_handoff, config, security, setup_profile, task_dispatch
 
 MARKER = 'DLR_SETUP_OK'
 SMOKE_PROMPT = 'Reply exactly DLR_SETUP_OK. Do not edit files, run tools, or access other repositories.'
@@ -137,7 +137,8 @@ def smoke_tool(worker, policy=None, *, runner=None, env=None, input_fn=None, out
 
 
 def build_profile(tools, *, reserves=None, preferred_orchestrator=None, switch_policy=None,
-                  worker_overrides=None, orchestrator_overrides=None, model=None):
+                  worker_overrides=None, orchestrator_overrides=None, model=None,
+                  role_order=None, class_order=None):
     """Build a pure validated profile from explicit requests; smoke results are verification only."""
     tools = deepcopy(tools)
     active = set(tools)
@@ -149,18 +150,18 @@ def build_profile(tools, *, reserves=None, preferred_orchestrator=None, switch_p
     if preferred_orchestrator is None:
         preferred_orchestrator = 'grok-bot' if 'grok-bot' in orchestrators else next(iter(orchestrators), None)
     local = _local_preset(model) if 'aider-ollama' in usable else {'workers': {}, 'unmetered_workers': []}
-    fragment = {'setup': {'version': 1, 'enabled_workers': workers, 'enabled_orchestrators': orchestrators,
+    fragment = {'setup': {'version': 2, 'enabled_workers': workers, 'enabled_orchestrators': orchestrators,
                            'preferred_orchestrator': preferred_orchestrator,
                            'switch_policy': deepcopy(switch_policy or {'mode': 'always_ask', 'target': None}),
                            'worker_overrides': deepcopy(worker_overrides or {'default': None, 'roles': {}}),
                            'orchestrator_overrides': deepcopy(orchestrator_overrides or {'roles': {}}), 'tools': tools},
                 'worker_order': workers, 'quota': {name: {'enabled': True} for name in setup_profile.CLOUD_WORKERS if name in usable},
                 'unmetered_workers': local['unmetered_workers'], 'workers': local['workers'],
-                'class_order': {name: list(workers) for name in config.TASK_CLASSES},
-                'role_order': {role: [name for name in roles.role_order({}, role) if name in workers]
-                               for role in setup_profile.ROLES},
-                'allocation': {'providers': {name: {'reserve_percent': (reserves or {}).get(name, 15)}
-                                             for name in setup_profile.WORKERS if name in usable}}}
+                'class_order': deepcopy(class_order if class_order is not None else {}),
+                'role_order': deepcopy(role_order if role_order is not None else {}),
+                'allocation': {'providers': {
+                    name: {'reserve_percent': reserves[name]} if reserves is not None and name in reserves else {}
+                    for name in setup_profile.WORKERS if name in usable}}}
     return setup_profile.validate_profile(fragment)
 
 
@@ -254,8 +255,10 @@ def run_setup(output=None, *, input_fn=None, output_fn=None, which=None, runner=
             continue
         while True:
             answer = input_fn(f'Reserve for {name} percent [15] (keep allowance for hard work; hard gates stay 85): ').strip()
+            if not answer:
+                break  # Inherit the current reserve default rather than saving a snapshot.
             try:
-                reserve = float(answer) if answer else 15
+                reserve = float(answer)
                 if math.isfinite(reserve) and 0 <= reserve < 100:
                     reserves[name] = reserve
                     break

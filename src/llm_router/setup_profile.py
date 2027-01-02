@@ -63,7 +63,7 @@ def validate_setup(setup):
     setup = deepcopy(setup)
     fields = {'version', 'enabled_workers', 'enabled_orchestrators', 'preferred_orchestrator',
               'switch_policy', 'worker_overrides', 'orchestrator_overrides', 'tools'}
-    if set(setup) != fields or type(setup['version']) is not int or setup['version'] != 1:
+    if set(setup) != fields or type(setup['version']) is not int or setup['version'] not in (1, 2):
         raise config.ConfigError('unsupported or incomplete setup profile version')
     workers, orchestrators = setup['enabled_workers'], setup['enabled_orchestrators']
     _names(workers, WORKERS, 'enabled_workers')
@@ -155,8 +155,10 @@ def validate_profile(fragment):
         raise config.ConfigError('setup may only compose the packaged local aider worker')
     _object(result['class_order'], 'class_order')
     _object(result['role_order'], 'role_order')
-    if set(result['class_order']) != set(config.TASK_CLASSES) or set(result['role_order']) != set(ROLES):
-        raise config.ConfigError('setup must freeze all class and role candidate lists')
+    # V1 saved default snapshots of unknown origin. Keep them intact, while allowing
+    # explicitly approved migration to remove individual lists. V2 saves only choices.
+    if set(result['class_order']) - set(config.TASK_CLASSES) or set(result['role_order']) - set(ROLES):
+        raise config.ConfigError('unsupported class or role candidate list')
     for label, orders in (('class', result['class_order']), ('role', result['role_order'])):
         for name, order in orders.items():
             _names(order, workers, label + ' ' + name)
@@ -166,8 +168,10 @@ def validate_profile(fragment):
         raise config.ConfigError('setup allocation only supplies provider reserves')
     _object(allocation['providers'], 'allocation.providers')
     for name, settings in allocation['providers'].items():
-        if name not in WORKERS or not isinstance(settings, dict) or set(settings) != {'reserve_percent'}:
+        if name not in WORKERS or not isinstance(settings, dict) or set(settings) - {'reserve_percent'}:
             raise config.ConfigError('invalid provider reserve')
+        if 'reserve_percent' not in settings:
+            continue
         reserve = settings['reserve_percent']
         if type(reserve) not in (int, float) or not math.isfinite(reserve) or not 0 <= reserve < 100:
             raise config.ConfigError('reserve_percent must be finite and in 0..100, excluding 100')
