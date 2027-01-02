@@ -60,6 +60,61 @@ def _entry(batch_id, unit_id, policy):
     return record
 
 
+def complete_test_output(tests):
+    """Full stdout/stderr captured for the author's passing test run, not the tail slice alone."""
+    if not tests:
+        return ''
+    log_path = tests.get('log')
+    if log_path:
+        try:
+            text = Path(log_path).read_text()
+        except OSError:
+            text = ''
+        if text:
+            return security.redact(text)
+    return security.redact(tests.get('tail') or '')
+
+
+def fill_review_packet(packet, policy=None):
+    """Attach mandatory review fields (task text, verify script, complete test output) when known."""
+    policy = policy or config.load_policy()
+    if not packet.get('task_text'):
+        batch_id, unit_id = packet.get('batch_id'), packet.get('unit')
+        if packet.get('subject') == 'job':
+            from . import job_dispatch as jd
+            record = jd._path(policy, 'jobs_dir', 'logs/jobs') / f"{packet['unit']}.json"
+            if record.is_file():
+                try:
+                    job = json.loads(record.read_text())
+                except (OSError, json.JSONDecodeError):
+                    job = {}
+                packet['task_text'] = security.redact(job.get('task_text') or '')
+        elif batch_id and unit_id:
+            try:
+                manifest = uw.load_manifest(batch_id, policy)
+                unit = next((item for item in manifest['units'] if item['id'] == unit_id), None)
+                if unit:
+                    packet['task_text'] = security.redact(unit.get('prompt') or '')
+            except Refused:
+                pass
+    tests = packet.get('tests') or {}
+    if not packet.get('verify_script') and tests.get('command'):
+        packet['verify_script'] = security.redact(tests['command'])
+    if not packet.get('test_output'):
+        packet['test_output'] = complete_test_output(tests)
+    return packet
+
+
+def assert_review_prompt_complete(prompt, packet):
+    """Refuse to start review unless the prompt embeds the author's task, verify script and full test output."""
+    fill_review_packet(packet)
+    for field, label in (('task_text', 'task text'), ('verify_script', 'verify script'),
+                         ('test_output', 'complete test output')):
+        value = (packet.get(field) or '').strip()
+        if not value or value not in prompt:
+            raise Refused(f'review blocked: missing {label}')
+
+
 def build_packet(batch_id, unit_id, policy=None):
     """Evidence for one needs_review unit. Missing evidence is a Refused blocker, never filled in."""
     policy = policy or config.load_policy()
@@ -81,14 +136,16 @@ def build_packet(batch_id, unit_id, policy=None):
     if 'tail' not in tests and tests.get('log') and Path(tests['log']).is_file():
         log_tail = Path(tests['log']).read_text()[-4000:]
     truncated = len(diff) > MAX_DIFF_CHARS
-    return {'batch_id': batch_id, 'unit': unit_id, 'worker': record['worker'], 'head': record['head'],
-            'repo': str(repo),
-            'base_sha': record['base_sha'], 'branch': record.get('branch'), 'worktree': record.get('worktree'),
-            'scope': list(record['scope']), 'changed': (record.get('diff_scope') or {}).get('changed', []),
-            'diff': security.redact(diff[:MAX_DIFF_CHARS]), 'diff_truncated': truncated,
-            'tests': {'command': tests['command'], 'status': tests['status'],
-                      'returncode': tests.get('returncode'), 'tail': security.redact(log_tail),
-                      'log': tests.get('log')}}
+    tests_dict = {'command': tests['command'], 'status': tests['status'],
+                  'returncode': tests.get('returncode'), 'tail': security.redact(log_tail),
+                  'log': tests.get('log')}
+    return fill_review_packet(
+        {'batch_id': batch_id, 'unit': unit_id, 'worker': record['worker'], 'head': record['head'],
+         'repo': str(repo),
+         'base_sha': record['base_sha'], 'branch': record.get('branch'), 'worktree': record.get('worktree'),
+         'scope': list(record['scope']), 'changed': (record.get('diff_scope') or {}).get('changed', []),
+         'diff': security.redact(diff[:MAX_DIFF_CHARS]), 'diff_truncated': truncated,
+         'tests': tests_dict}, policy)
 
 
 def _read_optional(path, limit=MAX_REPORT_CHARS):
@@ -190,10 +247,15 @@ def prepare_reviewer_evidence(packet, policy):
         for src in staged_paths:
             if src.parent == staged:
                 shutil.copy2(src, snapshot / src.name)
+    fill_review_packet(packet, policy)
     return packet
 
 
 def review_prompt(packet):
+    packet = fill_review_packet(dict(packet))
+    task_text = packet.get('task_text') or ''
+    verify_script = packet.get('verify_script') or ''
+    test_output = packet.get('test_output') or ''
     scope = '\n'.join(f'- {p}' for p in packet['scope'])
     changed = '\n'.join(f'- {p}' for p in packet['changed']) or '- (none recorded)'
     tests = packet['tests']
@@ -213,6 +275,9 @@ def review_prompt(packet):
     report = packet.get('implementer_report') or '(missing; review should have been blocked)'
     return (f"{intro}\n\n"
             f"{REVIEW_RULES}\n"
+            f"## Author task (exact)\n```\n{task_text}\n```\n\n"
+            f"## Verify script (exact)\n```\n{verify_script}\n```\n\n"
+            f"## Complete test output (author run)\n```\n{test_output}\n```\n\n"
             f"## Staged evidence files (read these paths under the worktree)\n{staged}\n\n"
             f"## Implementer report (full)\n```\n{report}\n```\n\n"
             f"## Original task file\n{task_file}\n\n"
@@ -376,6 +441,7 @@ def dispatch_review(packet, prompt, policy, reviewers=REVIEWERS, reviewer=None):
     or ``no_reviewer``)."""
     packet = prepare_reviewer_evidence(dict(packet), policy)
     prompt = review_prompt(packet)
+    assert_review_prompt_complete(prompt, packet)
     reviewer = reviewer or default_reviewer
     for name in reviewers:
         if name not in REVIEWERS:
@@ -433,6 +499,7 @@ def review_unit(batch_id, unit_id, policy=None, reviewers=REVIEWERS, reviewer=No
     packet = build_packet(batch_id, unit_id, policy)
     packet = prepare_reviewer_evidence(packet, policy)
     prompt = review_prompt(packet)
+    assert_review_prompt_complete(prompt, packet)
     worktree = Path(packet['worktree'])
     tried = []
     for name in reviewers:

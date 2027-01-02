@@ -140,6 +140,7 @@ def _job_review_packet(summary, worktree, paths, policy=None):
     prior = list(summary.get('prior_evidence_paths') or ())
     if policy is not None:
         prior.extend(_previous_job_evidence(summary, policy))
+    verify_script = tests.get('command') or summary.get('test_command') or ''
     return {'subject': 'job', 'batch_id': summary['job_id'], 'unit': summary['job_id'],
             'repo': summary.get('repo'), 'issue_number': summary.get('issue_number'),
             'worker': producer or (summary.get('workers') or ['unknown'])[-1],
@@ -150,6 +151,9 @@ def _job_review_packet(summary, worktree, paths, policy=None):
             'tests': {'command': tests.get('command'), 'status': tests.get('status') or summary.get('tests_status'),
                       'returncode': tests.get('returncode'), 'tail': tests.get('tail') or '',
                       'log': tests.get('log')},
+            'task_text': security.redact(summary.get('task_text') or ''),
+            'verify_script': security.redact(verify_script),
+            'test_output': unit_review.complete_test_output(tests),
             'task_file': summary.get('task'),
             'prior_evidence_paths': list(dict.fromkeys(prior)),
             'implementer_report_paths': list(dict.fromkeys(reports)),
@@ -1363,7 +1367,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         detected_orch = orch_module.resolve(orchestrator, orchestrator_decision)
     out_dir = td._router_path(policy, 'output_dir', 'logs/task-output')
     out_dir.mkdir(parents=True, exist_ok=True)
-    summary = {'job_id': job_id, 'output_stamp': None, 'repo': str(repo), 'task': task_path.name, 'base': base_ref,
+    summary = {'job_id': job_id, 'output_stamp': None, 'repo': str(repo), 'task': task_path.name,
+               'task_text': security.redact(task_text), 'base': base_ref,
                'base_sha': base_sha, 'branch': branch, 'worktree': str(worktree), 'size': size,
                **({'issue_number': issue_number} if issue_number is not None else {}),
                **({'revision_branch': True} if reuse_branch else {}),
