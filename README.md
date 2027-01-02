@@ -2,12 +2,7 @@
 
 [![CI](https://github.com/ovhirup/dynamic-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/ovhirup/dynamic-llm-router/actions/workflows/ci.yml)
 
-**Dynamic LLM Router is a trust and policy layer for AI coding agents.** It picks who does the work from live quota meters, checks the work with a different model, and will not push or merge anything a human has not approved by exact commit. It is not another multi-agent desktop dashboard; it is open source and headless, so any orchestrator, editor, or agent app can call it.
-
-You choose and rank your workers; there is no default order. Built-in and config-defined adapters let you use any CLI. It is built for people who pay for several AI coding subscriptions and want to spend each pool evenly without babysitting terminals, and without leaking a private repo name or key into a public PR.
-
-> Status: alpha (0.4). macOS and Linux. Python 3.10+, no third-party dependencies. Licensed under AGPL-3.0.
-> Works with Codex, Grok, Cursor and Claude Code CLIs; not affiliated with or endorsed by any of them.
+Dynamic LLM Router helps people with several AI coding subscriptions choose which assistant will work on a coding task. LLM means large language model, the type of AI these assistants use. It checks usage limits and tests completed work, so you spend less time watching limits and switching tools.
 
 ### Built
 
@@ -30,6 +25,13 @@ You choose and rank your workers; there is no default order. Built-in and config
 ![Architecture](docs/architecture.png)
 
 ## What it does
+
+**Dynamic LLM Router is a trust and policy layer for AI coding agents.** It picks who does the work from live quota meters, supports review by a different model, and will not push or merge anything a human has not approved by exact commit. Review can remain pending; see [Reviewing without Claude](#reviewing-without-claude). It is not another multi-agent desktop dashboard; it is open source and headless, so any orchestrator, editor, or agent app can call it.
+
+You choose and rank your workers; there is no default order. Built-in and config-defined adapters let you use any CLI. It is built for people who pay for several AI coding subscriptions and want to spend each pool evenly without babysitting terminals, and without leaking a private repo name or key into a public PR.
+
+> Status: alpha (0.4). macOS and Linux. Python 3.10+, no third-party dependencies. Licensed under AGPL-3.0.
+> Works with Codex, Grok, Cursor and Claude Code CLIs; not affiliated with or endorsed by any of them.
 
 | Step | Command | What happens |
 |------|---------|--------------|
