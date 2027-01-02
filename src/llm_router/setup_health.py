@@ -79,9 +79,8 @@ def routing_health(policy, *, saved_profile=None, eligible=(), meters=None, excl
         else:
             origin = 'user_config' if role in (policy.get('role_order') or {}) else 'default'
         pin = role_pin(policy, role)
-        effective = [worker for worker in order if not configured_worker_reason(policy, worker)]
-        if pin:
-            effective = [worker for worker in effective if worker == pin['worker']]
+        effective = [worker for worker in roles.routing_order(policy, role)
+                     if not configured_worker_reason(policy, worker)]
         selection = roles.select_for_role(role, policy, eligible=report['eligible'], meters=meters,
                                           exclude=report['excluded_workers'], author_worker=author_worker)
         differs = saved_order is not None and saved_order != default

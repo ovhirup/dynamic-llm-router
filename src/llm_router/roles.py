@@ -81,6 +81,15 @@ def role_order(policy, role):
     return order
 
 
+def routing_order(policy, role):
+    """Apply saved pin intent before role restrictions, without changing policy."""
+    from . import session_preferences
+    worker = session_preferences.resolve_worker(policy, role=role, audit=False)['worker']
+    if worker is not None:
+        policy = dict(policy, role_order={role: [worker]})
+    return role_order(policy, role)
+
+
 def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=True, *,
                     exclude=(), author_worker=None):
     """Pick a worker, or return blocked diagnostics immediately for an empty pool.
@@ -90,11 +99,7 @@ def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=T
     """
     from . import setup_health
     policy = config.load_policy() if policy is None else policy
-    order = role_order(policy, role)
-    pin = setup_health.role_pin(policy, role)
-    selection_order = order
-    if pin:
-        selection_order = [pin['worker']] if pin['worker'] in order else []
+    order = routing_order(policy, role)
     if eligible is None:
         sel = selection.select(0, policy=policy, cached_only=cached_only)
         eligible = sel.get('eligible') or []
@@ -114,8 +119,6 @@ def select_for_role(role, policy=None, eligible=None, meters=None, cached_only=T
             reason = 'explicit_exclusion'
         elif role in NEVER_LOCAL_ROLES and worker == author_worker:
             reason = 'change_author'
-        elif not reason and worker not in selection_order:
-            reason = 'saved_pin_selects_other_worker'
         elif not reason and worker not in eligible_set:
             reason = 'not_eligible'
         elif not reason and worker != config.ORCHESTRATOR and type(used) in (int, float) and used >= threshold:

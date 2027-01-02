@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 import helpers  # noqa: F401 (isolates all config/state paths)
-from llm_router import config, roles, setup_profile, setup_wizard
+from llm_router import config, roles, selection, session_preferences, setup_health, setup_profile, setup_wizard
+from test_usage_snapshot import NOW
 
 
 def profile(workers=('codex', 'cursor', 'grok-bot'), **kwargs):
@@ -123,6 +124,67 @@ class SetupDefaults546Tests(unittest.TestCase):
         self.assertEqual(judge['pin'], pins['roles']['judge'])
         self.assertEqual(judge['eligible_workers'], [])
         self.assertIsNone(judge['selection']['worker'])
+
+    def test_pin_outside_role_preferences_matches_dispatch_without_rewriting_profile(self):
+        pin = {'worker': 'aider-ollama', 'reason': 'chosen local planner'}
+        for version in (1, 2):
+            for source in ('default', 'role'):
+                with self.subTest(version=version, source=source):
+                    pins = {'default': pin if source == 'default' else None,
+                            'roles': {'planner': pin} if source == 'role' else {}}
+                    data = profile(workers=('codex', 'aider-ollama'), worker_overrides=pins,
+                                   model='synthetic-model')
+                    data['setup']['version'] = version
+                    configured = policy(data)
+                    before = deepcopy(configured)
+                    intent = session_preferences.resolve_worker(configured, role='planner', audit=False)
+                    dispatched = selection.select_for_worker(
+                        0, intent['worker'], policy=configured, role='planner', io={}, now=NOW,
+                        health_opener=lambda url, timeout: (200, {'models': [{'name': 'synthetic-model'}]}))
+                    self.assertEqual(dispatched['worker'], 'aider-ollama')
+                    with mock.patch.object(config, 'state_dir', side_effect=AssertionError('state IO')):
+                        planner = setup_health.routing_health(
+                            configured, saved_profile=data, eligible=dispatched['eligible'])['roles']['planner']
+                    self.assertNotIn('aider-ollama', planner['configured_order'])
+                    self.assertEqual(planner['effective_order'], ['aider-ollama'])
+                    self.assertTrue(planner['enabled'])
+                    self.assertEqual(planner['eligible_workers'], ['aider-ollama'])
+                    self.assertEqual(planner['selection']['worker'], dispatched['worker'])
+                    self.assertEqual(configured, before)
+                    self.assertEqual(data['role_order'], {})
+                    self.assertEqual(data['class_order'], {})
+
+    def test_pinned_candidates_keep_configuration_and_observation_gates(self):
+        for worker, gate in (('aider-ollama', 'never'), ('codex', 'meter_disabled'),
+                             ('grok-build', 'grok_build_not_allowed'),
+                             ('aider-ollama', 'explicit_exclusion'), ('aider-ollama', 'not_eligible')):
+            with self.subTest(worker=worker, gate=gate):
+                data = profile(workers=(worker,), worker_overrides={
+                    'default': None, 'roles': {'planner': {'worker': worker, 'reason': 'chosen planner'}}})
+                configured = policy(data)
+                if gate == 'never':
+                    configured['never'] = [worker]
+                elif gate == 'meter_disabled':
+                    configured['quota'][worker]['enabled'] = False
+                planner = setup_health.routing_health(
+                    configured, eligible=[] if gate == 'not_eligible' else [worker],
+                    exclude=[worker] if gate == 'explicit_exclusion' else [])['roles']['planner']
+                self.assertEqual(planner['effective_order'], [worker] if gate in (
+                    'explicit_exclusion', 'not_eligible') else [])
+                self.assertEqual(planner['eligible_workers'], [])
+                self.assertIsNone(planner['selection']['worker'])
+                self.assertEqual(planner['selection']['diagnostics']['gate_reasons'][worker], gate)
+
+    def test_local_pin_cannot_enable_judge_or_advisor(self):
+        data = profile(workers=('codex', 'aider-ollama'), worker_overrides={
+            'default': {'worker': 'aider-ollama', 'reason': 'local preference'}, 'roles': {}})
+        report = setup_health.routing_health(policy(data), eligible=['codex', 'aider-ollama'])
+        for role in roles.NEVER_LOCAL_ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(report['roles'][role]['effective_order'], [])
+                self.assertFalse(report['roles'][role]['enabled'])
+                self.assertEqual(report['roles'][role]['eligible_workers'], [])
+                self.assertIsNone(report['roles'][role]['selection']['worker'])
 
 
 class SetupMigration546Tests(unittest.TestCase):
