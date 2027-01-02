@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 from llm_router import burn_down, config, live_jobs_feed, quota_service as qs
 from llm_router.telemetry_metrics import (
     build_metrics,
+    correct_optimization_score,
     classify_repo_path,
     issue_counts_from_github_json,
     job_record_from_running,
@@ -269,6 +270,52 @@ def load_issue_counts(github_repo):
         dict(ready_issues_count=ready, ideas_backlog_count=ideas))
 
 
+def record_usage_readings(policy, state_root, workers):
+    """Append the latest cached quota readings to the private usage history.
+
+    Writes only <state>/state/usage_snapshots.jsonl (mode 0600) through
+    burn_down.record_snapshot. Each row keeps the reading's own read_at as
+    collected_at, and a reading already saved (same worker, window, read time,
+    percent used and reset time) is not written again, so an unchanged cache does
+    not add rows every five minutes. Nothing earlier is backfilled, and no reset
+    time is invented: a window without reset_at is saved with reset_at null.
+    Returns the number of rows written. Never raises: collection continues.
+    """
+    try:
+        rows = []
+        for worker in workers:
+            path = state_root / 'state' / f'{worker}_quota_observation.json'
+            for row in quota_snapshots_from_observation(worker, _read_json(path)):
+                used = row.get('percent_used')
+                if type(used) not in (int, float) or isinstance(used, bool):
+                    continue
+                if not row.get('read_at'):
+                    continue
+                rows.append(dict(worker=worker, window=row.get('window') or 'weekly',
+                                 percent_used=used, reset_at=row.get('reset_at'),
+                                 source='dashboard-collection', collected_at=row.get('read_at')))
+        if not rows:
+            return 0
+        saved = burn_down.load_snapshots(policy) or []
+
+        def key(row):
+            used = row.get('percent_used')
+            return (row.get('worker'), row.get('window') or 'weekly', row.get('collected_at'),
+                    float(used) if type(used) in (int, float) else None, row.get('reset_at'))
+
+        seen = {key(row) for row in saved if isinstance(row, dict)}
+        fresh = []
+        for row in rows:
+            if key(row) not in seen:
+                seen.add(key(row))
+                fresh.append(row)
+        if not fresh:
+            return 0
+        return len(burn_down.record_snapshot(policy, fresh))
+    except Exception:
+        return 0
+
+
 def _reject_raw_metrics_in_public_dir(raw_output, output_dir):
     """Refuse when private raw metrics would be written into the public deploy folder."""
     raw = Path(raw_output).resolve()
@@ -287,9 +334,10 @@ def _reject_raw_metrics_in_public_dir(raw_output, output_dir):
 def collect_metrics(policy, *, now, github_repo):
     workers = _metered_workers(policy)
     state_root = config.state_dir()
+    record_usage_readings(policy, state_root, workers)
     history = burn_down.load_snapshots(policy, unknown_on_error=True)
     jobs, liveness_available = load_job_records(policy, now, with_liveness=True)
-    metrics = build_metrics(
+    metrics = correct_optimization_score(build_metrics(
         load_quota_snapshots(state_root, workers, usage_history=history),
         jobs,
         reset_history_from_usage_history(history, now=now),
@@ -297,7 +345,7 @@ def collect_metrics(policy, *, now, github_repo):
         now=now,
         workers=workers,
         pr_records=load_pr_records(github_repo, now=now),
-    )
+    ))
     if not liveness_available:
         metrics['flow']['wip_active_jobs'] = None
         for worker in metrics['workers']:

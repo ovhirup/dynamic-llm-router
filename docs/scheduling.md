@@ -11,9 +11,13 @@ Only enabled collectors are refreshed. See the per-collector defaults in
 ## Quota refresh is not burn-down history
 
 This schedule keeps routing meters fresh. It does not collect history. Each pass replaces a meter's cached
-reading and appends nothing to the burn-down series. There is currently **no automatic burn-down snapshot** at
-any cadence. `burn_down.record_snapshot` exists, but it has no production caller, so `llm-router usage` reports
-an unknown burn rate until history recording is wired in. That is a follow-up in
+reading and appends nothing to the burn-down series.
+
+Burn-down history is recorded separately when the local dashboard collector runs
+[`scripts/collect_publish.py`](../scripts/collect_publish.py) (typically on its own five-minute cadence). That script
+calls `burn_down.record_snapshot` after reading quota caches; quota refresh does not. Until those collector runs
+append snapshots, `llm-router usage` reports an unknown burn rate. See [dashboard](dashboard.md#collect-raw-metrics-locally)
+and [observers](observers.md#quota-refresh-is-not-burn-down-history). Related gaps are tracked in
 [burn-down gaps](burn-down-gaps-128.md) (#128). Do not shorten `quota_refresh.interval_seconds` expecting a finer
 burn-down. It only makes more meter reads.
 

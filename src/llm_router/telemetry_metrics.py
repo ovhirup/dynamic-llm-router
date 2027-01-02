@@ -320,6 +320,41 @@ def compute_optimization_score(workers, resets, flow):
     return dict(score=score, grade=grade, factors=factors)
 
 
+def correct_optimization_score(metrics):
+    """Recompute optimization score from factors and completed reset history.
+
+    While reset history is empty and completed_windows is not above 0,
+    waste_avoidance is omitted (null) and the score averages utilization balance
+    and gate throughput. Once completed reset history exists, all three factors
+    contribute and a recorded zero still counts as zero.
+    """
+    if not isinstance(metrics, dict):
+        raise TypeError('metrics must be a dict')
+    final = dict(metrics)
+    opt = dict(final['optimization_score'])
+    factors = dict(opt['factors'])
+    resets = final.get('resets') if isinstance(final.get('resets'), dict) else {}
+    history = resets.get('history') or []
+    completed = resets.get('completed_windows')
+    has_history = bool(history) or (type(completed) is int and completed > 0)
+    balance = float(factors['utilization_balance'])
+    gate = float(factors['gate_throughput'])
+    if has_history:
+        waste = factors['waste_avoidance']
+        waste = 0.0 if waste is None else float(waste)
+        factors['waste_avoidance'] = waste
+        score = round((balance + waste + gate) / 3, 2)
+    else:
+        factors['waste_avoidance'] = None
+        score = round((balance + gate) / 2, 2)
+    grade = 'A' if score >= 90 else 'B' if score >= 75 else 'C' if score >= 60 else 'D'
+    opt['factors'] = factors
+    opt['score'] = score
+    opt['grade'] = grade
+    final['optimization_score'] = opt
+    return final
+
+
 def build_metrics(quota_snapshots=(), job_records=(), reset_history=(), issue_counts=None,
                   *, now=None, workers=(), pr_records=(), stale_after_seconds=STALE_AFTER_SECONDS):
     """Return exactly metrics.json v1.0, using only supplied data and explicit time.
@@ -510,8 +545,25 @@ def quota_snapshots_from_usage_history(history_rows):
     return rows
 
 
+def _close_usage_window(history, seen, worker, window, window_reset, window_used):
+    key = (worker, window, window_reset)
+    if window_used is None or key in seen:
+        return
+    seen.add(key)
+    history.append(dict(worker=worker, window_end=_iso(window_reset), utilized_pct=window_used))
+
+
 def reset_history_from_usage_history(history_rows, *, now):
-    """Completed quota windows from historical readings (utilization at prior reset_at)."""
+    """Completed quota windows from usage history (utilization at the prior reset_at).
+
+    A window counts only after the provider reset time passed and only when at
+    least two distinct collected_at readings share that reset_at. A later
+    reading whose reset_at rolled forward closes the prior window only when
+    collected_at is at or after the prior reset_at; rollover alone with a single
+    distinct sample is not enough. A real window seen only once is deliberately
+    not counted. Sliding one-off reset_at timestamps (quota refresh) and small
+    used-percent dips without rollover are ignored.
+    """
     now = _clock(now)
     if history_rows is None:
         return None
@@ -524,12 +576,31 @@ def reset_history_from_usage_history(history_rows, *, now):
         used = _percent(item.get('percent_used'))
         if read is None or reset is None or used is None or read > now or read >= reset:
             continue
-        grouped[(item['worker'], item.get('window') or 'weekly', reset)].append((read, used))
-    history = []
-    for (worker, _window, reset), points in sorted(grouped.items()):
-        if reset <= now:
-            _read, used = max(points, key=lambda point: point[0])
-            history.append(dict(worker=worker, window_end=_iso(reset), utilized_pct=used))
+        grouped[(item['worker'], item.get('window') or 'weekly')].append((read, reset, used))
+    history, seen = [], set()
+    for (worker, window), points in sorted(grouped.items()):
+        window_reset = window_used = None
+        window_sample_reads = set()
+        for read, reset, used in sorted(points, key=lambda row: row[0]):
+            if window_reset is None:
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
+                continue
+            if reset > window_reset:
+                if window_reset <= read and len(window_sample_reads) >= 2:
+                    _close_usage_window(history, seen, worker, window, window_reset, window_used)
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
+            elif reset == window_reset:
+                window_used = used
+                window_sample_reads.add(read)
+            else:
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
+        if (window_reset is not None and window_reset <= now
+                and len(window_sample_reads) >= 2):
+            _close_usage_window(history, seen, worker, window, window_reset, window_used)
+    history.sort(key=lambda row: (row['window_end'], row['worker'], row['utilized_pct']))
     return history
 
 

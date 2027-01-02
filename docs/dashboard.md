@@ -32,9 +32,13 @@ The publisher never discovers or reads credential files.
 
 ### Collect raw metrics locally
 
-The repository ships ``scripts/collect_publish.py`` for the five-minute workflow. It
-reads quota observation caches and ``usage_snapshots.jsonl`` history under your DLR
-state directory (one shared history load for burn rate and reset windows), and
+The repository ships ``scripts/collect_publish.py`` for the five-minute workflow. At
+the start of each run it appends new quota-cache readings to private
+``state/usage_snapshots.jsonl`` through ``burn_down.record_snapshot`` (mode ``0600``,
+source ``dashboard-collection``). A row already present with the same worker, window,
+``collected_at``, percent used, and reset time is not written again. It then reads
+quota observation caches and that history under your DLR state directory (one shared
+history load for burn rate and reset windows), and
 merges saved job logs with live running jobs from ``live_jobs_feed``. Only fresh,
 healthy cached observations supply current utilization and worker status. Missing,
 unreadable, malformed, expired or non-ok observations leave workers stale with
@@ -66,6 +70,19 @@ JSON, then calls the same publisher as ``telemetry_publish publish``.
 Pass an empty ``--github-repo`` to skip network queries. The script does not modify
 any installed LaunchAgent; replace the collector command in your own scheduling
 setup only after review.
+
+#### Switching an external collector to this script
+
+If a Mac or other host already runs a copy of ``collect_publish.py`` from an older
+checkout that records usage history inline, point the LaunchAgent (or cron job) at
+this repository's ``scripts/collect_publish.py`` instead, using the same
+``--raw-output``, ``--output-dir``, and ``--private-terms`` paths. Keep a single
+collector per machine: do not run the legacy script and this one in parallel, or
+history rows could duplicate when dedupe keys differ. The built-in recorder uses
+the same dedupe key and ``dashboard-collection`` source as the legacy Mac draft, so
+switching should not rewrite existing rows. Remove the duplicate
+``record_usage_readings`` helper from the old checkout after cutover; no second
+recorder install is required.
 
 For the repository split, the collector identifies existing clones by their local
 `remote.origin.url`. Only `ovhirup/dynamic-llm-router` on GitHub is public (scp,

@@ -57,6 +57,13 @@ def sample_metrics():
 
 
 class SanitizerTests(unittest.TestCase):
+    def test_public_score_allows_null_waste_avoidance(self):
+        metrics = sample_metrics()
+        metrics['optimization_score']['factors']['waste_avoidance'] = None
+        metrics['optimization_score']['score'] = 75
+        result = sanitize_metrics_for_public(metrics)
+        self.assertIsNone(result['optimization_score']['factors']['waste_avoidance'])
+
     def test_private_aggregation_and_canonical_allowlist(self):
         metrics = sample_metrics()
         private_term = "synthetic-" + "confidential"
