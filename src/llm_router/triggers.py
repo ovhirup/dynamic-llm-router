@@ -15,12 +15,12 @@ Rules:
   - Never pushes to `main` or merges.
 """
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import tempfile
 
 from . import alerts, config, job_dispatch, security, selection
 
@@ -67,47 +67,19 @@ def load_seen(policy=None):
         return {'seen': {}, 'dispatched': []}
 
 
-# Events whose dispatch succeeded but whose state file write failed (keyed by state file path).
-_UNSAVED_SEEN = {}
-
-
 def _save_seen(policy, state):
     path = state_path(policy)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        json.dump(security.redact_obj(state), handle, indent=2, sort_keys=True)
-        handle.write('\n')
-    os.chmod(path, 0o600)
-
-
-def _state_key(policy):
-    return str(state_path(policy))
-
-
-def _finish_unsaved_seen(policy, eid):
-    """Persist a dispatch that succeeded while the state write failed; does not re-dispatch."""
-    record = _UNSAVED_SEEN.get(_state_key(policy), {}).get(eid)
-    if not record:
-        return None
-    state = load_seen(policy)
-    if eid in state['seen']:
-        _UNSAVED_SEEN.get(_state_key(policy), {}).pop(eid, None)
-        return {'dispatched': False, 'reason': 'duplicate_event', 'event_id': eid,
-                'job_id': state['seen'][eid].get('job_id')}
-    state['seen'][eid] = record
-    state.setdefault('dispatched', []).append(record)
-    _save_seen(policy, state)
-    _UNSAVED_SEEN.get(_state_key(policy), {}).pop(eid, None)
-    return {
-        'dispatched': True,
-        'reason': 'ok',
-        'event_id': eid,
-        'job_id': record.get('job_id'),
-        'task_file': record.get('task_file'),
-        'task_class': record.get('task_class'),
-    }
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}-')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(security.redact_obj(state), handle, indent=2, sort_keys=True)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def event_fingerprint(event):
@@ -196,21 +168,11 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
     if eid in state['seen']:
         return {'dispatched': False, 'reason': 'duplicate_event', 'event_id': eid,
                 'job_id': state['seen'][eid].get('job_id')}
-    if eid in _UNSAVED_SEEN.get(_state_key(policy), {}):
-        return _finish_unsaved_seen(policy, eid)
     task_path, task_class = _write_task_file(policy, eid, event)
     stamp = (now or datetime.now(timezone.utc)).isoformat(timespec='seconds')
     repo = event.get('repo') or '.'
     base = event.get('branch') if event['kind'] in ('ci_failed', 'pr_comment') else event.get('base')
-    job_result = None
-    if dispatch_fn is not None:
-        try:
-            job_result = dispatch_fn(repo=repo, task_file=str(task_path), base=base, task_class=task_class)
-        except BaseException:
-            # The event is not recorded as seen, so drop the file this call created or a retry is refused.
-            task_path.unlink(missing_ok=True)
-            raise
-    job_id = (job_result or {}).get('job_id') or f'trigger-{eid}'
+    job_id = f'trigger-{eid}'
     record = {
         'event_id': eid,
         'kind': event['kind'],
@@ -220,15 +182,27 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
         'job_id': job_id,
         'at': stamp,
     }
+    # Reserve the event durably before dispatch; a restart must not launch it again.
     state['seen'][eid] = record
-    state.setdefault('dispatched', []).append(record)
     try:
         _save_seen(policy, state)
     except BaseException:
         task_path.unlink(missing_ok=True)
-        if dispatch_fn is not None and job_result is not None:
-            _UNSAVED_SEEN.setdefault(_state_key(policy), {})[eid] = record
         raise
+    job_result = None
+    try:
+        if dispatch_fn is not None:
+            job_result = dispatch_fn(repo=repo, task_file=str(task_path), base=base, task_class=task_class)
+    except BaseException:
+        del state['seen'][eid]
+        try:
+            _save_seen(policy, state)
+        finally:
+            task_path.unlink(missing_ok=True)
+        raise
+    job_id = (job_result or {}).get('job_id') or job_id
+    record['job_id'] = job_id
+    # Alert before the final write so a persistence failure cannot hide a handoff.
     if isinstance(job_result, dict) and job_result.get('status') in ('handoff_to_orchestrator', 'blocked_by_leak_check'):
         alerts.raise_alert(
             policy,
@@ -237,6 +211,8 @@ def handle_event(policy, event, dispatch_fn=None, now=None):
             f"Triggered job {job_id} needs human attention ({job_result.get('status')})",
             level='warn',
         )
+    state.setdefault('dispatched', []).append(record)
+    _save_seen(policy, state)
     return {'dispatched': True, 'reason': 'ok', 'event_id': eid, 'job_id': job_id,
             'task_file': str(task_path), 'task_class': task_class}
 
