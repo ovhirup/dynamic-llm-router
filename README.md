@@ -382,10 +382,11 @@ Add a CLI using `workers.<name>`; explicitly list unmetered workers when there i
 Check flags against your installed CLI version. See [worker examples](docs/workers.md) for aider,
 aider with Ollama, opencode (argv privacy warning), and a custom quota command.
 
-`llm-router init` detects binaries using PATH lookup only; it never runs them. In a terminal it asks for
-preference order, explicit Claude opt-in (default No), and experimental meter opt-in (default No).
-For scripts use `llm-router init --non-interactive --workers claude,codex,grok-build,cursor --meters claude,codex,grok-build,cursor`.
-Without `--workers`, non-interactive init fails and lists detected CLIs. `--dry-run` prints configuration
+`llm-router init` prints a worker table (missing, unauthenticated, or ready), then writes minimal config.
+`llm-router init --auto` picks every ready worker non-interactively and prints the next `run-task` command.
+In a terminal, interactive init asks for preference order, explicit Claude opt-in (default No), and
+experimental meter opt-in (default No). For scripts use `--non-interactive --workers …` or `--auto`.
+Re-running init without `--force` preserves an existing config.json. `--dry-run` prints configuration
 without writes; `--force` backs up config.json to `config.json.bak-<timestamp>` before replacement.
 Existing repos.json and private_terms.txt are always preserved. Workers without enabled meters are marked
 unmetered and are not paced. Empty `worker_order` returns `worker: null`, `no_workers_configured`, with an init hint.

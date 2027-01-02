@@ -248,6 +248,25 @@ def _label(worker):
             'cursor': 'Cursor', 'grok-bot': 'Grok Bot'}.get(worker, worker)
 
 
+def check_cli_sign_in(worker, executable, now=None, runner=subprocess.run, timeouts=None,
+                      token_reader=None):
+    """Sign-in probe for a resolved CLI during init discovery. No personal-account gate."""
+    now = _aware(now or datetime.now(timezone.utc))
+    timeouts = timeouts or {}
+    policy = config.deep_merge(config.defaults(), {
+        'claude_account_check': {'preflight': False},
+        'run_task': {'commands': {worker: [executable]}},
+    })
+    if worker == 'claude':
+        result = _check_claude(policy, executable, now, runner, timeouts, token_reader=token_reader)
+        if not result.get('ok') and result.get('reason') == 'sign_in_ending_soon':
+            return {**result, 'ok': True, 'reason': 'ok'}
+        return result
+    if worker not in _PROBES:
+        return {'ok': True, 'reason': 'no_cloud_sign_in'}
+    return _check_known(policy, worker, executable, now, runner, timeouts, token_reader=token_reader)
+
+
 def check_worker(policy, worker, now=None, runner=subprocess.run, timeouts=None, token_reader=None):
     """Live sign-in check for one worker. Returns {ok, reason, message}. Never includes a token.
 

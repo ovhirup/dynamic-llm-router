@@ -462,6 +462,7 @@ class InitTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
 
     def init(self, **kw):
+        kw.setdefault('probe_auth', False)
         return cli.init_config(which=lambda name: '/fixture/' + name, is_tty=False, **kw)
 
     def test_noninteractive_dry_run_and_backup(self):
@@ -479,9 +480,9 @@ class InitTests(unittest.TestCase):
         self.assertEqual((self.target / 'config.json').stat().st_mode & 0o777, 0o600)
         (self.target / 'repos.json').write_text('preserved')
         old = (self.target / 'config.json').read_text()
-        with self.assertRaises(config.ConfigError):
-            self.init(workers='cursor')
-        report = self.init(workers='cursor', force=True, meters='cursor')
+        preserved = self.init(workers='cursor', probe_auth=False)
+        self.assertTrue(preserved.get('preserved'))
+        report = self.init(workers='cursor', force=True, meters='cursor', probe_auth=False)
         self.assertEqual(Path(report['backup']).read_text(), old)
         self.assertEqual((self.target / 'repos.json').read_text(), 'preserved')
 
@@ -509,7 +510,7 @@ class InitTests(unittest.TestCase):
             fake.write_text('#!/bin/sh\nexit 99\n')
             fake.chmod(0o700)
             with patch.dict(os.environ, {'PATH': tmp}):
-                report = cli.init_config(workers='', non_interactive=True, dry_run=True)
+                report = cli.init_config(workers='', non_interactive=True, dry_run=True, probe_auth=False)
             self.assertEqual(report['detected'], ['claude'])
             self.assertEqual(report['config']['worker_order'], [])
 
