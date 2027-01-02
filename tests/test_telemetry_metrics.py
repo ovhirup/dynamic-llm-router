@@ -368,6 +368,17 @@ class TelemetryMetricsTests(unittest.TestCase):
                  collected_at=stamp(-1), reset_at=stamp(4)),
         ]
         self.assertEqual(metrics.reset_history_from_usage_history(sliding_gap, now=NOW), [])
+        early_refresh = [
+            dict(worker='codex', window='weekly', percent_used=60,
+                 collected_at=stamp(-5), reset_at=stamp(-1)),
+            dict(worker='codex', window='weekly', percent_used=65,
+                 collected_at=stamp(-4), reset_at=stamp(-1)),
+            dict(worker='codex', window='weekly', percent_used=10,
+                 collected_at=stamp(-3), reset_at=stamp(2)),
+            dict(worker='codex', window='weekly', percent_used=12,
+                 collected_at=stamp(-2), reset_at=stamp(2)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(early_refresh, now=NOW), [])
         real = [
             dict(worker='codex', window='weekly', percent_used=70,
                  collected_at=stamp(-6), reset_at=stamp(-2)),
@@ -393,6 +404,19 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertEqual(metrics.reset_history_from_usage_history(history, now=NOW), [
             dict(worker='codex', window_end=end, utilized_pct=80.0),
         ])
+
+    def test_reset_history_ignores_duplicate_rows_same_collected_at(self):
+        row = dict(worker='codex', window='weekly', percent_used=40,
+                   collected_at=stamp(-4), reset_at=stamp(-2))
+        duplicate_only = [row, dict(row)]
+        self.assertEqual(
+            metrics.reset_history_from_usage_history(duplicate_only, now=NOW), [])
+        with_later_rollover = duplicate_only + [
+            dict(worker='codex', window='weekly', percent_used=5,
+                 collected_at=stamp(-1), reset_at=stamp(4)),
+        ]
+        self.assertEqual(
+            metrics.reset_history_from_usage_history(with_later_rollover, now=NOW), [])
 
     def test_reset_history_dedupes_completed_windows_per_quota_window(self):
         end = stamp(-2).replace('+00:00', 'Z')

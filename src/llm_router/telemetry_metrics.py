@@ -556,11 +556,13 @@ def _close_usage_window(history, seen, worker, window, window_reset, window_used
 def reset_history_from_usage_history(history_rows, *, now):
     """Completed quota windows from usage history (utilization at the prior reset_at).
 
-    A window counts only after the provider reset time passed, shown by either
-    multiple pre-reset samples for the same reset_at or a later reading whose
-    reset_at rolled forward only once collected_at is at/after the prior reset.
-    Sliding one-off reset_at timestamps (quota refresh) and small used-percent
-    dips without rollover are ignored.
+    A window counts only after the provider reset time passed and only when at
+    least two distinct collected_at readings share that reset_at. A later
+    reading whose reset_at rolled forward closes the prior window only when
+    collected_at is at or after the prior reset_at; rollover alone with a single
+    distinct sample is not enough. A real window seen only once is deliberately
+    not counted. Sliding one-off reset_at timestamps (quota refresh) and small
+    used-percent dips without rollover are ignored.
     """
     now = _clock(now)
     if history_rows is None:
