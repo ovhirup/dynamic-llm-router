@@ -801,8 +801,11 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([j['job'] for j in summary['jobs']], ['issue-101', 'issue-102', 'issue-103'])
         self.assertEqual(summary['jobs'][0]['source'], '#101')
         task = self.base / 'batches' / '20261103-231500' / 'tasks' / 'issue-103.md'
-        self.assertIn('# Issue #103: Add gamma', task.read_text())
-        self.assertNotIn('sk-' + 'a' * 30, task.read_text())
+        task_text = task.read_text(encoding='utf-8')
+        self.assertIn('# Issue #103: Add gamma', task_text)
+        self.assertNotIn('sk-' + 'a' * 30, task_text)
+        self.assertIn('## Definition of verified', task_text)
+        self.assertIn('behavior requested in issue #103 passes', task_text)
         self.assertEqual(task.stat().st_mode & 0o777, 0o600)
 
     def test_refusals_happen_before_any_worktree_or_branch(self):

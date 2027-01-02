@@ -36,6 +36,8 @@ class HarkPluginTests(unittest.TestCase):
         self.assertNotIn(TERM, content)
         self.assertIn('## Allowed paths\n- src/llm_router/week_curve.py\n- tests/', content)
         self.assertIn('- Update week_curve.py', content)
+        self.assertIn('## Definition of verified', content)
+        self.assertIn('Hark transcript', content)
 
     def test_empty_or_invalid_transcript_is_rejected(self):
         for bad in (None, {}, {'title': 'Empty', 'transcript': '   '}):

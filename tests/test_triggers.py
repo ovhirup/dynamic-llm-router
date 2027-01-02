@@ -1,5 +1,6 @@
 """Tests for proactive event triggers (#132): allowlists, deduplication, and `llm-router triggers status`."""
 import contextlib
+import importlib
 import io
 import json
 from pathlib import Path
@@ -123,6 +124,136 @@ class EventTriggersTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
 
+    def test_failed_state_write_can_be_retried_without_duplicate_dispatch(self):
+        calls = []
+        attempts = {'save': 0}
+
+        def fake_dispatch(**kwargs):
+            calls.append(kwargs)
+            return {'job_id': 'job-save-retry', 'status': 'committed', 'ok': True}
+
+        real_save = triggers._save_seen
+
+        def flaky_save(policy, state):
+            attempts['save'] += 1
+            if attempts['save'] == 1:
+                raise OSError('state write failed')
+            return real_save(policy, state)
+
+        event = self._issue_event()
+        with patch.object(triggers, '_save_seen', flaky_save):
+            with self.assertRaises(OSError):
+                triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertEqual(len(calls), 0)
+        path = self.policy['triggers']['tasks_dir'] + f'/issue_labeled-{triggers.event_fingerprint(event)}.md'
+        self.assertFalse(Path(path).is_file())
+        self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
+
+        with patch.object(triggers, '_save_seen', flaky_save):
+            retry = triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertTrue(retry['dispatched'])
+        self.assertEqual(retry['job_id'], 'job-save-retry')
+        self.assertEqual(len(calls), 1)
+        dup = triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+        self.assertFalse(dup['dispatched'])
+        self.assertEqual(dup['reason'], 'duplicate_event')
+
+    def test_failed_final_write_deduplicates_after_module_reload_including_none_result(self):
+        for result in ({'job_id': 'job-restart', 'status': 'committed'}, None):
+            with self.subTest(result=result):
+                event = self._issue_event(event_id='none-result' if result is None else 'job-result')
+                eid = triggers.event_fingerprint(event)
+                fallback = f'trigger-{eid}'
+                calls = []
+                saves = []
+                real_save = triggers._save_seen
+
+                def fake_dispatch(**kwargs):
+                    calls.append(kwargs)
+                    reserved = triggers.load_seen(self.policy)
+                    self.assertEqual(reserved['seen'][eid]['job_id'], fallback)
+                    self.assertNotIn(eid, [r['event_id'] for r in reserved['dispatched']])
+                    return result
+
+                def flaky_save(policy, state):
+                    saves.append(state['seen'][eid]['job_id'])
+                    if len(saves) == 2:
+                        raise OSError('final state write failed')
+                    return real_save(policy, state)
+
+                with patch.object(triggers, '_save_seen', flaky_save):
+                    with self.assertRaisesRegex(OSError, 'final state write failed'):
+                        triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+                self.assertEqual(saves, [fallback, (result or {}).get('job_id', fallback)])
+                self.assertEqual(len(calls), 1)
+                record = triggers.load_seen(self.policy)['seen'][eid]
+                self.assertEqual(record['job_id'], fallback)
+                self.assertTrue(Path(record['task_file']).is_file())
+
+                # Reload discards all module globals, as a new process would.
+                importlib.reload(triggers)
+                retry = triggers.handle_event(self.policy, event, dispatch_fn=fake_dispatch)
+                self.assertFalse(retry['dispatched'])
+                self.assertEqual(retry['reason'], 'duplicate_event')
+                self.assertEqual(retry['job_id'], fallback)
+                self.assertNotIn('task_file', retry)
+                self.assertEqual(len(calls), 1)
+
+    def test_failed_final_write_still_alerts_for_human_attention(self):
+        for status in ('handoff_to_orchestrator', 'blocked_by_leak_check'):
+            with self.subTest(status=status):
+                event = self._issue_event(event_id=status)
+                real_save = triggers._save_seen
+                attempts = {'save': 0}
+
+                def flaky_save(policy, state):
+                    attempts['save'] += 1
+                    if attempts['save'] == 2:
+                        raise OSError('final state write failed')
+                    return real_save(policy, state)
+
+                with patch.object(triggers, '_save_seen', flaky_save):
+                    with self.assertRaisesRegex(OSError, 'final state write failed'):
+                        triggers.handle_event(self.policy, event, dispatch_fn=lambda **kwargs: {
+                            'job_id': f'job-{status}', 'status': status})
+                importlib.reload(triggers)
+                retry = triggers.handle_event(self.policy, event)
+                self.assertFalse(retry['dispatched'])
+                self.assertNotIn('task_file', retry)
+                matching = [a for a in alerts.open_alerts(self.policy)
+                            if a['key'] == f'trigger:{status}:human']
+                self.assertEqual(len(matching), 1)
+                self.assertIn(f'job-{status}', matching[0]['message'])
+                self.assertIn(status, matching[0]['message'])
+
+    def test_save_seen_failure_preserves_previous_state_and_cleans_temporary_file(self):
+        old = {'seen': {'existing': {'job_id': 'job-existing'}}, 'dispatched': []}
+        new = {'seen': {'new': {'job_id': 'job-new'}}, 'dispatched': []}
+        triggers._save_seen(self.policy, old)
+        path = triggers.state_path(self.policy)
+        before = path.read_bytes()
+
+        def partial_dump(value, handle, **kwargs):
+            handle.write('{')
+            raise OSError('partial write failed')
+
+        for target, failure in (('json.dump', partial_dump),
+                                ('os.replace', OSError('replace failed'))):
+            with self.subTest(target=target):
+                with patch(f'llm_router.triggers.{target}', side_effect=failure):
+                    with self.assertRaises(OSError):
+                        triggers._save_seen(self.policy, new)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(triggers.load_seen(self.policy), old)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+        path.chmod(0o644)
+        triggers._save_seen(self.policy, new)
+        self.assertEqual(triggers.load_seen(self.policy), new)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_failed_dispatch_can_be_retried(self):
         def failing(**kwargs):
             self.assertTrue(Path(kwargs['task_file']).is_file())
@@ -132,6 +263,9 @@ class EventTriggersTests(unittest.TestCase):
         for _ in range(2):
             with self.assertRaisesRegex(RuntimeError, 'transient'):
                 triggers.handle_event(self.policy, event, dispatch_fn=failing)
+            self.assertEqual(triggers.load_seen(self.policy)['seen'], {})
+            self.assertEqual(triggers.load_seen(self.policy)['dispatched'], [])
+            self.assertEqual(list(triggers.tasks_dir(self.policy).iterdir()), [])
         retry = triggers.handle_event(self.policy, event, dispatch_fn=lambda **kwargs: {'job_id': 'job-1'})
         self.assertTrue(retry['dispatched'])
         self.assertEqual(retry['job_id'], 'job-1')

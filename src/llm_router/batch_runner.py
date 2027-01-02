@@ -648,9 +648,13 @@ def run_batch(repo, issues=(), task_files=(), max_parallel=None, base='main', st
         if isinstance(source, int):
             issue = (fetch_issue or (lambda n: gh_issue(n, repo, policy, gh_repo)))(source)
             key = f'issue-{source}'
-            text = (f"# Issue #{source}: {security.redact(str(issue.get('title') or ''))}\n\n"
-                    f"{security.redact(str(issue.get('body') or ''))}\n")
-            task_file = _write_private(out / 'tasks' / f'{key}.md', text)
+            title = f"Issue #{source}: {security.redact(str(issue.get('title') or ''))}"
+            body = security.redact(str(issue.get('body') or ''))
+            verified = (f'A test that covers the behavior requested in issue #{source} passes, and the '
+                        f'repository test command passes with 0 skipped.')
+            task_file = out / 'tasks' / f'{key}.md'
+            jd.write_task_file(task_file, title, body, verified)
+            text = task_file.read_text(encoding='utf-8')
         else:
             if not source.is_file():
                 raise Refused(f'task file not found: {source}')

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 
-from . import security
+from . import job_dispatch, security
 
 MANIFEST = {
     'name': 'hark',
@@ -18,6 +18,9 @@ MANIFEST = {
     'enabled': False,
     'permissions': ['read_transcripts'],
 }
+
+_HARK_VERIFIED = ('The change described in the Hark transcript (including any listed action items) is '
+                  'implemented, and the repository test command passes with 0 skipped.')
 
 
 def _slugify(text, limit=40):
@@ -33,8 +36,7 @@ def _redact(text, private_terms=None):
     return out
 
 
-def transcript_to_task(record, allowed_paths=None, private_terms=None):
-    """Render a Hark dictation/meeting transcript dict into a redacted DLR markdown task string."""
+def _transcript_task_fields(record, private_terms=None):
     if not isinstance(record, dict):
         raise ValueError('transcript record must be a dict')
     raw_text = (record.get('transcript') or record.get('text') or '').strip()
@@ -48,11 +50,9 @@ def transcript_to_task(record, allowed_paths=None, private_terms=None):
     actions = [_redact(str(item).strip(), private_terms)
                for item in (record.get('action_items') or []) if str(item).strip()]
 
-    lines = [
-        f'# {title}',
-        '',
+    sections = [
         '## Source',
-        f'- Plugin: `hark` (`hark-mcp`, input_source)',
+        '- Plugin: `hark` (`hark-mcp`, input_source)',
         f'- Transcript ID: `{source_id}`',
         f'- Recorded at: `{recorded_at}`',
         '',
@@ -60,23 +60,25 @@ def transcript_to_task(record, allowed_paths=None, private_terms=None):
         body,
     ]
     if actions:
-        lines += ['', '## Action items'] + [f'- {item}' for item in actions]
-    if allowed_paths:
-        lines += ['', '## Allowed paths'] + [f'- {p}' for p in allowed_paths]
-    return '\n'.join(lines) + '\n'
+        sections += ['', '## Action items'] + [f'- {item}' for item in actions]
+    return title, '\n'.join(sections), _HARK_VERIFIED
+
+
+def transcript_to_task(record, allowed_paths=None, private_terms=None):
+    """Render a Hark dictation/meeting transcript dict into a redacted DLR markdown task string."""
+    title, body, verified = _transcript_task_fields(record, private_terms=private_terms)
+    return job_dispatch.render_task_file(title, body, verified, allowed_paths=allowed_paths)
 
 
 def write_task_from_transcript(record, out_dir, allowed_paths=None, private_terms=None):
     """Write a 0600 markdown task file into `out_dir` from a Hark transcript record; returns Path."""
-    text = transcript_to_task(record, allowed_paths=allowed_paths, private_terms=private_terms)
+    title, body, verified = _transcript_task_fields(record, private_terms=private_terms)
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     slug = _slugify(record.get('title') or (record.get('transcript') or record.get('text') or '')[:40])
     source_id = _slugify(str(record.get('source_id') or record.get('id') or ''), limit=16)
     filename = f'{slug}-{source_id}.md' if source_id and source_id != 'hark-task' else f'{slug}.md'
     path = directory / filename
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as handle:
-        handle.write(text)
+    job_dispatch.write_task_file(path, title, body, verified, allowed_paths=allowed_paths)
     os.chmod(path, 0o600)
     return path
