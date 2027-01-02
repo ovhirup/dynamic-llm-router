@@ -1,0 +1,20 @@
+{
+  "baseline": "baseline",
+  "configs": [
+    {"name": "baseline", "runs": [
+      {"quality": 0.80, "cost": 1000}, {"quality": 0.82, "cost": 1010},
+      {"quality": 0.78, "cost": 990}, {"quality": 0.81, "cost": 1000}]},
+    {"name": "cheap", "runs": [
+      {"quality": 0.70, "cost": 400}, {"quality": 0.71, "cost": 410},
+      {"quality": 0.69, "cost": 395}, {"quality": 0.70, "cost": 405}]},
+    {"name": "premium", "runs": [
+      {"quality": 0.95, "cost": 3000}, {"quality": 0.94, "cost": 3010},
+      {"quality": 0.96, "cost": 2990}, {"quality": 0.95, "cost": 3000}]},
+    {"name": "dominated", "runs": [
+      {"quality": 0.60, "cost": 1500}, {"quality": 0.61, "cost": 1510},
+      {"quality": 0.59, "cost": 1490}, {"quality": 0.60, "cost": 1500}]},
+    {"name": "noisy", "runs": [
+      {"quality": 0.98, "cost": 1020}, {"quality": 0.62, "cost": 1030},
+      {"quality": 0.95, "cost": 1010}, {"quality": 0.70, "cost": 1020}]}
+  ]
+}

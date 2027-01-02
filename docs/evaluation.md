@@ -57,3 +57,32 @@ llm-router eval run --policies policies.json --mode live --yes               # r
 
 Reports are written to `<state>/logs/eval/reports/<stamp>-<baseline>-vs-<candidate>.{json,md}`. The command
 exits 0 when the gate adopts the candidate, 1 when it keeps the baseline, 3 when refused.
+
+## 4. Pareto quality/cost frontier (`eval_pareto.py`)
+
+Offline and read-only. It takes no part in the A/B gate above and changes no routing. Input is recorded
+per-config results with repeated runs:
+
+```json
+{"baseline": "base",
+ "configs": [{"name": "base", "runs": [{"quality": 0.8, "cost": 1000}, {"quality": 0.82, "cost": 1010}]}]}
+```
+
+```sh
+python -m llm_router.eval_pareto results.json --seed 7 --resamples 1000 \
+  --quality-floor 0.8 --cost-budget 1500 --out-dir /tmp/pareto   # writes pareto.json + pareto.md
+```
+
+- **Frontier** on mean quality (higher is better) and mean cost, or `--cost-key tokens` (lower is
+  better). A config is dropped only when another config is at least as good on both axes and strictly
+  better on one. Configs that trade quality for cost stay on the frontier even when the single-axis
+  winner differs. Exact ties stay on the frontier, ordered by cost, then quality, then name.
+- **Bootstrap**: `--seed` and `--resamples` are required, so the same input gives byte-identical output.
+  Each config is compared with the baseline (default: the first config). On each axis the difference is
+  `credible` when at least `--confidence` (default 0.95) of the resamples agree with its sign, and
+  `noise` otherwise.
+- **Preference pick**: the cheapest frontier config meeting `--quality-floor`, and the best-quality
+  frontier config within `--cost-budget`. When nothing qualifies, it reports `picked: null` with the
+  reason.
+- Missing or malformed input (no configs, no runs, non-numeric or non-finite quality or cost, duplicate
+  names, unknown baseline) exits 2 with an `eval_pareto error:` message. It never passes silently.
