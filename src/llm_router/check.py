@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import handoff, job_dispatch as jobs, security, task_dispatch as tasks
+from . import handoff, job_dispatch as jobs, security, tamper_gate, task_dispatch as tasks
 
 
 DONE_CHECK = 'DONE_CHECK.md'
@@ -335,7 +335,7 @@ def _test_output_tail(log_path, terms):
 
 def check(policy, repo, base=None, review=False):
     """Return (exit code, result) without changing the target checkout."""
-    result = {'ok': False, 'tests': None, 'leak_check': None, 'review': None}
+    result = {'ok': False, 'tests': None, 'leak_check': None, 'review': None, 'tamper_gate': None}
     try:
         repo = Path(repo).expanduser().resolve()
         # Discover names without applying the caller's config or location overrides.
@@ -380,6 +380,8 @@ def check(policy, repo, base=None, review=False):
             scratch = temp / 'checkout'
             populated = []
             patches, review_patch = _snapshot(repo, scratch, base_sha, head, leak_env, review, populated, sub_roots)
+            tamper = tamper_gate.analyze_patches(patches, settings)
+            result['tamper_gate'] = tamper
             done_check_path = scratch / DONE_CHECK
             done_check = (done_check_path.read_text() if review and done_check_path.is_file() else '')
             local_policy = deepcopy(policy)
@@ -425,7 +427,8 @@ def check(policy, repo, base=None, review=False):
                                     'findings': [{'file': name, 'kind': kind} for name, kind in sorted(findings)]}
             if terms is None:
                 result['leak_check']['note'] = 'private terms file missing; secret scan only'
-            if findings or tests['status'] not in ('passed', 'no_tests'):
+            if (findings or tests['status'] not in ('passed', 'no_tests')
+                    or tamper.get('status') == 'blocked'):
                 return 1, result
             if review:
                 if security.scan_text(review_patch, terms, allow):

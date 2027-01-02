@@ -34,6 +34,20 @@ Tests and leak scanning are the default gates. DLR makes no model or network
 calls in this mode. Configured test commands run with their own normal
 permissions. For an offline check, use tests that run offline.
 
+The tamper gate scans the same base..head diff for protected CI and workflow
+files (for example `.github/workflows/**`, `.gitlab-ci.yml`, `Makefile`,
+and `pyproject.toml` tool/test sections, plus optional `protected_paths` from
+the repository configuration) and for weakened test evidence: removed or
+altered assertions in existing test files, newly added skip or xfail markers,
+or `continue-on-error: true` in workflow YAML. Purely new test files that only
+add assertions are not flagged. A blocked tamper gate sets
+`tamper_gate.requires_human_review` to true, adds structured findings to
+`llm-router check --json`, prints a Gate & Assertion Diff Summary (Added /
+Changed / Removed) in human-readable output, and appends the same summary to
+merge/review briefs when the job result carries `tamper_gate`. Check exits
+non-zero until a human explicitly approves the exact head SHA outside this
+command.
+
 For `--review`, put the acceptance criteria in `DONE_CHECK.md` at the repository
 root. The existing live Claude reviewer evaluates the diff against that file
 after the local gates pass. It requires a cached Claude meter and returns the
