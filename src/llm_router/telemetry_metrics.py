@@ -545,8 +545,8 @@ def quota_snapshots_from_usage_history(history_rows):
     return rows
 
 
-def _close_usage_window(history, seen, worker, window_reset, window_used):
-    key = (worker, window_reset)
+def _close_usage_window(history, seen, worker, window, window_reset, window_used):
+    key = (worker, window, window_reset)
     if window_used is None or key in seen:
         return
     seen.add(key)
@@ -576,24 +576,28 @@ def reset_history_from_usage_history(history_rows, *, now):
             continue
         grouped[(item['worker'], item.get('window') or 'weekly')].append((read, reset, used))
     history, seen = [], set()
-    for (worker, _window), points in sorted(grouped.items()):
+    for (worker, window), points in sorted(grouped.items()):
         window_reset = window_used = None
-        window_samples = 0
+        window_sample_reads = set()
         for read, reset, used in sorted(points, key=lambda row: row[0]):
             if window_reset is None:
-                window_reset, window_used, window_samples = reset, used, 1
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
                 continue
             if reset > window_reset:
-                if window_reset <= read:
-                    _close_usage_window(history, seen, worker, window_reset, window_used)
-                window_reset, window_used, window_samples = reset, used, 1
+                if window_reset <= read and len(window_sample_reads) >= 2:
+                    _close_usage_window(history, seen, worker, window, window_reset, window_used)
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
             elif reset == window_reset:
-                window_used = max(window_used, used)
-                window_samples += 1
+                window_used = used
+                window_sample_reads.add(read)
             else:
-                window_reset, window_used, window_samples = reset, used, 1
-        if (window_reset is not None and window_reset <= now and window_samples >= 2):
-            _close_usage_window(history, seen, worker, window_reset, window_used)
+                window_reset, window_used = reset, used
+                window_sample_reads = {read}
+        if (window_reset is not None and window_reset <= now
+                and len(window_sample_reads) >= 2):
+            _close_usage_window(history, seen, worker, window, window_reset, window_used)
     history.sort(key=lambda row: (row['window_end'], row['worker'], row['utilized_pct']))
     return history
 

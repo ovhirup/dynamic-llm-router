@@ -338,11 +338,14 @@ class CollectPublishTests(unittest.TestCase):
         observation = dict(status='ok', read_at=NOW.isoformat(), evidence=dict(windows=dict(
             weekly=dict(percent_used=40, reset_at=reset.isoformat()))))
         (state / 'codex_quota_observation.json').write_text(json.dumps(observation))
+        past_reset = (NOW - timedelta(days=1)).isoformat()
         history = [dict(worker='codex', window='weekly', percent_used=20,
                         collected_at=(NOW - timedelta(hours=2)).isoformat(), reset_at=reset.isoformat()),
+                   dict(worker='codex', window='weekly', percent_used=70,
+                        collected_at=(NOW - timedelta(days=2)).isoformat(), reset_at=past_reset),
                    dict(worker='codex', window='weekly', percent_used=80,
-                        collected_at=(NOW - timedelta(days=2)).isoformat(),
-                        reset_at=(NOW - timedelta(days=1)).isoformat())]
+                        collected_at=(NOW - timedelta(days=2) + timedelta(hours=1)).isoformat(),
+                        reset_at=past_reset)]
         snapshots = collector.load_quota_snapshots(self.root, ['codex'], usage_history=history)
         result = telemetry_metrics.build_metrics(
             snapshots, reset_history=telemetry_metrics.reset_history_from_usage_history(history, now=NOW),

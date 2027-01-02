@@ -347,18 +347,27 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertEqual(metrics.reset_history_from_usage_history(sliding, now=NOW), [])
         refresh = [
             dict(worker='codex', window='weekly', percent_used=60,
-                 collected_at=stamp(-2), reset_at=stamp(4)),
+                 collected_at=stamp(-2), reset_at=stamp(-1)),
             dict(worker='codex', window='weekly', percent_used=55,
-                 collected_at=stamp(-1), reset_at=stamp(5)),
+                 collected_at=stamp(-1), reset_at=stamp(4)),
         ]
         self.assertEqual(metrics.reset_history_from_usage_history(refresh, now=NOW), [])
         dipped = [
             dict(worker='codex', window='weekly', percent_used=50,
-                 collected_at=stamp(-3), reset_at=stamp(4)),
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
             dict(worker='codex', window='weekly', percent_used=48,
-                 collected_at=stamp(-2), reset_at=stamp(4)),
+                 collected_at=stamp(-3), reset_at=stamp(-2)),
         ]
-        self.assertEqual(metrics.reset_history_from_usage_history(dipped, now=NOW), [])
+        self.assertEqual(metrics.reset_history_from_usage_history(dipped, now=NOW), [
+            dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'), utilized_pct=48.0),
+        ])
+        sliding_gap = [
+            dict(worker='codex', window='5h', percent_used=0,
+                 collected_at=stamp(-10), reset_at=stamp(-5)),
+            dict(worker='codex', window='5h', percent_used=0,
+                 collected_at=stamp(-1), reset_at=stamp(4)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(sliding_gap, now=NOW), [])
         real = [
             dict(worker='codex', window='weekly', percent_used=70,
                  collected_at=stamp(-6), reset_at=stamp(-2)),
@@ -369,6 +378,48 @@ class TelemetryMetricsTests(unittest.TestCase):
         ]
         self.assertEqual(metrics.reset_history_from_usage_history(real, now=NOW), [
             dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'), utilized_pct=71.0),
+        ])
+
+    def test_reset_history_distinct_collected_at_for_stable_window(self):
+        end = stamp(-2).replace('+00:00', 'Z')
+        history = [
+            dict(worker='codex', window='weekly', percent_used=40,
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=90,
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=80,
+                 collected_at=stamp(-3), reset_at=stamp(-2)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(history, now=NOW), [
+            dict(worker='codex', window_end=end, utilized_pct=80.0),
+        ])
+
+    def test_reset_history_dedupes_completed_windows_per_quota_window(self):
+        end = stamp(-2).replace('+00:00', 'Z')
+        history = [
+            dict(worker='codex', window='5h', percent_used=30,
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
+            dict(worker='codex', window='5h', percent_used=35,
+                 collected_at=stamp(-3), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=50,
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=55,
+                 collected_at=stamp(-3), reset_at=stamp(-2)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(history, now=NOW), [
+            dict(worker='codex', window_end=end, utilized_pct=35.0),
+            dict(worker='codex', window_end=end, utilized_pct=55.0),
+        ])
+
+    def test_reset_history_utilization_is_last_reading_in_window(self):
+        history = [
+            dict(worker='codex', window='weekly', percent_used=90,
+                 collected_at=stamp(-4), reset_at=stamp(-2)),
+            dict(worker='codex', window='weekly', percent_used=40,
+                 collected_at=stamp(-3), reset_at=stamp(-2)),
+        ]
+        self.assertEqual(metrics.reset_history_from_usage_history(history, now=NOW), [
+            dict(worker='codex', window_end=stamp(-2).replace('+00:00', 'Z'), utilized_pct=40.0),
         ])
 
     def test_status_context_queued_counts_as_waiting_for_ci(self):
