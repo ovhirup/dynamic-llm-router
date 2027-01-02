@@ -36,7 +36,7 @@ class QuickstartTests(unittest.TestCase):
                         env=env, capture_output=True, text=True, timeout=30)
                     self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                     self.assertIn('No workers configured.', done.stdout)
-                    self.assertIn('llm-router init --workers codex --non-interactive', done.stdout)
+                    self.assertIn('llm-router init --auto', done.stdout)
                     if command.endswith('--json') or command == 'doctor':
                         self.assertFalse(json.loads(done.stdout)['ok'])
                     self.assertNotIn('Sign-in preflight passed', done.stdout)

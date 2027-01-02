@@ -59,14 +59,15 @@ class CliTests(unittest.TestCase):
             try:
                 code, out = run(['init', '--workers', 'codex', '--non-interactive'])
                 first = json.loads(out)
-                code, out = run(['init', '--workers', 'codex', '--non-interactive'])
-                second = json.loads(out)
                 self.assertEqual(json.loads((Path(tmp) / 'config.json').read_text())['worker_order'][0], 'codex')
+                code, out = run(['init', '--workers', 'codex', '--non-interactive'])
+                preserved = json.loads(out)
             finally:
                 os.environ['LLM_ROUTER_CONFIG_DIR'] = saved
         self.assertEqual(len(first['written']), 3)
-        self.assertEqual(code, 2)
-        self.assertIn('already exists', second['config_error'])
+        self.assertEqual(code, 0)
+        self.assertTrue(preserved.get('preserved'))
+        self.assertEqual(preserved['skipped_existing'], [str(Path(tmp) / 'config.json')])
 
     def test_scan_and_bad_config(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:

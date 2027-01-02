@@ -180,11 +180,23 @@ refusing shims for both. Quota refresh only considers workers in your order; for
 
 ## Init
 
-Interactive `llm-router init` detects PATH binaries without executing them and asks for worker order.
-Claude is excluded from the default; its explicit opt-in and experimental meter prompts default No.
+`llm-router init` prints a table of worker CLIs (missing, unauthenticated, or ready). Cloud workers get a
+live sign-in probe; binaries are never read for secrets. Interactive mode asks for worker order after the
+table. Claude is excluded from the default; its explicit opt-in and experimental meter prompts default No.
+
+`llm-router init --auto` is non-interactive: it enables every ready worker (Claude only when no other cloud
+worker is ready), writes a minimal config when none exists, and prints an exact `run-task` next command.
+Re-running init without `--force` leaves an existing config.json unchanged (idempotent).
+
 `--workers codex,aider --non-interactive` explicitly chooses order. `--never claude`, `--meters codex,cursor`,
-`--dry-run` and `--force` are supported. Non-interactive init without --workers exits 2. Force makes an
-owner-only timestamped config backup; repos.json and private_terms.txt are written only when missing.
+`--dry-run` and `--force` are supported. Non-interactive init without `--workers` or `--auto` exits 2.
+Force makes an owner-only timestamped config backup; repos.json and private_terms.txt are written only when missing.
+
+### Agent setup prompt
+
+Hand any coding agent this one-liner to bootstrap DLR in a checkout (also returned as `agent_prompt` from init):
+
+> Set up Dynamic LLM Router (DLR) in this repository. Do not read, edit, or print secrets or personal config files. After DLR is installed (`pip install -e .` from the DLR checkout), run `llm-router init --auto` in the project root. If config already exists, leave it unchanged. Print the init table and the exact next command from the tool output.
 
 ## Open PR admission and reviewer evidence
 

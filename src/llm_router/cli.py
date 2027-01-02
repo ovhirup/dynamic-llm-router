@@ -31,12 +31,14 @@ def build_parser():
     quality_gate.register_parser(commands)
 
     commands.add_parser('paths', help='Show config/state locations and which binaries resolve')
-    init = commands.add_parser('init', help='Write example config files into the config dir (never overwrites)')
+    init = commands.add_parser('init', help='Detect worker CLIs, write minimal config (never overwrites)')
     init.add_argument('--force', action='store_true', help='back up and overwrite config.json')
     init.add_argument('--workers')
     init.add_argument('--never', default='')
     init.add_argument('--meters', default='')
     init.add_argument('--non-interactive', action='store_true')
+    init.add_argument('--auto', action='store_true',
+                      help='non-interactive: enable every ready worker (Claude only if it is the sole option)')
     init.add_argument('--dry-run', action='store_true')
     setup = commands.add_parser('setup', help='Interactive wizard: detect tools, choose workers and orchestrators, '
                                 'smoke-test each enabled one, save a backed-up setup profile')
@@ -325,23 +327,51 @@ def paths_report(policy):
             'metered_workers': config.metered_workers(policy), 'binaries': binaries}
 
 
-def init_config(force=False, workers=None, never='', meters='', non_interactive=False,
-                dry_run=False, input_fn=input, output_fn=print, which=shutil.which, is_tty=None):
+def init_config(force=False, workers=None, never='', meters='', non_interactive=False, auto=False,
+                dry_run=False, probe_auth=True, input_fn=input, output_fn=print, which=shutil.which,
+                is_tty=None, runner=None, token_reader=None):
     from importlib import resources
+    import subprocess
+    from . import worker_discovery
+
+    if runner is None:
+        runner = subprocess.run
+    discovery = worker_discovery.discover(which=which, runner=runner, probe_auth=probe_auth,
+                                          token_reader=token_reader)
+    path_detected = [name for name in worker_discovery.WORKER_ORDER
+                     if discovery['workers'][name]['status'] != 'missing']
+    detected = path_detected
+    next_command = worker_discovery.next_job_command(worker_discovery.auto_worker_list(discovery))
+    table = worker_discovery.format_table(discovery['workers'], next_command=next_command)
+    target = config.config_dir()
+    path = target / 'config.json'
+    if path.exists() and not force:
+        return {'config_dir': str(target), 'config': json.loads(path.read_text()), 'detected': detected,
+                'ready': discovery['ready'], 'discovery': discovery['workers'], 'table': table,
+                'next_command': next_command, 'agent_prompt': worker_discovery.AGENT_SETUP_PROMPT,
+                'preserved': True, 'dry_run': dry_run, 'written': [], 'warnings': [],
+                'skipped_existing': [str(path)]}
     known = {'codex': 'codex', 'grok-build': 'grok', 'cursor': 'cursor-agent',
              'claude': 'claude', 'aider': 'aider', 'opencode': 'opencode', 'aider-ollama': 'ollama',
              'nativ': 'nativ'}
-    detected = [name for name, binary in known.items() if which(binary)]
+    if auto:
+        non_interactive = True
+        if workers is None:
+            chosen_auto = worker_discovery.auto_worker_list(discovery)
+            if not chosen_auto:
+                raise config.ConfigError('no ready workers detected; sign in to a worker CLI, then re-run '
+                                         'llm-router init --auto')
+            workers = ','.join(chosen_auto)
     interactive = (sys.stdin.isatty() if is_tty is None else is_tty) and not non_interactive
     split = lambda value: [v.strip() for v in value.split(',') if v.strip()] if isinstance(value, str) else list(value)
     if workers is None and not interactive:
         raise config.ConfigError('--workers is required for non-interactive init; detected CLIs: ' + ','.join(detected))
     if workers is None:
         output_fn('Detected CLIs: ' + ', '.join(detected))
-        default = ','.join(w for w in detected if w != 'claude')
+        default = ','.join(w for w in path_detected if w != 'claude')
         answer = input_fn(f'Enter workers in preference order, comma-separated [{default}]: ')
         chosen = split(answer or default)
-        if 'claude' in detected:
+        if 'claude' in path_detected:
             opted_in = input_fn('Claude Code detected. Add it? [y/N] ').strip().lower() in ('y', 'yes')
             chosen = [w for w in chosen if w != 'claude']
             if opted_in:
@@ -385,11 +415,9 @@ def init_config(force=False, workers=None, never='', meters='', non_interactive=
                 '(install steps in docs/workers.md under Local models on Linux)'
             )
     config.validate(config.deep_merge(config.defaults(), fragment))
-    target = config.config_dir()
-    path = target / 'config.json'
-    if path.exists() and not force and not dry_run:
-        raise config.ConfigError('config.json already exists; use --force to back it up and overwrite')
-    summary = {'config_dir': str(target), 'config': fragment, 'detected': detected, 'warnings': warnings,
+    summary = {'config_dir': str(target), 'config': fragment, 'detected': detected, 'ready': discovery['ready'],
+               'discovery': discovery['workers'], 'table': table, 'next_command': next_command,
+               'agent_prompt': worker_discovery.AGENT_SETUP_PROMPT, 'warnings': warnings,
                'dry_run': dry_run, 'written': [], 'skipped_existing': []}
     if dry_run:
         return summary
@@ -606,8 +634,11 @@ def main(argv=None, *, policy=None):
             return 1
     if args.command == 'init':
         try:
-            _print(init_config(force=args.force, workers=args.workers, never=args.never, meters=args.meters,
-                               non_interactive=args.non_interactive, dry_run=args.dry_run))
+            report = init_config(force=args.force, workers=args.workers, never=args.never, meters=args.meters,
+                                 non_interactive=args.non_interactive, auto=args.auto, dry_run=args.dry_run)
+            if report.get('table') and sys.stderr.isatty():
+                print(report['table'], file=sys.stderr)
+            _print(report)
             return 0
         except config.ConfigError as error:
             _print({'ok': False, 'config_error': str(error)})

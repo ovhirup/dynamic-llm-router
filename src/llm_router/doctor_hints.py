@@ -40,5 +40,6 @@ def next_step(policy):
     """Return one actionable line when no workers have been ranked yet."""
     if policy.get('worker_order'):
         return None
-    return ('No workers configured. Run llm-router init --workers codex --non-interactive '
-            'to choose a worker, or follow README Quickstart (no AI account needed).')
+    return ('No workers configured. Run llm-router init --auto after a worker CLI is installed and signed in, '
+            'or llm-router init --workers codex --non-interactive, or follow README Quickstart '
+            '(no AI account needed).')
