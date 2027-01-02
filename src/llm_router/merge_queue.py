@@ -10,7 +10,8 @@ from pathlib import Path
 
 from . import config, feedback, task_dag
 from . import unit_worktrees as uw
-from .job_dispatch import Refused, RepoLock, _git, _path, detect_test_cmd, repo_settings, run_tests
+from .job_dispatch import (Refused, RepoLock, _git, _path, ci_owned_test_cmd, detect_test_cmd, github_suite_owned,
+                           repo_settings, run_tests)
 
 REVIEWED_WORKERS = ('codex', 'cursor', 'local')
 VERDICTS = ('approve', 'reject')
@@ -48,10 +49,14 @@ def diff_paths(repo, base_sha, head):
     return set(filter(None, done.stdout.split('\0')))
 
 
-def _test_command(policy, repo):
-    """repos.json test_cmd, else one detected from the source repo (never from the worker's worktree)."""
+def _test_command(policy, repo, entry):
+    """repos.json test_cmd, else one detected from the source repo (never from the worker's worktree).
+    When GitHub CI owns the full suite, only the unit's scoped tests (#553)."""
     settings = repo_settings(policy, repo)
-    command = settings.get('test_cmd') or detect_test_cmd(repo, repo)
+    if github_suite_owned(repo, entry['base_sha'], settings):
+        command, _ = ci_owned_test_cmd(repo, entry['base_sha'], entry['scope'], settings)
+    else:
+        command = settings.get('test_cmd') or detect_test_cmd(repo, repo)
     timeout = settings.get('test_timeout_seconds', policy['run_job']['test_timeout_seconds'])
     return command, timeout
 
@@ -91,7 +96,7 @@ def evaluate_unit(policy, repo, batch_id, entry, log_dir, test_runner=None):
         record['tests'] = {'status': 'refused', 'command': None, 'reason': 'worktree HEAD is not the branch head'}
         reasons.append('worktree_head_mismatch')
     else:
-        command, timeout = _test_command(policy, repo)
+        command, timeout = _test_command(policy, repo, entry)
         log_dir.mkdir(parents=True, exist_ok=True)
         kwargs = {'runner': test_runner} if test_runner else {}
         tests = run_tests(policy, worktree, command, timeout, log_dir / f"{entry['id']}-{entry['head'][:12]}.log",

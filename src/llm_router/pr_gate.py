@@ -332,16 +332,20 @@ def review(job_id, policy=None, now=None, screenshot_runner=None, reviewer=None)
     gate['review'] = {'sha': head, 'at': summary['reviewed_at'], 'leak_check': leak['status'], 'dir': str(out)}
     save_gate(policy, job_id, gate)
     # Bundle generation remains available before push. Model review is a separate post-push
-    # invocation: it never waits for CI or holds a run-job worker/claim/lock.
+    # invocation: it never waits for CI, and it locks only this job's record so other jobs keep running.
     if (job.get('full_suite') == 'github' and job.get('review_required') is True
             and (gate.get('pr') or {}).get('pushed_sha') == head):
         from . import job_dispatch as jd
         require_tested_head(job, head)
-        with jd.RepoLock(jd._path(policy, 'lock_dir', 'logs/locks'), Path(job['repo'])):
-            path = jd._path(policy, 'jobs_dir', 'logs/jobs') / f'{job_id}.json'
+        path = jd._path(policy, 'jobs_dir', 'logs/jobs') / f'{job_id}.json'
+        with jd.RepoLock(jd._path(policy, 'lock_dir', 'logs/locks'), path):
             current = json.loads(path.read_text())
             if current.get('commit') != head or head_sha(current) != head:
                 raise Refused('head moved before independent review')
+            recorded = current.get('review') or {}
+            if recorded.get('status') == 'recorded' and recorded.get('head') == head:
+                summary['independent_review'] = recorded
+                return summary
             # A local clone also supports jobs whose original worktree was pruned, without
             # changing the source checkout or dropping reviewer patches on cleanup.
             checkout = out / 'checkout'

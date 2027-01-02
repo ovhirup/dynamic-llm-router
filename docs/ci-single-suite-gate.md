@@ -1,6 +1,6 @@
 # GitHub CI as the single full-suite gate (#553)
 
-Related: #553. The PR/nightly split is deferred to #542.
+Related: #553. The PR/nightly matrix split is #542 ([check names](check.md#pr-and-nightly-ci-split)).
 
 ## Dispatch and publication
 
@@ -9,12 +9,14 @@ GitHub ownership of the full suite. A configured `ci_full_suite_workflow` also s
 This does not depend on the operator having updated the runner settings first. Other repositories
 without this workflow retain their existing local test/review behavior.
 
-1. `run-job` uses an explicit focused `--test-cmd`, a repo `focused_test_cmd`, or named test modules
-   from the task's allowed paths in the pinned base. It ignores the legacy repo `test_cmd` on this
-   path and replaces unscoped Python discovery with scoped tests. A task with no focused command or
-   identifiable scoped tests stops before spending a worker run; `allow_no_tests` cannot bypass it.
-   Include existing relevant test modules in scope, or provide a focused command when adding new
-   modules or writing a review artifact. Implementation and review jobs use the same selection.
+1. `run-job` picks the local test command in this order: an explicit focused `--test-cmd`; the test
+   modules named in the task's allowed paths (existing in the pinned base, or an exact new
+   `tests/test_<name>.py`); the repo's `focused_test_cmd`. All modules run in one unittest process, so
+   one summary covers every skip. The legacy `test_cmd` is ignored, and a full-suite `--test-cmd` is
+   replaced even when a wrapper script receives it as one quoted argument. With no focused command the
+   job stops before spending a worker run; `allow_no_tests` cannot bypass it. Implementation jobs,
+   review jobs and `units` waves use the same selection. `batch` is the exception: its combined staging
+   branch never reaches GitHub, so it still runs its own suite locally. Do not use `batch` for DLR PRs.
 2. Workers and the router run those relevant tests. Existing scope, leak and security gates remain
    in place. `run-job` commits locally and records stronger review as pending for the exact commit.
    It returns and releases the worker slot and job lock; it never polls CI or runs that model review.
@@ -22,11 +24,12 @@ without this workflow retain their existing local test/review behavior.
 3. Generate the evidence bundle with `llm-router review JOB`, then obtain the existing exact-head
    human push approval and use `llm-router push JOB` to open the draft PR. Pending stronger review
    does not prevent push approval on this path. No local full suite is required.
-4. Run `llm-router review JOB` again after push. It dispatches the stronger non-author model review
-   from a separate local checkout of the exact pushed commit, even if the original job worktree was
-   pruned. It does not poll or wait for GitHub CI. Reviewer patches and handoff packets stay in that
-   review checkout for inspection. A Grok Bot handoff is recorded with the existing
-   `llm-router jobs --job JOB --verdict approve --reviewer grok-bot --notes '...'` command.
+4. Run `llm-router review JOB` again right after push. It dispatches the stronger non-author model
+   review from a separate local checkout of the exact pushed commit, even if the job worktree was
+   pruned. It does not wait for GitHub CI and locks only this job's record, so other jobs keep running.
+   A recorded verdict is kept for that head, not re-rolled. Reviewer patches stay in that checkout.
+   A Grok Bot handoff is recorded with
+   `llm-router jobs --job JOB --verdict approve --reviewer grok-bot --notes '...'`.
    Every producer, including earlier handoff workers, is excluded from approving its own output.
 5. Obtain an independent GitHub PR approval on the exact head as well as the separate human merge
    approval. A missing identity, author approval, stale commit or dismissed approval does not count.
@@ -58,8 +61,9 @@ Success requires more than zero tests, zero skips/failures/errors and an undecor
 `OK (expected failures=1)`, `OK (skipped=0)` and unknown decorations all fail.
 
 `ci_full_suite_workflow` is mandatory at merge. For DLR use `CI`, and keep at least one actual full
-suite matrix check, for example `test (ubuntu-latest, 3.12)`, in `required_checks` and repository branch
-protection. Preserve all other required checks. The gate reads the newest run for the exact head,
+suite matrix check, for example `test (ubuntu-latest, 3.11)`, in `required_checks` and repository branch
+protection. It must be a check that runs on pull requests; one that runs only nightly never reports
+on a PR and blocks every merge. Preserve all other required checks. The gate reads the newest run for the exact head,
 then reads a successful **required job's own log** with `gh run view --job ... --log`. An optional job's
 count cannot satisfy it. The whole workflow must have completed successfully too.
 
@@ -70,104 +74,134 @@ Deleting the workflow setting never disables enforcement.
 
 ## Active runner rollout (operator only)
 
-None of these steps is applied by this change. Do them after the reviewed fix has merged to `main`.
-Do not alter the live scheduler or suite-lock script. Use the active runner's existing pause control;
-this repository does not define a portable scheduler pause command.
+Nothing here is applied by this change. Do it after the reviewed fix is in `main`, with the owner's
+approval. The active runner is a lane directory with a scheduler (`scheduler.py`), a launcher
+(`router-run-job.py`) that imports the router from a source path, and a `STOP` file that pauses new
+starts. Installing a package does not change what that launcher imports; its source path does.
 
-1. Pause **new admissions** using that control; let existing workers finish. Record the scheduler's
-   prior running/paused state. Run `llm-router jobs --limit 100` and inspect the existing running-job
-   records; do not proceed until no worker remains active. Record `llm-router paths` privately to
-   identify the active installation, state root and repo settings location. Do not paste config or
-   credentials into task reports.
-2. Set operator variables to the actual paths and merged commit. `RUNNER_CHECKOUT` is the active
-   code checkout; `RUNNER_ENV` is its dedicated Python environment; `REPO_SETTINGS` is the settings
-   file; `ROUTER_STATE` includes the existing job, gate, approval, trace and handoff records.
-   `BACKUP` and `CANDIDATE` must be new sibling directories outside preserved job worktrees.
-   Inventory and back up **before** changing installation or settings:
+Set these first. `BACKUP` and `CANDIDATE` are new directories outside every job worktree and clone.
+`REPO_SETTINGS` is the active `repos.json`; `ROUTER_STATE` is the state root (`llm-router paths`).
+
+```sh
+LANE=...  RUNNER_PY=...  LIVE_CHECKOUT=...  REPO_SETTINGS=...  ROUTER_STATE=...
+BACKUP=...  CANDIDATE=...  MERGED_FIX_SHA=...
+```
+
+1. **Pause and drain.** Create `"$LANE/STOP"` if it is absent, and record whether it was there before.
+   Wait until the scheduler has exited and no `run-job` is running. Do not kill a running job.
+2. **Back up** before any edit. Copy, never clean, reset, prune, or drop stashes:
 
    ```sh
-   cd "$RUNNER_CHECKOUT"
-   git status --short
-   git stash list
-   git log --branches --not --remotes --oneline
    mkdir -m 700 "$BACKUP"
-   git rev-parse HEAD > "$BACKUP/runner.sha"
-   git status --porcelain=v1 > "$BACKUP/status.txt"
-   git diff --binary > "$BACKUP/worktree.patch"
-   git diff --cached --binary > "$BACKUP/index.patch"
-   git bundle create "$BACKUP/refs.bundle" --all
-   cp -a "$RUNNER_CHECKOUT" "$BACKUP/checkout"
-   cp -a "$RUNNER_ENV" "$BACKUP/environment"
-   cp -a "$REPO_SETTINGS" "$BACKUP/repo-settings"
+   cp -p "$LANE/scheduler.py" "$LANE/router-run-job.py" "$LANE/units.json" "$LANE/state.json" "$BACKUP/"
+   cp -p "$REPO_SETTINGS" "$BACKUP/repos.json"
    cp -a "$ROUTER_STATE" "$BACKUP/state"
-   "$RUNNER_ENV/bin/python" -m pip freeze > "$BACKUP/packages.txt"
    ```
 
-   The full checkout copy preserves untracked/ignored work too; a patch or stash alone does not.
-   Preserve any configured job/gate/worktree directories outside `ROUTER_STATE` in separate copies
-   as well. Never clean, reset, prune, drop stashes or remove old worktrees during rollout.
-3. Stage code separately, without moving the active checkout's HEAD or modifying PR #560's branch:
+   By default the state root holds the job worktrees, so their uncommitted work is copied too. This rollout never touches the lane
+   clones, job worktrees or the live checkout.
+3. **Stage the merged code** in its own directory. The current runner source stays in place for rollback:
 
    ```sh
-   git clone --no-hardlinks --no-checkout -- "$RUNNER_CHECKOUT" "$CANDIDATE"
-   git -C "$CANDIDATE" remote set-url origin "$(git -C "$RUNNER_CHECKOUT" remote get-url origin)"
+   git clone --no-hardlinks --no-checkout -- "$LIVE_CHECKOUT" "$CANDIDATE"
+   git -C "$CANDIDATE" remote set-url origin "$(git -C "$LIVE_CHECKOUT" remote get-url origin)"
    git -C "$CANDIDATE" fetch origin main
+   git -C "$CANDIDATE" merge-base --is-ancestor "$MERGED_FIX_SHA" FETCH_HEAD
    git -C "$CANDIDATE" checkout --detach "$MERGED_FIX_SHA"
-   git -C "$CANDIDATE" merge-base --is-ancestor "$MERGED_FIX_SHA" origin/main
-   "$RUNNER_ENV/bin/python" -m pip install --no-deps "$CANDIDATE"
-   "$RUNNER_ENV/bin/python" -c 'import llm_router; print(llm_router.__file__)'
    ```
 
-   `MERGED_FIX_SHA` must be the reviewed fix integrated into `main`, with green exact-head GitHub
-   full-suite evidence. Stop if the ancestry check or installation fails. The scheduler still uses
-   its existing executable/environment; only the installed package changes. Retain `CANDIDATE` for
-   diagnosis. If the runner launches a different environment or imports source through PYTHONPATH,
-   stop and resolve that installation mismatch before resuming.
-4. Edit only the DLR entry in the active settings: set `"ci_full_suite_workflow": "CI"`, preserve
-   existing `required_checks` and add `"test (ubuntu-latest, 3.12)"` if absent. Require that same job
-   in GitHub branch protection through the normal owner process. Include focused existing test
-   paths in each task brief or pass its focused `--test-cmd`; remove any launcher argument that
-   forces full local discovery. Do not replace every task with one generic focused command.
-5. From `CANDIDATE`, activate `RUNNER_ENV` and run the focused modules:
+   Stop if any command fails.
+4. **Edit the two lane scripts.** Each edit must match exactly the stated number of times, or nothing is written:
 
    ```sh
-   python -m unittest discover -t tests -s tests -p 'test_ci_suite_evidence_553.py' -v
-   python -m unittest discover -t tests -s tests -p 'test_pr_gate.py' -v
-   python -m unittest discover -t tests -s tests -p 'test_job_dispatch.py' -v
+   "$RUNNER_PY" - "$LANE" "$CANDIDATE/src" <<'EOF'
+   import re, sys
+   from pathlib import Path
+   lane, source = Path(sys.argv[1]), sys.argv[2]
+   launcher, scheduler = lane / 'router-run-job.py', lane / 'scheduler.py'
+   text = {path: path.read_text() for path in (launcher, scheduler)}
+
+   def edit(path, pattern, new, count=1):
+       text[path], found = re.subn(pattern, lambda match: new, text[path])
+       if found != count:
+           sys.exit(f'{path.name}: expected {count} of {pattern!r}, found {found}; nothing written')
+
+   # Import the merged router; give review-only jobs a small relevant command.
+   edit(launcher, r"sys\.path\.insert\(0, '[^']*'\)", f'sys.path.insert(0, {source!r})')
+   edit(launcher, r"    settings\.setdefault\('test_cmd', LANE_TEST_CMD\)\n",
+        "    settings.setdefault('focused_test_cmd',\n"
+        "                        f'PYTHONPATH=src:tests {sys.executable} -m unittest -v test_agent_map')\n")
+   # Start the non-author review while CI runs. A failed CI run still holds it.
+   edit(scheduler, r"return u\.get\('ci'\) == 'green'", "return u.get('ci') in ('green', 'pending')")
+   # Local results are focused tests. The prefix also stops the "full suite passed" evidence notes.
+   edit(scheduler, r"tests_line = f\"\{res\.get\('tests_status'\)\}:", "tests_line = f\"focused {res.get('tests_status')}:", 2)
+   edit(scheduler, r"Tests \(lane full suite\)", "Tests (local, focused; the full suite runs in GitHub CI)")
+   for path, body in text.items():
+       compile(body, path.name, 'exec')
+   for path, body in text.items():
+       path.write_text(body)
+   EOF
+   diff "$BACKUP/scheduler.py" "$LANE/scheduler.py"; diff "$BACKUP/router-run-job.py" "$LANE/router-run-job.py"
+   LANE_WHERE=1 "$RUNNER_PY" "$LANE/router-run-job.py"   # must print a path inside $CANDIDATE
    ```
 
-   Require plain `OK`, zero skips. Do not run the local full DLR suite. On an existing PR, use
-   `llm-router ci JOB` and inspect `pr_gate.full_suite_evidence` through a read-only operator check;
-   do not trigger a merge as a diagnostic. Confirm the workflow, exact head, required job and
-   >0/zero-skip evidence. Exercise one normally authorized task: its job must finish before model
-   review/CI, and the post-push review must run while CI is pending. Publication still requires its
-   normal approvals.
-6. Resume the previous scheduler admission state only after those checks. Record installation SHA,
-   backup paths, gate evidence and the operator's rollout time in the existing operations record.
+   The scheduler may keep passing its old `--test-cmd`; the router replaces it. Keep `PEERS` empty: the
+   stacked-rebase path still runs a local full suite. Do not activate older staged `*.ci-gate-ready`
+   scripts. They turn local tests off instead of focusing them.
+5. **Settings.** In the DLR entry of `REPO_SETTINGS`, set `"ci_full_suite_workflow": "CI"`, keep the
+   existing `required_checks`, and add `"test (ubuntu-latest, 3.11)"`, `"dlr-check"` and `"leak-scan"` if
+   absent. Require the same checks in branch protection. Remove any check that no longer runs on PRs.
+6. **Verify** from `CANDIDATE`, then ask the owner before resuming:
+
+   ```sh
+   cd "$CANDIDATE"
+   PYTHONPATH=src:tests "$RUNNER_PY" -m unittest -v test_ci_suite_evidence_553 test_ci_split_542 \
+     test_pr_gate test_merge_queue test_job_dispatch test_agent_map
+   ```
+
+   Require plain `OK` with zero skips. On owner approval, restore the admission state from step 1 and
+   start the scheduler the usual way. Watch one normal unit: its job must end before CI does, and its
+   review must start while CI is pending.
 
 ## Rollback without losing preserved work
 
-Pause admissions and drain again. Preserve a second copy of current state/settings before rollback,
-because jobs and approvals may have advanced since rollout. Reinstall the backed-up pre-change code
-with the same runner Python (or restore the environment at its original path while drained):
+Pause and drain as in step 1. Then restore only the scripts and settings:
 
 ```sh
-"$RUNNER_ENV/bin/python" -m pip install --no-deps "$BACKUP/checkout"
-cp -a "$REPO_SETTINGS" "$BACKUP/repo-settings-after-rollout"
-cp -a "$REPO_SETTINGS" "$REPO_SETTINGS.before-rollback"
-cp -a "$BACKUP/repo-settings" "$REPO_SETTINGS"
+mkdir "$BACKUP/after-rollout"
+cp -p "$LANE/scheduler.py" "$LANE/router-run-job.py" "$REPO_SETTINGS" "$BACKUP/after-rollout/"
+cp -p "$BACKUP/scheduler.py" "$BACKUP/router-run-job.py" "$LANE/"
+cp -p "$BACKUP/repos.json" "$REPO_SETTINGS"
+LANE_WHERE=1 "$RUNNER_PY" "$LANE/router-run-job.py"   # must print the previous runner source
 ```
 
-If the preserved checkout contained uncommitted source changes, use that complete backup rather than
-resetting to its recorded SHA. Restore package/dependency versions from the environment backup if
-needed. Confirm the runner imports the restored installation, then restore its prior admission state.
-Do not overwrite current job/gate/approval records with old snapshots or delete new worktrees;
-reconcile records individually if necessary. Removing `ci_full_suite_workflow` while new code remains
-installed blocks merges and is not a rollback.
+Do not restore `units.json`, `state.json` or `ROUTER_STATE` over newer records; those copies are for
+reference. Keep `CANDIDATE` and all worktrees. Removing `ci_full_suite_workflow` while the new code is
+active blocks merges; it is not a rollback.
+
+## Merge readiness for PRs the scheduler opened
+
+`llm-router merge` handles only `router/*` job branches. For a PR the lane scheduler opened, the owner
+checks the same conditions by hand on one head SHA:
+
+```sh
+gh pr view PR --json headRefOid,mergeable,author,reviews
+gh pr checks PR --required
+gh run list --commit HEAD_SHA --workflow CI --json databaseId,headSha,status,conclusion
+gh run view RUN --json jobs
+gh run view RUN --job REQUIRED_JOB --log | grep DLR-SUITE
+```
+
+Merge with `gh pr merge PR --match-head-commit HEAD_SHA` only when a non-author `APPROVED` review names
+that commit, `mergeable` is `MERGEABLE`, every required check passed, and the line says that head,
+more than zero tests, `skipped=0` and `result=ok`. The scheduler's review comment is not a GitHub
+approval, and GitHub does not let a PR's author approve it, so the approval needs a second account.
 
 ## Job start to merge time
 
 The existing job `started_at` and gate `merged.at` produce
 `gate['merged']['lead_time_seconds']` at successful merge. Missing/invalid timestamps yield `null`;
 no synthetic timings are invented. Compare that field across existing jobs to assess the rollout.
+For a PR the lane scheduler opened, use the same `started_at` from the job named on the PR's
+`Router-Job` line and the PR's `mergedAt`.
 No extra benchmark, scheduler, lock or parallel test infrastructure is introduced.

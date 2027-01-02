@@ -89,6 +89,10 @@ Keyed by absolute repo path or by repo directory name:
 }
 ```
 
+`ci_full_suite_workflow` names the GitHub workflow that runs the full suite; `merge` refuses without it.
+`focused_test_cmd` is the fallback local command, used only when GitHub CI owns the suite and the task scope
+names no test module. See [GitHub CI as the single full-suite gate](ci-single-suite-gate.md).
+
 #### Tests: `test_cmd`, auto-detection, `allow_no_tests`
 
 run-job never commits untested work. The test command comes from `--test-cmd` (source `cli`), else `test_cmd`

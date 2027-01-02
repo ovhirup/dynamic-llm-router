@@ -127,7 +127,7 @@ def record_review(job_id, verdict, notes='', reviewer=DEFAULT_REVIEWER, policy=N
         raise Refused(f'no run-job record for {job_id}') from None
     except json.JSONDecodeError:
         raise Refused(f'job {job_id} record is unreadable') from None
-    with RepoLock(_path(policy, 'lock_dir', 'logs/locks'), Path(job.get('repo') or '.')):
+    with RepoLock(_path(policy, 'lock_dir', 'logs/locks'), path):  # this finished job only, not the repo
         job = json.loads(path.read_text())
         if job.get('review_required') is not True:
             raise Refused(f'job {job_id} does not require a stronger-model review')
@@ -612,6 +612,9 @@ def _full_suite_command(command):
     for words in segments:
         for index, word in enumerate(words):
             args = words[index + 1:]
+            # A wrapper (`sh -c '...'`, a suite-lock script) takes the real command as one quoted word.
+            if any(char.isspace() for char in word) and _full_suite_command(word):
+                return True
             if word == 'unittest':
                 if 'discover' not in args:
                     # `python -m unittest [-v]` is default full discovery too.
@@ -632,19 +635,36 @@ def _full_suite_command(command):
 
 
 def focused_test_cmd(repo, base, scope, source_repo=None):
-    """Choose only named test modules from the declared scope in the trusted base tree.
+    """Choose only test modules the declared scope names, from the trusted base tree or as exact new files.
 
-    No match means the task needs an explicit focused command, never a full-suite fallback.
+    No match means the task needs an explicit focused command, never a full-suite fallback. All modules run
+    in one unittest process: one summary, so a skip in any module reaches the zero-skip gate.
     """
     files = _git(repo, 'ls-tree', '-r', '--name-only', base, '--', 'tests').stdout.splitlines()
-    modules = sorted({path for path in files if path.startswith('tests/test_') and path.endswith('.py')
-                      and scope and not out_of_scope([path], scope)})
-    if not modules or len(modules) == len([p for p in files if p.startswith('tests/test_') and p.endswith('.py')]):
+    existing = {path for path in files if path.startswith('tests/test_') and path.endswith('.py')}
+    modules = {path for path in existing if scope and not out_of_scope([path], scope)}
+    if modules and modules == existing:
+        return None
+    modules = sorted(modules | {path for path in scope or () if re.fullmatch(r'tests/test_\w+\.py', path)})
+    if not modules:
         return None
     venv = Path(source_repo or repo) / '.venv' / 'bin' / 'python'
     python = shlex.quote(str(venv) if venv.is_file() else sys.executable)
-    return ' && '.join(f'PYTHONPATH=src {python} -m unittest discover -t tests -s tests '
-                       f'-p {shlex.quote(Path(path).name)} -v' for path in modules)
+    names = ' '.join(shlex.quote(path[len('tests/'):-len('.py')].replace('/', '.')) for path in modules)
+    return f'PYTHONPATH=src:tests {python} -m unittest -v {names}'
+
+
+def ci_owned_test_cmd(repo, base, scope, settings, explicit=None):
+    """(command, source) for a repo whose full suite runs in GitHub CI; the legacy `test_cmd` is ignored."""
+    if explicit and not _full_suite_command(explicit):
+        return explicit, 'cli'
+    command = focused_test_cmd(repo, base, scope, repo)
+    if command:
+        return command, 'focused_scope'
+    command = settings.get('focused_test_cmd')
+    if command and _full_suite_command(command):
+        raise Refused('focused_test_cmd must name relevant tests; GitHub CI owns the full suite')
+    return command, 'focused_config' if command else None
 
 
 def run_tests(policy, cwd, command, timeout, log_path, runner=td.run_bounded, *, temp_dir=None):
@@ -1184,16 +1204,8 @@ def run_job(repo, task_file, base=None, branch=None, test_cmd=None, size='full',
         raise Refused(f'base {base_ref!r} is not a commit')
     ci_owned = github_suite_owned(repo, base_sha, settings)
     if ci_owned:
-        # The legacy configured test_cmd may be the full DLR suite. CI now owns it.
-        focused = test_cmd if test_source == 'cli' and not _full_suite_command(test_cmd) else None
-        focused_source = 'cli' if focused else None
-        if not focused:
-            focused = settings.get('focused_test_cmd')
-            focused_source = 'focused_config' if focused else None
-        if focused and _full_suite_command(focused):
-            raise Refused('focused_test_cmd must name relevant tests; GitHub CI owns the full suite')
-        test_cmd = focused or focused_test_cmd(repo, base_sha, scope, repo)
-        test_source = focused_source or ('focused_scope' if test_cmd else None)
+        test_cmd, test_source = ci_owned_test_cmd(repo, base_sha, scope, settings,
+                                                  test_cmd if test_source == 'cli' else None)
         allow_no_tests = False
     slug = slugify(task_path.stem)
     exists = lambda name: _git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{name}').returncode == 0
@@ -1559,6 +1571,7 @@ def _plan_job(policy, summary, worktree, task_text):
                               'GitHub CI owns the complete DLR suite on the exact PR head. '
                               'For implementation and review jobs run only relevant local tests: '
                               f'{summary.get("test_command")}. Do not run local full-suite discovery. '
+                              'A review starts while CI runs: pending CI is not a finding; it blocks the merge itself. '
                               'The router retains leak, scope and publication approval gates.\n')
     return base_instructions, nav_result
 

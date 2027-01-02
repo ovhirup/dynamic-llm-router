@@ -76,6 +76,25 @@ class MergeQueueTests(unittest.TestCase):
             self.assertIn(key, e)
         self.assertTrue(result['ok'])
 
+    def test_ci_owned_repo_runs_only_scoped_tests_never_the_configured_full_suite(self):
+        for rel, text in (('.github/workflows/ci.yml', 'run: python -m llm_router.ci_suite_evidence x\n'),
+                          ('tests/test_api.py', 'import unittest\nclass T(unittest.TestCase):\n'
+                                                '    def test_x(self): pass\n'),
+                          ('tests/test_other.py', 'raise AssertionError("full suite must not run locally")\n')):
+            self.mkfile(self.repo, rel, text)
+        self.set_test_cmd('cd tests && python3 -m unittest discover -t . -s . -v')
+        self.units = task_dag.parse_units([
+            {'id': 'api', 'prompt': 'do api', 'scope': ['src/api/', 'tests/test_api.py']},
+            {'id': 'ui', 'prompt': 'do ui', 'scope': ['src/ui/']}])
+        wts = self.create({'api': 'claude', 'ui': 'claude'})
+        self.mkfile(wts['api'], 'src/api/a.py')
+        self.mkfile(wts['ui'], 'src/ui/a.py')
+        result = self.queue()
+        api, ui = self.entry(result, 'api'), self.entry(result, 'ui')
+        self.assertEqual(api['status'], 'ready_for_human', api)
+        self.assertIn('unittest -v test_api', api['tests']['command'])
+        self.assertEqual((ui['status'], ui['reasons']), ('blocked', ['tests_no_tests']))
+
     def test_codex_needs_review_until_approved(self):
         wts = self.create({'api': 'codex', 'ui': 'grok-build'})
         self.mkfile(wts['api'], 'src/api/a.py')

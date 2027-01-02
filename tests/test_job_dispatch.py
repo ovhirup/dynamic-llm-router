@@ -368,7 +368,7 @@ class JobTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(result['full_suite'], 'github')
         self.assertEqual(result['status'], 'committed')
-        self.assertIn('-p test_out.py', result['test_command'])
+        self.assertIn('unittest -v test_out', result['test_command'])
         self.assertEqual(result['test_command_source'], 'focused_scope')
         self.assertIn('Ran 1 test', result['tests'][0]['tail'])
         self.assertEqual(result['review']['status'], 'pending')
@@ -395,7 +395,7 @@ class JobTests(unittest.TestCase):
         with mock.patch.object(jd, '_stronger_review', side_effect=AssertionError('meta review')):
             result = self.job(task_class='review')
         self.assertTrue(result['ok'], result)
-        self.assertIn('-p test_review.py', result['test_command'])
+        self.assertIn('unittest -v test_review', result['test_command'])
         self.assertIn('Ran 1 test', result['tests'][0]['tail'])
         self.assertFalse(result['review_required'])
 
@@ -427,7 +427,10 @@ class JobTests(unittest.TestCase):
         commands = ('python -m unittest discover -t tests -s tests -v', 'python -m unittest',
                     'python -m unittest -v', '.venv/bin/pytest tests',
                     'python -m unittest discover -p test_out.py && python -m unittest discover -v',
-                    'python -m unittest discover -p test_out.py;python -m unittest')
+                    'python -m unittest discover -p test_out.py;python -m unittest',
+                    # The active runner hands the suite to a wrapper as one quoted argument.
+                    "python3 suite-serial.py 'cd tests && python -m unittest discover -t . -s . -v'",
+                    "bash -c 'python -m unittest discover -t tests -s tests'")
         for command in commands:
             with self.subTest(command=command):
                 result = self.job(test_cmd=command)
@@ -440,9 +443,52 @@ class JobTests(unittest.TestCase):
                         'python -m unittest discover -p test_one.py',
                         'python -m unittest discover --pattern=test_one.py',
                         '.venv/bin/pytest tests/test_one.py -q',
-                        'python -m unittest test_one && python -m unittest test_two'):
+                        'python -m unittest test_one && python -m unittest test_two',
+                        "bash -c 'python -m unittest test_one'"):
             with self.subTest(command=command):
                 self.assertFalse(jd._full_suite_command(command))
+
+    def test_ci_owned_scope_runs_all_modules_in_one_summary_so_no_skip_is_hidden(self):
+        self.ci_project()
+        self.commit_files({'tests/test_a_skip.py': 'import unittest\nclass T(unittest.TestCase):\n'
+                                                   '    @unittest.skip("x")\n    def test_x(self): pass\n'})
+        self.policy['run_job']['test_output_tail_chars'] = 60
+        self.task.write_text('# F\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_a_skip.py\n'
+                             '- tests/test_out.py\n')
+        self.worker("open('out.txt','w').write('ok\\n')")
+        result = self.job()
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(result['tests_status'], 'skipped')
+        self.assertIsNone(result['commit'])
+
+    def test_ci_owned_scope_accepts_a_new_test_module_named_by_the_task(self):
+        self.ci_project()
+        self.task.write_text('# F\nCreate out.txt.\n## Allowed paths\n- out.txt\n- tests/test_new.py\n')
+        self.worker("open('out.txt','w').write('ok\\n'); open('tests/test_new.py','w').write("
+                    "'import unittest\\nclass T(unittest.TestCase):\\n    def test_x(self): pass\\n')")
+        result = self.job()
+        self.assertTrue(result['ok'], result)
+        self.assertIn('unittest -v test_new', result['test_command'])
+        self.worker("open('out.txt','w').write('ok\\n')")  # named but never written: a failure, not a pass
+        self.assertFalse(self.job()['ok'])
+
+    def test_ci_owned_configured_focused_command_is_only_the_fallback(self):
+        self.ci_project()
+        settings = {'focused_test_cmd': 'PYTHONPATH=tests python3 -m unittest -v test_review'}
+        (self.base / 'repos.json').write_text(json.dumps({'main-repo': settings}))
+        self.worker("from pathlib import Path; Path('reviews').mkdir(exist_ok=True); "
+                    "Path('reviews/unit.md').write_text('Verdict — approve\\n'); Path('out.txt').write_text('ok')")
+        self.task.write_text('# Review\nWrite review.\n## Allowed paths\n- reviews/unit.md\n- out.txt\n')
+        result = self.job(task_class='review')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['test_command_source'], 'focused_config')
+        self.task.write_text('# F\nx\n## Allowed paths\n- reviews/unit.md\n- out.txt\n- tests/test_out.py\n')
+        self.assertEqual(self.job()['test_command_source'], 'focused_scope')
+        settings['focused_test_cmd'] = 'python -m unittest discover -s tests'
+        (self.base / 'repos.json').write_text(json.dumps({'main-repo': settings}))
+        self.task.write_text('# F\nx\n## Allowed paths\n- reviews/unit.md\n- out.txt\n')
+        with self.assertRaisesRegex(jd.Refused, 'GitHub CI owns the full suite'):
+            self.job()
 
     def test_ci_owned_record_review_rejects_author_or_stale_head(self):
         self.ci_project()

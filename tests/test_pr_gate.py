@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from helpers import load_policy, TERM
 from llm_router import alerts
-from llm_router import cli, pr_gate as pg
+from llm_router import cli, job_dispatch as jd, pr_gate as pg
 
 IST = ZoneInfo('Asia/Kolkata')
 NOW = datetime(2026, 10, 17, 18, 0, tzinfo=IST)
@@ -596,6 +596,11 @@ class GateTests(unittest.TestCase):
             seen.append((name, packet))
             self.assertEqual(git(packet['worktree'], 'rev-parse', 'HEAD'), self.head)
             self.assertFalse([c for c in self.calls() if c[:2] in (['run', 'list'], ['pr', 'checks'])])
+            # Other jobs may start on this repo while the model reviews; a second review of this job may not.
+            with jd.RepoLock(jd._path(self.policy, 'lock_dir', 'logs/locks'), self.repo):
+                pass
+            with self.assertRaises(jd.Refused):
+                pg.review(JOB, policy=self.policy, now=NOW, reviewer=reviewer)
             return {'status': 'done', 'text': json.dumps({'schema_version': 1, 'verdict': 'approve',
                                                          'notes': 'checked exact-head diff'})}
 
@@ -609,6 +614,8 @@ class GateTests(unittest.TestCase):
         result = pg.review(JOB, policy=self.policy, now=NOW, reviewer=reviewer)
         self.assertEqual([name for name, _ in seen], ['claude'])
         self.assertEqual(result['independent_review']['head'], self.head)
+        pg.review(JOB, policy=self.policy, now=NOW, reviewer=reviewer)
+        self.assertEqual(len(seen), 1)  # a recorded verdict is never re-rolled for the same head
         self.job = json.loads((self.base / 'jobs' / f'{JOB}.json').read_text())
         self.approve('merge')
         with self.assertRaisesRegex(pg.Refused, 'not green'):

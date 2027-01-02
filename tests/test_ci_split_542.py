@@ -128,6 +128,14 @@ class OtherWorkflowMatrixTests(unittest.TestCase):
 
 
 class DocsTests(unittest.TestCase):
+    def test_gate_doc_requires_only_suite_checks_that_run_on_pull_requests(self):
+        # A required check that never reports on a PR would block every merge (#542 with #553).
+        pr, _ = split_matrix(job(read('ci.yml'), 'test'))
+        doc = (ROOT / 'docs' / 'ci-single-suite-gate.md').read_text()
+        named = set(re.findall(r'test \(([\w-]+, 3\.\d+)\)', doc))
+        self.assertTrue(named)
+        self.assertLessEqual(named, {f"{entry['os']}, {entry['python']}" for entry in pr})
+
     def test_check_doc_describes_split_and_leaves_required_checks_to_maintainer(self):
         doc = (ROOT / 'docs' / 'check.md').read_text()
         self.assertIn('## PR and nightly CI split', doc)
