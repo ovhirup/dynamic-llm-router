@@ -66,14 +66,17 @@ class ObserversDocEnablementTests(unittest.TestCase):
     def test_both_docs_say_refresh_is_not_history(self):
         for text in (self.observers, self.scheduling):
             self.assertIn('Quota refresh is not burn-down history', text)
-            self.assertIn('no automatic burn-down snapshot', text)
             self.assertIn('`burn_down.record_snapshot`', text)
-            self.assertIn('no production caller', text)
+            self.assertIn('scripts/collect_publish.py', text)
 
-    def test_no_production_caller_claim_still_holds(self):
-        callers = [path for path in (ROOT / 'src' / 'llm_router').rglob('*.py')
-                   if path.name != 'burn_down.py' and 'record_snapshot' in path.read_text()]
-        self.assertEqual(callers, [], 'update docs/observers.md and docs/scheduling.md when snapshots are wired')
+    def test_collect_publish_records_usage_history(self):
+        script = (ROOT / 'scripts' / 'collect_publish.py').read_text()
+        self.assertIn('def record_usage_readings', script)
+        self.assertIn('burn_down.record_snapshot', script)
+        self.assertIn('dashboard-collection', script)
+        dashboard = _read('docs', 'dashboard.md')
+        self.assertIn('burn_down.record_snapshot', dashboard)
+        self.assertIn('dashboard-collection', dashboard)
 
 
 if __name__ == '__main__':

@@ -186,6 +186,23 @@ class TelemetryMetricsTests(unittest.TestCase):
         self.assertEqual(flow['zero_skip_pass_rate_pct'], 25.0)
         self.assertEqual(flow['wip_active_jobs'], 1)
 
+    def test_correct_optimization_score_omits_waste_without_completed_history(self):
+        base = metrics.build_metrics(
+            [dict(worker='codex', window='weekly', percent_used=50, read_at=stamp(0),
+                  reset_at=stamp(3600))],
+            now=NOW, workers=['codex'])
+        corrected = metrics.correct_optimization_score(base)
+        factors = corrected['optimization_score']['factors']
+        self.assertIsNone(factors['waste_avoidance'])
+        self.assertEqual(corrected['optimization_score']['score'],
+                         round((factors['utilization_balance'] + factors['gate_throughput']) / 2, 2))
+        with_history = dict(base, resets=dict(utilized_pct_avg=0.0, wasted_pct_avg=None,
+                                              completed_windows=1, history=[dict(
+                                                  window_end=stamp(-1), worker='codex',
+                                                  utilized_pct=0.0, wasted_pct=0.0)]))
+        all_three = metrics.correct_optimization_score(with_history)
+        self.assertEqual(all_three['optimization_score']['factors']['waste_avoidance'], 0.0)
+
     def test_optimization_formula_bounds_determinism_and_absent_evidence(self):
         workers = [dict(used_pct=20), dict(used_pct=80)]
         resets = dict(completed_windows=2, utilized_pct_avg=75.0)

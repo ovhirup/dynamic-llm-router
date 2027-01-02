@@ -101,9 +101,13 @@ disabled meters are never eligible.
 ## Quota refresh is not burn-down history
 
 `llm-router quota refresh` and its scheduler (see [scheduling](scheduling.md)) only update each meter's latest
-cached reading so the selector can route. They do not append to the burn-down time series. Today there is
-**no automatic burn-down snapshot**. `burn_down.record_snapshot` writes `state/usage_snapshots.jsonl`, but it has
-no production caller. Only tests call it. `llm-router usage` (alias `burn-down`) reads that file. Without at least
-one earlier snapshot for a worker, the burn rate and projected days stay unknown, even with a fresh meter. Refresh
-cadence is therefore not a history cadence. Recording history on a successful refresh is the open follow-up in
-[burn-down gaps](burn-down-gaps-128.md) (#128).
+cached reading so the selector can route. They do not append to the burn-down time series. Quota refresh is therefore
+not a history cadence.
+
+`burn_down.record_snapshot` appends to private `state/usage_snapshots.jsonl` (mode `0600`). The dashboard collector
+[`scripts/collect_publish.py`](../scripts/collect_publish.py) calls it at the start of each local metrics run: it
+saves the latest cached observation per metered worker and window, skips rows already on disk with the same worker,
+window, `collected_at`, percent used, and reset time, and never backfills or invents reset times. Raw history stays
+in the state folder and is not published. See [dashboard](dashboard.md#collect-raw-metrics-locally). `llm-router usage`
+(alias `burn-down`) reads the same file. Without at least one earlier snapshot for a worker, burn rate and projected
+days stay unknown, even with a fresh meter. Related follow-ups remain in [burn-down gaps](burn-down-gaps-128.md) (#128).
